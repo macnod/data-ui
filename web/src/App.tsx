@@ -641,9 +641,11 @@ function Region({ spec, parentId, onShowAll }: {
   }
 
   // The insert: POST /api/insert from region-local state. Never
-  // submitForm (closeForm on a :hide-list t view form routes
-  // through returnToLanding and strands the post). On a
-  // confirmed new insertion: close the panel, clear
+  // submitForm: it submits the parent form's own values, and on
+  // success closes the open parent form and resets its form
+  // state — the region's insert must leave the parent's view
+  // form and the region's own place intact. On a confirmed new
+  // insertion: close the panel, clear
   // expansion/Reply, probe the fresh total without committing
   // its rows, and hand off to the last-page offset (the effect
   // makes the only display fetch; exactly one response owns the
@@ -3901,22 +3903,16 @@ function App() {
     // the only in-flight metadata/list response. An intentional
     // user close that removes a URL id marks push.
     if (recordId != null) pendingUrlCause.current = 'push'
-    // Hide-list stranding (landing-only): closing the open form
-    // on a type whose form hides the list must not expose the
-    // list the author hid or strand a blank page — route to the
-    // landing page, which performs its own close. Settings mode
-    // never reaches here (handleCancel routes it through
-    // returnToLanding directly); this covers Close / Cancel and
-    // the post-submit / post-action closes on hide-list user
-    // types. Only when a form is actually open (activeForm
-    // defined) — a no-op close keeps today's bare behavior.
-    if (viewMode !== 'settings'
-        && (activeForm as Record<string, any> | undefined)
-          ?.['hide-list'] === true) {
-      setShowAddForm(false)
-      returnToLanding()
-      return
-    }
+    // A :hide-list t form closes in place like every other form
+    // (no landing detour): the list query — chips, search, sort,
+    // page — is the user's working screen and must survive
+    // Close. It never leaves React state or the URL, so clearing
+    // the record target brings the list back exactly as left;
+    // returnToLanding would run resetListQuery and wipe it, and
+    // belongs to explicit exits only (Home, settings Cancel /
+    // Submit). Nothing is stranded by the bare close: the tab
+    // with no form open shows the list, and a list-less type
+    // falls to the standard no-records shell.
     clearRecordTarget({ invalidateList: false })
     setShowAddForm(false)
   }
@@ -4397,25 +4393,17 @@ function App() {
         // fetchList closure (the old query under a new
         // sequence).
         if (viewMode === 'settings') {
+          // Not awaited, and no fetchList: returnToLanding closes
+          // the form and triggers its own landing fetch
+          // (/api/info → type change → the list effect). A second
+          // fetchList here would race it.
           if (submitOk()) returnToLanding()
         } else if (submitOk()) {
           if (recordId != null) {
             pendingUrlCause.current = 'push'
           }
-          // Hide-list: closeForm routes through returnToLanding,
-          // whose landing continuation owns the next list fetch —
-          // resetListQuery re-runs the list effect on its own (its
-          // setListFilters({}) / setBoolFilters({}) replacements
-          // change the dep identities even when the values match),
-          // so the landing list refetches regardless of type or
-          // query state. A fetchList here would only race that
-          // fetch (one response sequence-discarded); the settings
-          // branch skips its refresh for exactly that reason.
-          const viaLanding =
-            (activeForm as Record<string, any> | undefined)
-              ?.['hide-list'] === true
           closeForm()
-          if (!viaLanding) await fetchListRef.current()
+          await fetchListRef.current()
         }
       } else {
         alert(await errorMessage(res, isEditMode ? 'Failed to update' : 'Failed to insert'))
@@ -4479,7 +4467,7 @@ function App() {
     }
 
     if (res.ok) {
-      // Same once-guard and hide-list routing as the file path
+      // Same once-guard and settings skip as the file path
       // (see there).
       if (viewMode === 'settings') {
         if (submitOk()) returnToLanding()
@@ -4487,11 +4475,8 @@ function App() {
         if (recordId != null) {
           pendingUrlCause.current = 'push'
         }
-        const viaLanding =
-          (activeForm as Record<string, any> | undefined)
-            ?.['hide-list'] === true
         closeForm()
-        if (!viaLanding) await fetchListRef.current()
+        await fetchListRef.current()
       }
     } else {
       alert(await errorMessage(res, isEditMode ? 'Failed to update' : 'Failed to insert'))

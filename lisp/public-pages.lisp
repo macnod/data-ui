@@ -155,17 +155,20 @@ string; nil and :null stay absent."
   ":private: One query for the created / updated timestamps of IDS —
 the projection never carries them (an explicit :view-form :fields
 list holds only :id plus the named fields, so nothing downstream
-could recover them). Returns an alist of id to (created-at
+could recover them). The ids travel as one uuid[] bind parameter
+(uuid-array-literal): an index or a sitemap hands this every
+guest-readable row of the type. Returns an alist of id to (created-at
 updated-at) strings in the backend's UTC ISO shape. Skips the query
 on an ineligible type or an empty id list."
   (when (and ids (public-type-p type-key))
     (let* ((table (u:tree-get *compiled-model* type-key :table-name))
            (sql (format nil
                    "select id, created_at, updated_at from ~a ~
-                    where id in (~{~a~^, ~})"
-                 table (placeholders ids))))
+                    where id = any($1::uuid[])"
+                 table)))
       (loop for row in (a:with-rbac (*rbac*)
-                         (a:rbac-query (cons sql ids)))
+                         (a:rbac-query
+                           (list sql (uuid-array-literal ids))))
         collect (cons (getf row :id)
                  (list (timestamp-or-nil (getf row :created-at))
                    (timestamp-or-nil (getf row :updated-at))))))))

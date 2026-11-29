@@ -509,6 +509,66 @@ its records unchanged, with one public-type-p call."
               (is (= 1 calls)))
           (be-delete :notes note-id "admin"))))))
 
+(test rc-record-timestamps-one-parameter
+  "record-timestamps sends the ids as one uuid[] bind parameter —
+one statement, one placeholder, one bind value, however many ids —
+and returns the same timestamps as the placeholder form of the
+query (item \"Readable ids as one array parameter (B)\"; an index or
+a sitemap hands it every guest-readable row of the type)."
+  (let* ((ids (loop for w in (guest-records :posts
+                              :sort '(:created-at :desc))
+                collect (getf (getf w :record) :id)))
+         (table (u:tree-get *compiled-model* :posts :table-name))
+         (captured nil)
+         (real (symbol-function 'a:rbac-query)))
+    (is-true (plusp (length ids)))
+    ;; the statement record-timestamps sends
+    (th-atr-with-stubs
+        (list
+          (list 'a:rbac-query
+            (lambda (query &optional (result-type :plists))
+              (push query captured)
+              (funcall real query result-type))))
+      (record-timestamps :posts ids))
+    (is (= 1 (length captured)))
+    (destructuring-bind (sql . params) (first captured)
+      (is (search "where id = any($1::uuid[])" sql :test #'char-equal))
+      (is-false (search " in (" sql :test #'char-equal))
+      (is (equal (list (uuid-array-literal ids)) params)))
+    ;; the same rows as the placeholder form, converted the same way
+    (let* ((stamps (record-timestamps :posts ids))
+           (old-rows
+             (a:with-rbac (*rbac*)
+               (a:rbac-query
+                 (cons
+                   (format nil "select id, created_at, updated_at ~
+                                from ~a where id in (~{$~d~^,~})"
+                     table (loop for i from 1 to (length ids) collect i))
+                   ids))))
+           (expected
+             (mapcar (lambda (row)
+                       (cons (getf row :id)
+                         (list (timestamp-or-nil (getf row :created-at))
+                           (timestamp-or-nil (getf row :updated-at)))))
+               old-rows)))
+      (is (= (length ids) (length stamps)))
+      (is (equal (sort expected #'string< :key #'car)
+              (sort (copy-list stamps) #'string< :key #'car)))
+      (is-true (every (lambda (e)
+                        (and (re:scan *timestamp-regex* (second e))
+                          (re:scan *timestamp-regex* (third e))))
+                  stamps)))
+    ;; an empty id list still skips the query
+    (setf captured nil)
+    (th-atr-with-stubs
+        (list
+          (list 'a:rbac-query
+            (lambda (query &optional (result-type :plists))
+              (push query captured)
+              (funcall real query result-type))))
+      (record-timestamps :posts nil))
+    (is (null captured))))
+
 (test rc-wire-suite-regression
   "The existing public-pages-wire-suite runs unmodified as the
 regression bar: list and item agreement, row-level and type-level

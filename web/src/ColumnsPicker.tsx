@@ -1,16 +1,16 @@
 // ColumnsPicker — column-visibility picker for record lists.
 //
 // A copy of ChipPicker's documented structure (wrapper /
-// button / panel, document-mousedown close-outside registered
-// while open, autofocus search input, capped match window with
-// "N more — type to narrow", an empty-match state, Escape
-// close), with three deltas the anatomy doc calls out:
+// button / panel; document-mousedown close-outside and document
+// keydown Escape close, both registered while open; a × beside
+// the label; a capped match window with "N more — type to
+// narrow"; an empty-match state), with three deltas the anatomy
+// doc calls out:
 //
-//   1. rows are native label-wrapped checkboxes, and toggling
-//      never closes the popover (multiple toggles per open —
-//      ChipPicker's onToggle closes on every row click, chip-
-//      filter-shaped semantics a checkbox variant would fork
-//      mid-component);
+//   1. rows are native label-wrapped checkboxes. Toggling never
+//      closes the popover (multiple toggles per open) — no
+//      longer the delta: ChipPicker closed on every row click
+//      once, and now stays open too;
 //   2. a "Show all" footer renders when anything is hidden
 //      (and never closes either);
 //   3. the pinned section is the *hidden* set — the deviation
@@ -20,6 +20,10 @@
 //      past the cap window must stay reachable there, or
 //      un-hiding fails for exactly the fields the cap hides.
 //
+// Plus one divergence the three deltas do not count: the search
+// input is always rendered here, while ChipPicker's is
+// conditional on its option count.
+//
 // Purely presentational: props in, no localStorage (App owns
 // storage). The ✕ delete-selection column renders as its own
 // bottom group — never filtered by the search, never touched
@@ -28,8 +32,9 @@
 // Component structure (click-outside contract):
 //
 //   wrapper (position: relative)          ← wrapRef
-//     button (▦)                          ← the rest control
+//     button (▦)                          ← btnRef, the rest control
 //     panel (position: absolute)
+//       header (Columns + × Close)
 //       input (Search…)
 //       pinned hidden rows (never capped, never filtered)
 //       capped visible match window
@@ -44,6 +49,13 @@
 // either. mousedown (not click) so closing removes the
 // listener before the same interaction's click arrives and
 // re-toggles the button.
+//
+// Escape and the × share one close: dismiss, then hand focus
+// back to the trigger — whatever held focus is unmounting. The
+// two click closes leave focus where the click put it. Escape
+// is the document listener's (the keydown twin of the mousedown
+// one, registered while open), so it works from the input, the
+// trigger, or a checkbox row alike.
 
 import { useEffect, useRef, useState } from 'react'
 
@@ -70,9 +82,18 @@ function ColumnsPicker({ fields, hidden, showDeleteEntry,
                          onShowAll }: ColumnsPickerProps) {
   const [query, setQuery] = useState('')
   const wrapRef = useRef<HTMLDivElement | null>(null)
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+
+  // Escape and the × share this: dismiss, then hand focus back
+  // to the trigger — the element that held focus is unmounting.
+  const close = () => {
+    onOpenChange(false)
+    btnRef.current?.focus()
+  }
 
   // Close on any mousedown outside this picker's wrapper
   // (button + panel), registered while open, removed on close.
+  // The keydown twin is Escape's one owner (see the header).
   useEffect(() => {
     if (!open) return
     const onMouseDown = (e: MouseEvent) => {
@@ -81,9 +102,14 @@ function ColumnsPicker({ fields, hidden, showDeleteEntry,
         onOpenChange(false)
       }
     }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close()
+    }
     document.addEventListener('mousedown', onMouseDown)
+    document.addEventListener('keydown', onKeyDown)
     return () => {
       document.removeEventListener('mousedown', onMouseDown)
+      document.removeEventListener('keydown', onKeyDown)
     }
   }, [open, onOpenChange])
 
@@ -111,20 +137,13 @@ function ColumnsPicker({ fields, hidden, showDeleteEntry,
   const visible = matching.slice(0, RENDER_CAP)
   const more = matching.length - visible.length
 
-  const onSearchKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      onOpenChange(false)
-    }
-  }
-
   const rowStyle: React.CSSProperties = {
     display: 'flex', gap: '0.35rem', alignItems: 'center',
     whiteSpace: 'nowrap', cursor: 'pointer'
   }
 
   // Checked = visible. Toggling never closes the popover —
-  // the checkbox delta ChipPicker's close-on-toggle contract
-  // is forked for.
+  // several toggles per open, the rule both pickers share.
   const row = (name: string, label: string,
                checked: boolean) => (
     <label key={name} style={rowStyle}>
@@ -140,6 +159,7 @@ function ColumnsPicker({ fields, hidden, showDeleteEntry,
   return (
     <div ref={wrapRef} style={{ position: 'relative' }}>
       <button
+        ref={btnRef}
         type="button"
         title="Columns"
         aria-label="Columns"
@@ -168,14 +188,28 @@ function ColumnsPicker({ fields, hidden, showDeleteEntry,
             boxShadow: '0 2px 8px rgba(0,0,0,0.2)'
           }}
         >
-          <div style={{ color: 'var(--muted)' }}>Columns</div>
+          {/* Header: the label, and the × that only closes —
+              the hidden set, the query, and the Delete column
+              checkbox all stand. */}
+          <div style={{
+            display: 'flex', alignItems: 'center',
+            justifyContent: 'space-between'
+          }}>
+            <span style={{ color: 'var(--muted)' }}>Columns</span>
+            <button
+              type="button"
+              className="chip-x"
+              aria-label="Close"
+              title="Close"
+              onClick={close}
+            >×</button>
+          </div>
           <input
             type="text"
             // eslint-disable-next-line jsx-a11y/no-autofocus
             autoFocus
             value={query}
             onChange={e => setQuery(e.target.value)}
-            onKeyDown={onSearchKeyDown}
             placeholder="Search…"
             style={{ padding: '0.35rem 0.5rem' }}
           />

@@ -292,6 +292,30 @@ same query's WHERE."
   (u:tree-get *compiled-model* type-key :views :main :columns
     type-key field-key))
 
+(defun uuid-array-literal (ids)
+  ":private: IDS as one bind value: a PostgreSQL array literal,
+{uuid,uuid,...}, commas and no spaces. Bound to $N::uuid[], which is
+how a set of row ids travels as one parameter, whatever its size. The
+elements are joined as given: callers pass ids read from the database
+or admitted by valid-filter, and PostgreSQL parses each element as a
+uuid under the cast. An empty list gives {}, which matches no row."
+  (format nil "{~{~a~^,~}}" ids))
+
+(defun log-brief (value)
+  ":private: VALUE as a debug line carries it. A list of more than 100
+elements or a string of more than 4,000 characters is replaced by a
+note of its size, and a shorter list is searched for such values;
+anything else is VALUE itself. The readable-id set of a list read is
+megabytes in print (the literal of 100 ids is 3,701 characters), and
+add-where-clause would print it three times per call."
+  (cond
+    ((and (stringp value) (> (length value) 4000))
+      (format nil "<string of ~d characters>" (length value)))
+    ((and (consp value) (> (length value) 100))
+      (format nil "<list of ~d elements>" (length value)))
+    ((consp value) (mapcar #'log-brief value))
+    (t value)))
+
 (defun add-where-clause (sql filters user)
   ":private: Given SQL and FILTERS, this function extends the SQL with a where
 clause that includes placeholders and returns a list of the SQL plus the values
@@ -313,6 +337,14 @@ for the placeholders."
       for null-eq-p = (and (member op-key '(:eq :ne))
                         (or (null value) (equal value :null)))
       for fk-eq-p = (eq op-key :fk-eq)
+      ;; An :in over :id — the readable-id filter of a list read
+      ;; (filters-for-be-list), or a caller's — travels as one uuid[]
+      ;; parameter, never one placeholder per id: the statement does
+      ;; not grow with the table, and 65,536 placeholders cannot be
+      ;; sent at all. Keyed on the field key: :id is the uuid primary
+      ;; key of every type, so the test costs nothing per id and
+      ;; rests on nothing an author declares.
+      for id-array-p = (and (eq field-key :id) (eq op-key :in))
       ;; A null or value-bearing :eq / :ne on a singular-target
       ;; field compares the storage column too, not the display
       ;; :source :column-name. Null: two FKs to one table share the
@@ -350,7 +382,7 @@ for the placeholders."
                   :table-key table-key
                   :field-key field-key
                   :op-key op-key
-                  :value value
+                  :value (log-brief value)
                   :alias alias)
       for has-all-p = (eq op-key :has-all)
       for exists-result = (when has-all-p
@@ -361,6 +393,8 @@ for the placeholders."
       for has-all-values = (cadr exists-result)
       for placeholders = (cond
                            (null-eq-p nil)
+                           (id-array-p
+                             (format nil "any($~d::uuid[])" index))
                            ((member op-key '(:in :not-in))
                              (format nil "(~{~a~^, ~})"
                                (placeholders value :start-at index)))
@@ -370,6 +404,14 @@ for the placeholders."
                            (t (format nil "$~d" index)))
       collect (cond
                 (null-eq-p nil)
+                ;; The id set is one bind value, joined as given and
+                ;; never through db-value: the ids come from the
+                ;; database or passed valid-filter as uuids, and
+                ;; db-value would match each one against the uuid
+                ;; regex (:id carries :target :resources on a
+                ;; resource-backed type, so it routes to
+                ;; resolve-reference-id).
+                (id-array-p (uuid-array-literal value))
                 ((member op-key '(:in :not-in))
                   (mapcar
                     (lambda (v)
@@ -400,7 +442,9 @@ for the placeholders."
       ;; qualified storage column (the same column :fk-eq pins).
       ;; :fk-eq emits the plain "= $N" shape, and a value-bearing
       ;; :eq / :ne the "op $N" shape, both against their qualified
-      ;; physical storage column.
+      ;; physical storage column. The id set emits
+      ;; "= any($N::uuid[])" against the id column — the operator
+      ;; is fixed, because operator-sql's token for :in is "in".
       collect (cond
                 (has-all-p placeholders)
                 (null-eq-p
@@ -408,25 +452,30 @@ for the placeholders."
                     (eq op-key :eq)))
                 (fk-eq-p
                   (format nil "~a = ~a" alias placeholders))
+                (id-array-p
+                  (format nil "~a = ~a" alias placeholders))
                 (t (format nil "~a ~a ~a" alias op placeholders)))
       into conditions
       finally
       (let ((where (format nil "~a~%where~%  ~{~a~^~%  and ~}~%"
                      sql conditions))
              (params (u:flatten values)))
-        (pl:pdebug :in "add-where-clause" :where where :params params :filters filters)
+        (pl:pdebug :in "add-where-clause" :where where
+          :params (log-brief params) :filters (log-brief filters))
         (return (cons where (u:flatten values)))))
     (list sql)))
 
 (defun add-ids-clause (type-key sql ids)
-  ":private: Returns SQL for fetching the records that match the IDs in
-VIEW-RESULT."
+  ":private: Returns the query that fetches the records matching IDS:
+SQL plus WHERE <id column> = any($1::uuid[]), and the ids as one bind
+value (uuid-array-literal). One parameter, whatever the number of
+ids: an unpaged read hydrates every readable row through this clause,
+and 65,536 placeholders cannot be sent at all."
   (let ((id-column (u:tree-get *compiled-model* type-key :views :main :columns
                      type-key :id)))
     (cons
-      (format nil "~a~%where ~a in (~%  ~{~a~^,~%  ~}~%)"
-        sql id-column (placeholders ids))
-      ids)))
+      (format nil "~a~%where ~a = any($1::uuid[])" sql id-column)
+      (list (uuid-array-literal ids)))))
 
 (defun alias-keys (type-key field-keys)
   ":private: Returns a list of the view-result aliases for FIELD-KEYS in
@@ -2105,8 +2154,8 @@ Phase A's base query with the display column in the select list.
 The gate (valid-list-read-access) and the readable-id selection
 (readable-row-ids) are the same functions be-list calls, so a
 palette can never show values the acting user cannot read. An
-empty id set returns NIL without querying (an empty in () list
-is not valid SQL). No count query, no hydrate, no capability or
+empty id set returns NIL without querying (nothing is readable,
+so there is nothing to ask). No count query, no hydrate, no capability or
 public-url decoration, no form construction on this path; a
 signaled error propagates (the caller's validation-error
 handler logs the denial — the choice between paths was made from
@@ -3325,14 +3374,13 @@ restores it."
                          sort)
   ":private: Hydrate and collapse the given ID set.
 
-Runs the existing join query with WHERE id IN (ids), collapses fan-out via
-aggregate-values, and returns the list-result plist. No filters are applied
-here; all filtering happened in Phase A. The only WHERE condition is id IN
-(phase-a-ids).
+Runs the existing join query with WHERE id = any(ids) (add-ids-clause: the
+ids travel as one uuid[] parameter), collapses fan-out via aggregate-values,
+and returns the list-result plist. No filters are applied here; all filtering
+happened in Phase A. The only WHERE condition is that id test.
 
 Record order is restored to match the Phase A ID order via reorder-to-match,
-because the WHERE id IN (...) query does not guarantee row ordering in
-PostgreSQL."
+because the query does not guarantee row ordering in PostgreSQL."
   (let* ((m *compiled-model*)
           (sql (u:tree-get m type-key :views :main :sql))
           (ids-query (add-ids-clause type-key sql ids))

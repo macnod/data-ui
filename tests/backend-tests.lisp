@@ -159,20 +159,33 @@ where
           "admin"))))
 
 (test add-ids-clause
-  (is (equal
-        (add-ids-clause
-          :users
-          "
+  "One bind parameter, however many ids: the ids go in as one
+PostgreSQL array literal."
+  (let* ((ids (list "00000000-0000-4000-8000-000000000001"
+                    "00000000-0000-4000-8000-000000000002"
+                    "00000000-0000-4000-8000-000000000003"))
+         (result (add-ids-clause
+                   :users
+                   "
 select users.user_name users_user_name from users"
-          '("1" "2" "3"))
-        (list "
+                   ids)))
+    (is (equal
+          (car result)
+          "
 select users.user_name users_user_name from users
-where users.id in (
-  $1,
-  $2,
-  $3
-)"
-          "1" "2" "3"))))
+where users.id = any($1::uuid[])"))
+    (is (= 1 (length (cdr result))))
+    (is (equal
+          (list (format nil "{~{~a~^,~}}" ids))
+          (cdr result)))))
+
+(test add-ids-clause-single-id
+  "A page of one id is still one parameter."
+  (let ((result (add-ids-clause :users "select users.id from users"
+                  (list "00000000-0000-4000-8000-00000000000a"))))
+    (is (search "= any($1::uuid[])" (car result) :test #'char-equal))
+    (is (equal (list "{00000000-0000-4000-8000-00000000000a}")
+              (cdr result)))))
 
 (test form-field-keys-1
   (is (equal
