@@ -22,6 +22,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 ARG ROSWELL_VERSION="v23.10.14.114"
 ARG SBCL_VERSION="2.5.10"
 ARG ROSWELL_URL_PREFIX="https://github.com/roswell/roswell/releases/download"
+# The Quicklisp dist every image is built from: an archived release's
+# distinfo.txt, never the rolling quicklisp.txt. ops/prod-2-host.sh
+# (the AMI bake) reads this ARG out of this file and mirrors the two
+# "Quicklisp dist pin" RUN lines below.
+ARG QUICKLISP_DISTINFO_URL="http://beta.quicklisp.org/dist/quicklisp/2026-01-01/distinfo.txt"
 
 RUN apt update && apt upgrade -y && apt install -y \
     ack \
@@ -70,7 +75,32 @@ RUN arch="$(dpkg --print-architecture)" \
 # SBCL's startup fd sweep (close() across the whole fd space) takes
 # minutes per invocation. Clamp it to 1M — harmless, and builds run
 # ~100x faster on such hosts.
+# Quicklisp dist pin, part 1. Roswell bootstraps Quicklisp during the
+# sbcl-bin install below, onto whatever dist is current on build day; a
+# dist release can therefore change or break a build with no change of
+# ours (2026-11-29: mgl-pax). A `quicklisp.dist` opt already in
+# Roswell's config file (name, type, value — tab-separated) makes that
+# bootstrap install the pinned dist instead: Roswell's setup hands the
+# opt to `install quicklisp`. Must precede the first `ros` command.
+RUN mkdir -p /root/.roswell && printf 'quicklisp.dist\t0\t%s\n' "${QUICKLISP_DISTINFO_URL}" > /root/.roswell/config
 RUN ulimit -n 1048576 && ros install "sbcl-bin/${SBCL_VERSION}" && ros use "sbcl-bin/${SBCL_VERSION}"
+
+# Quicklisp dist pin, part 2. The enforcement, before the first
+# `ros install` below resolves a single library. :replace deletes the
+# installed dist together with its releases and installs the pinned one
+# (Quicklisp archives every release, so the URL is permanent). The
+# first --eval prints the version the bootstrap installed: the pinned
+# one while part 1 is in effect; any other version means part 1 has
+# stopped working and part 2 is carrying the pin alone. Fail-closed:
+# an errored --eval exits nonzero only under --disable-debugger (plain
+# `ros run` exits 0 over an aborted eval — see the pre-compile step
+# below), and the last --eval quits 1 unless the pinned dist is what
+# is installed.
+RUN ulimit -n 1048576 && ros run -- --disable-debugger \
+    --eval '(format t "~&Quicklisp dist after bootstrap: ~a~%" (ql-dist:version (ql-dist:find-dist "quicklisp")))' \
+    --eval '(ql-dist:install-dist (uiop:getenv "QUICKLISP_DISTINFO_URL") :prompt nil :replace t)' \
+    --eval '(unless (string= (ql-dist:canonical-distinfo-url (ql-dist:find-dist "quicklisp")) (uiop:getenv "QUICKLISP_DISTINFO_URL")) (uiop:quit 1))' \
+    --quit
 
 # 3rd-party packages (any order ok, so alphabetical)
 RUN ulimit -n 1048576 && ros install 3bmd

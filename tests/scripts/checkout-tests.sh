@@ -4691,7 +4691,7 @@ test_aws_fn_scalar_runs_script_functions() {
 source_host_fns() { # extract testable functions from ops/prod-2-host.sh
     # Same extraction idiom as source_aws_fns: only the named
     # top-level functions, never the bottom-case dispatch.
-    eval "$(sed -n '/^dockerfile_ros_targets()/,/^}/p; /^nvme_by_id()/,/^}/p' \
+    eval "$(sed -n '/^dockerfile_ros_targets()/,/^}/p; /^dockerfile_quicklisp_distinfo_url()/,/^}/p; /^nvme_by_id()/,/^}/p' \
                     "$REPO_ROOT/ops/prod-2-host.sh")"
     die() { echo "prod-2-host.sh: $*" >&2; exit 1; }
 }
@@ -4711,7 +4711,13 @@ test_host_ros_replay_is_clean() {
     local d="$H/Dockerfile.fixture"
     cat > "$d" <<'EOF'
 ARG SBCL_VERSION="2.5.10"
+RUN mkdir -p /root/.roswell && printf 'quicklisp.dist\t0\t%s\n' "${QUICKLISP_DISTINFO_URL}" > /root/.roswell/config
 RUN ulimit -n 1048576 && ros install "sbcl-bin/${SBCL_VERSION}" && ros use "sbcl-bin/${SBCL_VERSION}"
+RUN ulimit -n 1048576 && ros run -- --disable-debugger \
+    --eval '(format t "~&Quicklisp dist after bootstrap: ~a~%" (ql-dist:version (ql-dist:find-dist "quicklisp")))' \
+    --eval '(ql-dist:install-dist (uiop:getenv "QUICKLISP_DISTINFO_URL") :prompt nil :replace t)' \
+    --eval '(unless (string= (ql-dist:canonical-distinfo-url (ql-dist:find-dist "quicklisp")) (uiop:getenv "QUICKLISP_DISTINFO_URL")) (uiop:quit 1))' \
+    --quit
 RUN ulimit -n 1048576 && ros install 3bmd
 RUN ulimit -n 1048576 && ros install macnod/dc-time
 RUN ulimit -n 1048576 && ros install macnod/dc-eclectic
@@ -4750,6 +4756,84 @@ test_host_nvme_by_id_keeps_the_vol_prefix() {
     local serial; serial=$(nvme_by_id vol-0d-f2 | xargs basename); serial="${serial##*_}"
     [[ "$serial" == vol* && "$serial" != *-* ]] \
         || fail "udev serial malformed: $serial (wanted vol-prefixed, dash-free)"
+}
+
+# The three --eval strings of the Quicklisp dist pin's part 2, one per
+# line, from the block running from its marker to the next --quit line:
+# only lines that START with --eval (the block's comment mentions
+# --eval too), leading whitespace and a trailing " \" stripped.
+pin_part2_evals() { # pin_part2_evals <file>
+    sed -n '/Quicklisp dist pin, part 2/,/--quit/p' "$1" \
+        | sed 's/^[[:space:]]*//' | grep '^--eval' | sed 's/ \\$//'
+}
+
+test_host_quicklisp_pin_mirrors_dockerfile() {
+    # The AMI bake (host_base in ops/prod-2-host.sh) carries its own
+    # copy of the Quicklisp dist pin; with the pin read from the
+    # Dockerfile's ARG it can silently diverge from the image build in
+    # three ways, one per group below.
+    source_host_fns
+    local real="$REPO_ROOT/Dockerfile"
+    local bake="$REPO_ROOT/ops/prod-2-host.sh"
+
+    # 1. The parser.
+    local d="$H/Dockerfile.fixture"
+    cat > "$d" <<'EOF'
+ARG ROSWELL_VERSION="v23.10.14.114"
+ARG QUICKLISP_DISTINFO_URL="http://beta.quicklisp.org/dist/quicklisp/2026-01-01/distinfo.txt"
+ARG SBCL_VERSION="2.5.10"
+EOF
+    assert_eq "$(dockerfile_quicklisp_distinfo_url "$d")" \
+              "http://beta.quicklisp.org/dist/quicklisp/2026-01-01/distinfo.txt" \
+              "the parser returns the ARG's URL verbatim"
+    cat > "$d" <<'EOF'
+ARG ROSWELL_VERSION="v23.10.14.114"
+ARG SBCL_VERSION="2.5.10"
+EOF
+    assert_eq "$(dockerfile_quicklisp_distinfo_url "$d")" "" \
+              "no ARG, no output — host_base dies on that instead"
+    cat > "$d" <<'EOF'
+ARG QUICKLISP_DISTINFO_URL="http://beta.quicklisp.org/dist/quicklisp/2026-01-01/distinfo.txt"
+ARG SBCL_VERSION="2.5.10"
+ARG QUICKLISP_DISTINFO_URL="http://beta.quicklisp.org/dist/quicklisp/2099-01-01/distinfo.txt"
+EOF
+    assert_eq "$(dockerfile_quicklisp_distinfo_url "$d")" \
+              "http://beta.quicklisp.org/dist/quicklisp/2026-01-01/distinfo.txt" \
+              "a second ARG line is ignored — the first match wins"
+
+    # 2. The real Dockerfile's shape.
+    local url
+    url=$(dockerfile_quicklisp_distinfo_url "$real")
+    [[ "$url" =~ ^https?://.*/dist/quicklisp/[0-9]{4}-[0-9]{2}-[0-9]{2}/distinfo\.txt$ ]] \
+        || fail "the real Dockerfile's pin is not an archived distinfo URL: [$url]"
+    assert_eq "$(grep -c '^# Quicklisp dist pin, part [12]\.' "$real")" "2" \
+              "exactly two pin markers"
+    local regex='^RUN ulimit -n [0-9]* && ros install '
+    local sbcl_line part1_line part2_line first_lib_line part2_run
+    sbcl_line=$(grep -n -E "^${regex}\"sbcl-bin/" "$real" | cut -d: -f1)
+    part1_line=$(grep -n '^# Quicklisp dist pin, part 1\.' "$real" | cut -d: -f1)
+    part2_line=$(grep -n '^# Quicklisp dist pin, part 2\.' "$real" | cut -d: -f1)
+    first_lib_line=$(grep -n -E "^${regex}" "$real" | grep -v "sbcl-bin" | head -1 | cut -d: -f1)
+    assert_eq "$((part1_line < sbcl_line))$((part2_line > sbcl_line))$((part2_line < first_lib_line))" "111" \
+              "the pin surrounds the sbcl-bin install and precedes the first library install"
+    part2_run=$(sed -n "${part2_line},${first_lib_line}p" "$real" | grep -m1 '^RUN ')
+    assert_contains "$part2_run" '--disable-debugger' "part 2's RUN carries --disable-debugger"
+    assert_not_contains "$part2_run" 'quicklisp.txt' \
+              "the pin never names the rolling pointer"
+
+    # 3. The mirror.
+    local evals_dockerfile evals_bake
+    evals_dockerfile=$(pin_part2_evals "$real")
+    evals_bake=$(pin_part2_evals "$bake")
+    assert_eq "$evals_dockerfile" "$evals_bake" \
+              "the bake's part 2 carries the Dockerfile's three --eval strings, byte for byte"
+    assert_eq "$(printf '%s\n' "$evals_dockerfile" | wc -l)" "3" \
+              "three --evals extracted from the Dockerfile"
+    assert_eq "$(printf '%s\n' "$evals_bake" | wc -l)" "3" \
+              "three --evals extracted from the bake"
+    assert_eq "$(grep -o "printf 'quicklisp\.dist[^']*'" "$real")" \
+              "$(grep -o "printf 'quicklisp\.dist[^']*'" "$bake")" \
+              "the part 1 printf format is identical in both files"
 }
 
 # ---------------------------------------------------------------------------
@@ -4964,6 +5048,7 @@ main() {
     t aws_record_names_come_from_models
     t aws_fn_scalar_runs_script_functions
     t host_ros_replay_is_clean
+    t host_quicklisp_pin_mirrors_dockerfile
     t host_nvme_by_id_keeps_the_vol_prefix
 
     echo

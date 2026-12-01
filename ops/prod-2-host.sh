@@ -11,10 +11,11 @@
 #     AMI generations), the sudoers rule, the HAProxy baseline (with
 #     a self-signed placeholder pem), the /data fstab line, pre-pulled
 #     base images, the Docker drop-ins, the prune units, and — as
-#     macnod — an HTTPS bootstrap clone plus the SBCL/Quicklisp world
-#     parsed out of that checkout's Dockerfile (one source of truth
-#     for the host compile gate). NO cluster, NO credentials, NO
-#     data: nothing secret can reach the image.
+#     macnod — an HTTPS bootstrap clone plus the SBCL/Quicklisp world,
+#     on the Quicklisp dist that Dockerfile pins, parsed out of that
+#     checkout's Dockerfile (one source of truth for the host compile
+#     gate). NO cluster, NO credentials, NO data: nothing secret can
+#     reach the image.
 #
 #   post-image fresh|adopt <volume-id>
 #     Runs on a launched instance with its data volume attached.
@@ -83,6 +84,16 @@ dockerfile_ros_targets() {
         seen[$line]=1
         printf '%s\n' "$line"
     done < <(sed -n 's/^RUN ulimit -n [0-9]* && ros install //p' "$1")
+}
+
+dockerfile_quicklisp_distinfo_url() {
+    # host_base's half of the Quicklisp dist pin: the archived dist
+    # the image build is pinned to, read from the Dockerfile's own ARG
+    # so the image and the host compile gate cannot drift apart.
+    # Prints nothing when the Dockerfile carries no such ARG;
+    # host_base dies on that instead of baking a host on the rolling
+    # dist.
+    sed -n 's/^ARG QUICKLISP_DISTINFO_URL="\([^"]*\)"/\1/p' "$1" | head -1
 }
 
 # ---------------------------------------------------------------------------
@@ -177,11 +188,41 @@ SUDOERS
     echo "== SBCL + Quicklisp world from the checkout's Dockerfile =="
     local dockerfile="${BOOTSTRAP_CLONE}/Dockerfile"
     [[ -f "$dockerfile" ]] || die "no Dockerfile in the bootstrap clone (${dockerfile})."
-    local sbcl_version line
+    local sbcl_version ql_distinfo_url line
     sbcl_version=$(sed -n 's/^ARG SBCL_VERSION="\(.*\)"/\1/p' "$dockerfile" | head -1)
     [[ -n "$sbcl_version" ]] || die "cannot parse SBCL_VERSION out of ${dockerfile}."
+    ql_distinfo_url=$(dockerfile_quicklisp_distinfo_url "$dockerfile")
+    [[ -n "$ql_distinfo_url" ]] || die "cannot parse QUICKLISP_DISTINFO_URL out of ${dockerfile}."
+
+    # Quicklisp dist pin, part 1 — the Dockerfile's own line, mirrored
+    # (tests/scripts/checkout-tests.sh holds the two to the same
+    # text). The sbcl-bin install below bootstraps Quicklisp onto
+    # whatever dist is current; a quicklisp.dist opt already in
+    # Roswell's config makes that bootstrap take the pinned dist.
+    # Written only when the file does not exist: an initialized
+    # Roswell is never clobbered (part 2 then enforces the pin).
+    local ql_config="/home/${MACNOD_USER}/.roswell/config"
+    if [[ ! -e "$ql_config" ]]; then
+        sudo -u "$MACNOD_USER" mkdir -p "/home/${MACNOD_USER}/.roswell"
+        printf 'quicklisp.dist\t0\t%s\n' "$ql_distinfo_url" \
+            | sudo -u "$MACNOD_USER" tee "$ql_config" >/dev/null
+    fi
+
     sudo -u "$MACNOD_USER" ros install "sbcl-bin/${sbcl_version}"
     sudo -u "$MACNOD_USER" ros use "sbcl-bin/${sbcl_version}"
+
+    # Quicklisp dist pin, part 2 — the Dockerfile's own line, mirrored
+    # (same --eval strings): the enforcement, before the replay below
+    # resolves a single library. :replace deletes the installed dist
+    # together with its releases — on a fresh bake only what the
+    # bootstrap just installed. A failed pin stops the bake.
+    sudo -u "$MACNOD_USER" env QUICKLISP_DISTINFO_URL="$ql_distinfo_url" \
+        ros run -- --disable-debugger \
+        --eval '(format t "~&Quicklisp dist after bootstrap: ~a~%" (ql-dist:version (ql-dist:find-dist "quicklisp")))' \
+        --eval '(ql-dist:install-dist (uiop:getenv "QUICKLISP_DISTINFO_URL") :prompt nil :replace t)' \
+        --eval '(unless (string= (ql-dist:canonical-distinfo-url (ql-dist:find-dist "quicklisp")) (uiop:getenv "QUICKLISP_DISTINFO_URL")) (uiop:quit 1))' \
+        --quit || die "Quicklisp dist pin failed (${ql_distinfo_url})."
+
     while IFS= read -r line; do
         echo "  ros install ${line}"
         sudo -u "$MACNOD_USER" ros install ${line}
