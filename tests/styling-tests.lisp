@@ -330,6 +330,22 @@ on serialize)."
             (concatenate 'string "ht" (string (code-char 9))
               "tps://evil/"))
       "<a>tab</a>")
+    ;; The case above is the pinned library's answer (the Dockerfile's
+    ;; dist, 2026-01-01): its first pass drops the href of a URL with a
+    ;; tab inside the scheme before the authoritative pass sees it. The
+    ;; rule itself is the one below, whatever the library does —
+    ;; strip-url-noise runs first, so a tab can neither hide a
+    ;; javascript: nor break a clean https URL. A library that
+    ;; normalizes the URL itself (the 2026-11-29 release) keeps the
+    ;; href in its pass, and the case above becomes
+    ;; "<a href=\"https://evil/\">tab</a>".
+    (flet ((tabbed (prefix suffix)
+             (concatenate 'string prefix (string (code-char 9))
+               suffix)))
+      (is (equal "https://evil/"
+                 (styling-href-ok (tabbed "ht" "tps://evil/"))))
+      (is (null (styling-href-ok (tabbed "java" "script:x"))))
+      (is (null (styling-href-ok (tabbed "ht" "tp://x.y")))))
     ;; no rel / target on a surviving link (the library's
     ;; set-safe-defaults additions are stripped)
     (let ((out (sanitize-styling-html

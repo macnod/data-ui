@@ -12,11 +12,46 @@ jobs:
       # postgres:16 on 5445 via docker compose and waits for it.
       - uses: actions/checkout@v5
 
+      # Quicklisp dist pin, part 1. CI's copy of the Dockerfile's part,
+      # so that CI resolves libraries from the dist the image is built
+      # from and not from whatever dist is current on run day
+      # (2026-11-29: a newer sanitize-html release turned one
+      # STY-SANITIZER-GRAMMAR check red here; the pinned copy, the one
+      # the image is built from, passes it). A quicklisp.dist opt
+      # already in Roswell's config makes the Quicklisp bootstrap
+      # install the pinned dist. Here that bootstrap is the Roswell
+      # action's sbcl-bin install below (its first `ros` command), so
+      # this must precede the action. tests/scripts/checkout-tests.sh
+      # holds this copy to the Dockerfile's.
+      - name: Quicklisp dist pin, part 1
+        run: |
+          url="$(sed -n 's/^ARG QUICKLISP_DISTINFO_URL="\([^"]*\)"/\1/p' Dockerfile | head -1)"
+          [ -n "$url" ] || { echo "::error::cannot parse QUICKLISP_DISTINFO_URL out of Dockerfile"; exit 1; }
+          echo "QUICKLISP_DISTINFO_URL=$url" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.roswell"
+          printf 'quicklisp.dist\t0\t%s\n' "$url" > "$HOME/.roswell/config"
+
       - name: Setup Roswell
         uses: macnod/roswell-action@v4
         with:
           sbcl-version: 2.5.10
           roswell-version: 23.10.14.114
+
+      # Quicklisp dist pin, part 2. The enforcement: the Dockerfile's own
+      # three --eval strings — reinstall the pinned dist, quit 1 unless it
+      # is what is installed — before `make install-dependencies` resolves
+      # a single library. --disable-debugger makes an errored --eval exit
+      # nonzero. The first --eval must print the pin's version; any other
+      # means part 1 has stopped steering the bootstrap and part 2 is
+      # carrying the pin alone — the run is still against the pinned
+      # libraries.
+      - name: Quicklisp dist pin, part 2
+        run: |
+          ros run -- --disable-debugger \
+            --eval '(format t "~&Quicklisp dist after bootstrap: ~a~%" (ql-dist:version (ql-dist:find-dist "quicklisp")))' \
+            --eval '(ql-dist:install-dist (uiop:getenv "QUICKLISP_DISTINFO_URL") :prompt nil :replace t)' \
+            --eval '(unless (string= (ql-dist:canonical-distinfo-url (ql-dist:find-dist "quicklisp")) (uiop:getenv "QUICKLISP_DISTINFO_URL")) (uiop:quit 1))' \
+            --quit
 
       - name: Install dependencies
         run: make install-dependencies

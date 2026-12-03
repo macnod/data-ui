@@ -24,7 +24,7 @@ Without `[profile]`, uses built-in dev defaults (HTTP 8081, Swank 4010, DB 5444)
 
 With `[profile]`, loads `/data/data-ui/profiles/<profile>/profile.env` (complete partition) and auto `set-model` when `MODEL_NAME` is set.
 
-Connect to the REPL from Emacs using `M-x slime-connect` (or your preferred Slime client) on the reported Swank port. When you exit the REPL, the database container **and its volume** are removed automatically: the next `repl` starts from an empty database, so the schema always matches the code just loaded. Development data survives only in snapshots.
+Connect to the REPL from Emacs using `M-x slime-connect` (or your preferred Slime client) on the reported Swank port. When you exit the REPL, the database container **and its volume** are removed automatically: the next `repl` starts from an empty database, so the schema always matches the code just loaded. Development data survives only in snapshots. A session that is killed instead of exiting leaves the container running; `stop-repl-db` removes it.
 
 **Examples:**
 
@@ -185,6 +185,16 @@ Stops and removes the test database container (including volumes). Normally not 
 **Example:**
 
     scripts/data-ui stop
+
+#### `stop-repl-db`
+
+Stops and removes the dev REPL database container **and its volume** — the throwaway 5444 database that `repl` uses without a profile. Use it when a `repl` session died without cleaning up and the next `repl` fails with "port 5444 is already in use": `repl` removes its database only after its Lisp process exits, so a session killed together with its Emacs never gets there and the container keeps running. Deliberately manual — an orphaned database keeps its data until this verb runs, so snapshot it first if you want it. The REPL is down, so the save needs `FORCE=1`: `FORCE=1 scripts/data-ui snapshot save <name> dev:<model>`.
+
+Takes no argument: a named REPL shares its profile's database with the app's systemd unit and is never touched. Exits 0 when there is nothing to remove.
+
+**Example:**
+
+    scripts/data-ui stop-repl-db
 
 #### `field`
 

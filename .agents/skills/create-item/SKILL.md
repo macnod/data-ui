@@ -136,6 +136,7 @@ Report to Donnie: the title, the slot with its neighbors (the items before and a
 ## Notes
 
 - Agents **create** and **update** but never **delete** (role spelling omits it); this skill only inserts.
+- **Child items.** When Donnie files an item as a child of another (an umbrella item such as "Blog project"), the child's description carries a marker line on its own: `Parent: <parent title>` — plain text, spelled exactly `Parent:`, the parent's exact title after it. implement-plan and change-item-state read that line to stamp a `Land: <child title>` tally note on the parent when the child reaches code complete; without the marker, the parent gets no note.
 - Insert order is sequential (item, then Created event, then the overflow Details note) — never parallel writes.
 - The birth "Details" note is this skill's overflow valve, not a create-note call: fixed title, kind Note, and a verbatim body of any length — note descriptions are not sortable and carry no index, so nothing needs trimming (create-note's compactness craft governs standalone notes; the report carries the word count).
 - JSON wire keys are hyphenated (`queue-slot`) — the `data=` payloads carry them; the server upper-cases and keywordizes them.

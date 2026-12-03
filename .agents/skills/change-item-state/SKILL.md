@@ -1,5 +1,5 @@
 ---
-description: "Change an item's status in the production Data UI Backlog app (backlog.demo.data-ui.com) over its REST API, as the invoking agent's own machine account. Every transition stamps a '→ <status>' journal Event (author = the agent, date = now); flipping an item into 40 Implementing or beyond adds the agent to its contributors if absent. Refuses no-op flips (item already in the requested state). Use when Donnie asks to change, set, flip, advance, or reopen an item's state — mark done, mark ready, start implementing, code complete ('mark X done', 'X is ready now', 'start implementing X', '/change-item-state <item title> <state>'). Project-scoped to data-ui; works from any harness (Emacs gptel, OpenCode) on evo-x2."
+description: "Change an item's status in the production Data UI Backlog app (backlog.demo.data-ui.com) over its REST API, as the invoking agent's own machine account. Every transition stamps a '→ <status>' journal Event (author = the agent, date = now); flipping an item into 40 Implementing or beyond adds the agent to its contributors if absent; a child item (a `Parent: <title>` line in its description) reaching 50 Code Complete or 60 Done also gets a `Land: <child title>` tally note on its parent. Refuses no-op flips (item already in the requested state). Use when Donnie asks to change, set, flip, advance, or reopen an item's state — mark done, mark ready, start implementing, code complete ('mark X done', 'X is ready now', 'start implementing X', '/change-item-state <item title> <state>'). Project-scoped to data-ui; works from any harness (Emacs gptel, OpenCode) on evo-x2."
 name: change-item-state
 ---
 
@@ -83,6 +83,61 @@ $B --name rose insert type=notes data="$DATA" \
 
 **Re-entry collision:** notes identity is `(:title :item)` — one `→ <state>` event per item, forever. `inserted:false` means the item held this state before; the status update stands. Take the returned id (it names the pre-existing row) and read it back in step 6 to report its date — the journal keeps the *first* entry into that state.
 
+### 5b. Note the parent, when the item is a child
+
+Runs only when the new state is `50 Code Complete` or `60 Done`. A **child item** carries a marker line in its description: `Parent: <item title>` — plain text, spelled exactly `Parent:`, the line starting with it (an optional list bullet before it is tolerated), the rest of the line the parent's exact title. Each child that reaches either state adds one tally note to its parent's journal, so an umbrella item (for example "Blog project") can be closed once every child in its dependency list has landed. This covers a child Donnie implements and closes by hand; implement-plan stamps the same note at 50, and the first stamp stands. Nothing here touches the parent's state.
+
+Detect the marker and resolve the parent by exact title (the title `in` filter is `:eq`-bug-safe). `/api/list` omits `description`, so the item is read back here:
+
+```bash
+MARK='^[[:space:]]*([-*+][[:space:]]+)?Parent:'
+PARENT_TITLE=$($B --name rose item type=items id=$ITEM_ID \
+  | jq -r '.result.record.description // ""' \
+  | grep -m1 -E "$MARK" \
+  | sed -E "s/$MARK//; s/^[[:space:]]+//; s/[[:space:]]+\$//")
+
+# empty PARENT_TITLE → not a child: skip the rest of this step
+PF=$(jq -nc --arg t "$PARENT_TITLE" '[["items","title","in",[$t]]]')
+$B --name rose list type=items filters="$PF" limit=1 \
+  | jq '.result.records[0] | {id, title, status, "public-url"}'
+```
+
+No record → **stop and report**: the marker names no item (exact-title match; never guess or fuzzy-match). The status change and its event stand; say so.
+
+Stamp the tally note on the parent. Its title is `Land: <child title>` — a note's identity is `(title, item)`, so the child's title keeps one note per child per parent:
+
+```bash
+NOW=$(date +%Y-%m-%dT%H:%M:%S)
+LINK=$($B --name rose item type=items id=$ITEM_ID \
+  | jq -r '.result.record | if (.["public-url"] | type) == "string"
+        and .["public-url"] != "" then .["public-url"]
+      else "https://backlog.demo.data-ui.com/#/app?type=items&id=\(.id)"
+      end')
+SUMMARY="$TITLE reached $STATE on $NOW, flipped by Rose"
+DESC="A child of this item: its description carries the marker."
+DESC="$DESC $SUMMARY. The child: $LINK"
+DATA=$(jq -nc --arg title "Land: $TITLE" --arg item "$PARENT_TITLE" \
+  --arg author "Rose" --arg date "$NOW" \
+  --arg summary "$SUMMARY" --arg desc "$DESC" \
+  '{title:$title, item:$item, kind:"Note", author:$author, date:$date,
+    summary:$summary, description:$desc}')
+$B --name rose insert type=notes data="$DATA" \
+    roles='["backlog-agents","contributors"]' | jq '.result'
+# => {"id":"<uuid>","inserted":true} — keep the id as $LAND_NOTE_ID
+```
+
+`inserted:false` → this child's tally note already stands on the parent (implement-plan stamped it at 50, or an earlier flip did): the status change stands, and the journal keeps the first stamp — take the returned id as `$LAND_NOTE_ID` and report its date; never retitle or reword it.
+
+Then count the parent's tally for the report:
+
+```bash
+$B --name rose list type=notes filters="$PF" limit=200 \
+  | jq -c '[.result.records[] | select(.title | startswith("Land: "))]
+      | {landed: length, children: map(.title[6:])}'
+```
+
+Donnie flips the parent to `60 Done` when every child in its dependency list appears there.
+
 ### 6. Verify and report
 
 Read both rows back (record `roles` ride `/api/item`, not `/api/list`):
@@ -93,11 +148,15 @@ $B --name rose item type=items id=$ITEM_ID \
 
 $B --name rose item type=notes id=$EVENT_ID \
   | jq '.result.record | {title, item, kind, author, date}'
+
+# the tally note — only when step 5b ran
+[ -n "$LAND_NOTE_ID" ] && $B --name rose item type=notes id=$LAND_NOTE_ID \
+  | jq -c '.result.record | {title, item, kind, author, date}'
 ```
 
-Check: item `status` is the new state; `updated-at` bumped; contributors include you when the 40+ rule fired; the event's title/author/date are right.
+Check: item `status` is the new state; `updated-at` bumped; contributors include you when the 40+ rule fired; the event's title/author/date are right; when step 5b ran, the tally note names the parent.
 
-Report to Donnie: the item title, **old → new** status, the contributors addition (if any), the event referenced by title (on re-entry, note the stale prior event's date), and the item's `public-url`. No transactions — if the event insert failed, the status change stands; say exactly what landed and what didn't.
+Report to Donnie: the item title, **old → new** status, the contributors addition (if any), the event referenced by title (on re-entry, note the stale prior event's date); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the insert came back `inserted:false` — and how many Land notes the parent holds); and the item's `public-url`. No transactions — if the event insert failed, the status change stands; if step 5b's parent lookup or note insert failed, the status change and the event stand; say exactly what landed and what didn't.
 
 ## Inputs
 
@@ -106,8 +165,8 @@ Report to Donnie: the item title, **old → new** status, the contributors addit
 
 ## Notes
 
-- Sequential writes: update, then event — never parallel.
-- The update verb's response has no `inserted` flag; duplicate-identity semantics apply only to the event insert.
+- Sequential writes: update, then event, then the tally note when the item is a child — never parallel.
+- The update verb's response has no `inserted` flag; duplicate-identity semantics apply to the event insert and to the `Land:` tally note alike.
 - The only filter issued here is the items title `in` lookup — never `["notes","item","eq",...]` (same-type `:eq` on a reference field 500s; backlog-api has the detail). Item targeting uses the bare uuid.
 - Errors from the update verb render as HTTP 4xx/5xx plus a JSON error body — report verbatim, no blind retries.
 - Context: "next" item = lowest queue-slot among non-`60 Done` items — flipping something into `60 Done` changes what is next.

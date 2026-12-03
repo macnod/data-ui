@@ -1954,7 +1954,7 @@ that rule lives in compile-field (page fields never reach it; see
 
 (defparameter *ui-keys*
   '(:label :widget :read-only :hide-label :help :precision :options :table
-     :filter-with :enabled-when :directory-type)
+     :filter-with :enabled-when :directory-type :caption)
   "Closed set of legal keys on a field :ui plist. An author key not in this list
 is a compile error.")
 
@@ -3155,6 +3155,27 @@ otherwise."
              got ~s"
             ~widget))))))
 
+(defun valid-caption-value (field-key ui)
+  "Check :caption on :ui: a keyword, and only legal with :widget :image
+or :image-list (the :directory-type precedent). Existence and storage of the
+named field are checked in compile-field (valid-caption-field), which sees the
+model. The :missing sentinel is load-bearing: a present nil must fail as a
+non-keyword, and getf cannot tell absent from present-nil. Signals via report-ve
+for the value and report-e for the widget scope otherwise."
+  (let ((caption (getf ui :caption :missing)))
+    (unless (eq caption :missing)
+      (unless (keywordp caption)
+        (report-ve "valid-caption-value"
+          ":caption on field ~s must be a keyword naming a field, ~
+           got ~s."
+          ~field-key ~caption))
+      (let ((widget (getf ui :widget)))
+        (unless (member widget '(:image :image-list))
+          (report-e "valid-caption-value"
+            ":caption is only valid with :widget :image or ~
+             :image-list; field ~s has :widget ~s."
+            ~field-key ~widget))))))
+
 (defun filter-with-kind (filter-with)
   "Effective kind of a :filter-with value: the value itself for the bare-keyword
 sugar, the :kind entry for the plist form, :invalid for anything else. Does not
@@ -3324,6 +3345,10 @@ Rejects:
   (valid-precision-value ui)
   (valid-table-value ui)
   (valid-directory-type-value ui)
+  ;; :caption grammar (keyword, image widget). Runs before the widget
+  ;; default is injected, and an image widget is only ever declared, so
+  ;; the author's :widget is the one checked.
+  (valid-caption-value field-key ui)
   (valid-filter-with-value ui)
   ;; :enabled-when value grammar (operators, row shape, literal shape).
   ;; Runs before the widget default is injected so a button without an
@@ -3392,6 +3417,41 @@ correct there). Returns the effective :source plist."
            (or omitted); field ~s of type ~s has :agg ~s."
           ~field-key ~type-key ~agg))
       (t source))))
+
+(defun valid-caption-field (model type-key field-key source caption-key)
+  ":private: Reference check for :ui :caption: CAPTION-KEY must name a
+stored text column of the type that supplies the image value — the
+field's :source :table, or the owning type when there is none — so one
+rule covers an own-row cover, a :target image field, a one-to-many
+gallery and an M2M list. The column must be :column t, :type :text,
+carry no :target, and not be the image field itself (a :column nil field
+is virtual, a :target field stores a UUID FK, a :type :list field holds
+many values; the pairing reads a view column, never a computed value).
+The raw definition equals the compiled one for these facts: compile-field
+copies :column and defaults :type to :text. The storage test mirrors
+valid-page-column. Signals report-e naming the image field, the owning
+type, the supplying type and the bad key."
+  (let* ((supplying-type (or (u:tree-get source :table) type-key))
+         (def (u:tree-get model supplying-type :fields caption-key)))
+    (unless def
+      (report-e "valid-caption-field"
+        ":caption ~s on field ~s of type ~s does not name a field ~
+         of ~s, the type that supplies the image."
+        ~caption-key ~field-key ~type-key ~supplying-type))
+    (unless (and (getf def :column)
+              (not (getf def :target))
+              (eq (or (getf def :type) :text) :text))
+      (report-e "valid-caption-field"
+        ":caption ~s on field ~s of type ~s must be a stored text ~
+         column of ~s with no :target (a :column nil field is ~
+         virtual, a :target field stores a UUID FK, a :type :list ~
+         field holds many values)."
+        ~caption-key ~field-key ~type-key ~supplying-type))
+    (when (eq caption-key field-key)
+      (report-e "valid-caption-field"
+        ":caption ~s on field ~s of type ~s names the image field ~
+         itself; it must name a text column of ~s."
+        ~caption-key ~field-key ~type-key ~supplying-type))))
 
 (defun compile-field (model type-key old-field-key new-field-key field-def)
   (loop
@@ -3676,6 +3736,27 @@ correct there). Returns the effective :source plist."
                 ~new-field-key ~type-key ~field-type))
             (valid-enabled-when-fields new-field-key type-key
               ew-rows model)))
+        ;; :caption (authored image captions): the keyword names a
+        ;; stored text column of the type that supplies the image —
+        ;; own row, :target, one-to-many gallery and M2M alike — and
+        ;; the compiled source gains :caption-alias-key in stage 3
+        ;; (compile-field-stage-2). Grammar is finalize-ui's
+        ;; (valid-caption-value, which runs below and reports every
+        ;; non-keyword value); existence is checked here, where the
+        ;; model and the effective :source are in view. Not on a
+        ;; rollup: measure values come from SQL array_agg, where the
+        ;; row-aligned pairing is not implemented.
+        (let ((caption-key (u:tree-get ui-val :caption)))
+          (when (keywordp caption-key)
+            ;; u:tree-get, never (getf model type-key :rollup): getf
+            ;; takes one indicator, so a third argument is its default.
+            (when (u:tree-get model type-key :rollup)
+              (report-e "compile-field"
+                ":caption is not valid on a rollup measure; ~
+                 field ~s of rollup ~s."
+                ~new-field-key ~type-key))
+            (valid-caption-field model type-key new-field-key source
+              caption-key)))
         (let* ((final-ui (when ui-val
                            (finalize-ui new-field-key ui-val)))
                 (final-def (if final-ui
@@ -3716,17 +3797,34 @@ SCOPE is NIL."
               (alias (u:tree-get model type-key :views view-key :aliases table-key column-key))
               (column (u:tree-get model type-key :views view-key :columns table-key column-key))
               (scope-alias (resolve-scope-alias
-                             model type-key view-key table-key scope)))
+                             model type-key view-key table-key scope))
+              ;; Authored captions: the caption column's view alias.
+              ;; TABLE-KEY is the supplying type (the :source :table,
+              ;; else the owning type), and valid-caption-field has
+              ;; already rejected a caption that is not one of its
+              ;; stored text columns, so the lookup resolves for the
+              ;; own-row shape and for every table-sourced list.
+              (caption-key (u:tree-get field-def :ui :caption))
+              (caption-alias (when caption-key
+                               (u:tree-get model type-key :views view-key
+                                 :aliases table-key caption-key))))
         (add-to-plist
           field-def
           (list
             :source (add-to-plist
                       (u:tree-get field-def :source)
-                      (list
-                        :alias-key (u:make-keyword alias)
-                        :column-name column
-                        :scope-alias scope-alias
-                        :scope-kind scope))))))
+                      (append
+                        (list
+                          :alias-key (u:make-keyword alias)
+                          :column-name column
+                          :scope-alias scope-alias
+                          :scope-kind scope)
+                        ;; Only a captioned field carries the key: an
+                        ;; uncaptioned field's :source plist stays
+                        ;; exactly as it was.
+                        (when caption-key
+                          (list :caption-alias-key
+                            (u:make-keyword caption-alias)))))))))
     ((and
        (u:tree-get field-def :source-sel :view)
        (u:tree-get field-def :source-all :view))
@@ -3934,6 +4032,38 @@ naming the colliding sibling key (the valid-field-names reserved-key precedent).
            "Field ~s on type ~s derives the synthetic permalink ~
             key ~s, which collides with a declared field; ~
             rename one of them."
+           ~field-key ~type-key ~sibling))))
+
+(defun caption-sibling-key (field-key)
+  ":private: The derived authored-caption sibling key for a captioned
+FIELD-KEY: \"<field-key>-captions\"."
+  (u:make-keyword (format nil "~a-captions" field-key)))
+
+(defun captioned-fields (compiled-fields)
+  ":private: Effective compiled field keys of every field whose :ui
+carries :caption (an :image / :image-list widget; the grammar and
+reference rules are valid-caption-value and valid-caption-field)."
+  (loop for field-key in compiled-fields by #'cddr
+    for field-def in (cdr compiled-fields) by #'cddr
+    when (u:tree-get field-def :ui :caption)
+    collect field-key))
+
+(defun valid-caption-sibling-keys (type-key compiled-fields)
+  ":private: Authored-caption synthetic-key compile guard (the
+valid-target-sibling-keys precedent): every captioned field derives
+\"<effective-field-key>-captions\" (caption-sibling-key), the record
+sibling that carries its {name, caption} pairs, and that key must not
+equal any effective compiled field key on the type — the sibling is
+appended beside the declared fields on list and item records, so a
+declared field of the same key would be shadowed. Signals report-e naming
+the colliding sibling key."
+  (let ((effective-keys (u:plist-keys compiled-fields)))
+    (loop for field-key in (captioned-fields compiled-fields)
+      for sibling = (caption-sibling-key field-key)
+      when (member sibling effective-keys)
+      do (report-e "valid-caption-sibling-keys"
+           "Field ~s on type ~s derives the caption sibling key ~s, ~
+            which collides with a declared field; rename one of them."
            ~field-key ~type-key ~sibling))))
 
 (defun target-identity-column (model target)
@@ -6455,6 +6585,7 @@ legal. Signals report-e."
           (fields (let ((compiled (compile-fields type-key
                                   augmented-model)))
                     (valid-target-sibling-keys type-key compiled)
+                    (valid-caption-sibling-keys type-key compiled)
                     (valid-sortable-target-fields augmented-model
                       type-key compiled)
                     (mark-suppressed-target-siblings augmented-model

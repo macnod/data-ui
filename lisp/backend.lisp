@@ -53,6 +53,37 @@ This is used for field-level scoping (e.g., :scope :user on a field source)."
     collect value into values
     finally (return (aggregate-values aggregation values))))
 
+(defun caption-pairs-for-id (view-result id-key id-value alias-key
+                             caption-alias &key scope-alias scope-value)
+  ":private: The authored caption pairs for one record, from the same
+VIEW-RESULT rows field-values-for-id walks: every row where ID-KEY is
+ID-VALUE (and SCOPE-ALIAS matches SCOPE-VALUE, when given) yields one
+(:name <path> :caption <text>) plist read off that single row — the image
+at ALIAS-KEY beside its caption at CAPTION-ALIAS — so a caption can never
+drift onto another image (two independently collapsed lists would pair
+unrelated values). A row with a null name, or a null or blank caption,
+yields nothing: a blank caption means no caption. The result does not
+depend on the field's :agg — a caption belongs to an image row — and is
+deduplicated with u:distinct-values, which keeps first-seen order (the
+field's own unsorted order; consumers still look a caption up by name,
+never by position). Deliberately not built on
+field-values-for-id or aggregate-values: a pair is never aggregated."
+  (loop for row in view-result
+    for name = (value-or-nil (getf row alias-key))
+    for caption = (value-or-nil (getf row caption-alias))
+    when (and
+           (equal (getf row id-key) id-value)
+           (or
+             (null scope-alias)
+             (equal (getf row scope-alias) scope-value))
+           (stringp name)
+           (stringp caption)
+           (> (length (string-trim
+                        '(#\space #\tab #\newline #\return) caption))
+              0))
+    collect (list :name name :caption caption) into pairs
+    finally (return (u:distinct-values pairs))))
+
 (defun alias-key-to-field-key (type-key alias-key)
   ":private: Returns the field key associated with ALIAS-KEY in the :VIEWS
 metadata for TYPE-KEY."
@@ -1115,34 +1146,44 @@ plist-to-json as {\"field\": ..., \"dir\": ...} / JSON null."
                      (add-roles-to-view type-key form user
                        (mapcar
                          (lambda (r)
-                           (let ((blanked
-                                   (blank-password-fields type-key r)))
-                             (if (and sibling-keys
-                                   (getf blanked :id)
-                                   (not (null view-result)))
-                               (append
-                                 (if (listp blanked) blanked
-                                   (list blanked))
-                                 (loop
-                                   for (field-key storage scope-alias
-                                          scope-kind)
-                                     on sibling-keys by (lambda (l)
-                                                          (nthcdr 4 l))
-                                   for value = (field-values-for-id
-                                                 view-result id-alias
-                                                 (getf blanked :id)
-                                                 storage :first
-                                                 :scope-alias scope-alias
-                                                 :scope-value
-                                                 (scope-value-for-kind
-                                                   scope-kind user))
-                                   when (and value
-                                          (not (equal value :null)))
-                                   collect (u:make-keyword
-                                             (format nil "~a-id"
-                                               field-key))
-                                   and collect value))
-                               blanked)))
+                           (let* ((blanked
+                                   (blank-password-fields type-key r))
+                                  (with-siblings
+                                      (if (and sibling-keys
+                                            (getf blanked :id)
+                                            (not (null view-result)))
+                                        (append
+                                          (if (listp blanked) blanked
+                                            (list blanked))
+                                          (loop
+                                            for (field-key storage scope-alias
+                                                   scope-kind)
+                                              on sibling-keys by (lambda (l)
+                                                                   (nthcdr 4 l))
+                                            for value = (field-values-for-id
+                                                          view-result id-alias
+                                                          (getf blanked :id)
+                                                          storage :first
+                                                          :scope-alias scope-alias
+                                                          :scope-value
+                                                          (scope-value-for-kind
+                                                            scope-kind user))
+                                            when (and value
+                                                   (not (equal value :null)))
+                                            collect (u:make-keyword
+                                                      (format nil "~a-id"
+                                                        field-key))
+                                            and collect value))
+                                      blanked)))
+                             ;; Authored captions ride list records too:
+                             ;; the "<field>-captions" sibling, appended
+                             ;; after the "<field>-id" loop so the caption
+                             ;; path cannot touch it. The helper returns nil
+                             ;; without a view-result (the measure path) and
+                             ;; on a model that declares no :caption.
+                             (append with-siblings
+                               (decorate-record-with-captions type-key
+                                 field-keys view-result user blanked))))
                          ;; 08b measure path: RECORDS are already
                          ;; field-key plists from the GROUP BY
                          ;; query. No Phase B collapse.
@@ -1901,6 +1942,48 @@ string. No resolver, no second query."
             value)))
       into pairs
       finally (return (apply #'append pairs)))))
+
+(defun decorate-record-with-captions (type-key field-keys view-result user
+                                      record)
+  ":private: Authored-caption sibling emission (the
+decorate-record-with-target-ids precedent): for each field in FIELD-KEYS
+whose compiled :source carries :caption-alias-key, append the pair
+\"<field-key>-captions\" = the (:name ... :caption ...) plists that
+caption-pairs-for-id builds from the already-computed VIEW-RESULT rows of
+RECORD, with the field's existing scope-args applied. The key is omitted
+entirely when there are no pairs (never a present nil, which plist-to-json
+renders as [] and JS reads as truthy). The field's own value keeps its
+shape — a :list value stays a list of strings for every existing consumer.
+Returns nil when VIEW-RESULT is nil (list-result's measure path): rollups
+cannot be captioned. rec itself stays clean, so internal callers never see
+the key. No resolver, no second query."
+  (when view-result
+    (let ((m *compiled-model*))
+      (loop
+        with id-alias = (u:tree-get m type-key :fields :id
+                         :source :alias-key)
+        for field-key in (cdr field-keys)
+        for field-def = (u:tree-get m type-key :fields field-key)
+        for caption-alias = (u:tree-get field-def :source
+                              :caption-alias-key)
+        when caption-alias
+        collect
+        (let* ((scope-alias
+                 (u:tree-get field-def :source :scope-alias))
+               (scope-kind
+                 (u:tree-get field-def :source :scope-kind))
+               (field-pairs
+                 (caption-pairs-for-id view-result id-alias
+                   (getf record :id)
+                   (u:tree-get field-def :source :alias-key)
+                   caption-alias
+                   :scope-alias scope-alias
+                   :scope-value (scope-value-for-kind scope-kind
+                                  user))))
+          (when field-pairs
+            (list (caption-sibling-key field-key) field-pairs)))
+        into pairs
+        finally (return (apply #'append pairs))))))
 
 (defun rec (id user &key (form :update-form) type-key (public t)
              (blank-passwords t))
@@ -3065,6 +3148,9 @@ Record permalinks: be-rec also decorates the record with a
 \"<field>-id\" UUID sibling for each requested singular-target
 field (omitted when the FK is null or suppression-marked) —
 the public read surface the View-form FK link consumes.
+Authored captions: likewise the \"<field>-captions\" sibling (the
+{name, caption} pairs of a field whose :ui declares :caption) for each
+requested captioned field — omitted when there are no pairs.
 Embedded child regions (plan 02): on :view-form fetches of a type
 that declares :children, be-rec attaches the emitted region spec
 beside :fields (region-spec-list — :type / :via as strings, :sort
@@ -3078,7 +3164,9 @@ callers (be-update, be-val, be-delete, be-action) never see it."
   (multiple-value-bind (result rows)
     (rec id user :form form :type-key type-key :public t)
     (let* ((record (getf result :record))
-           (record-type (or type-key (getf result :type))))
+           (record-type (or type-key (getf result :type)))
+           (field-keys (when record
+                         (form-field-keys record-type form))))
       (when record
         (setf (getf result :record)
           (car (decorate-records-with-caps record-type
@@ -3086,9 +3174,12 @@ callers (be-update, be-val, be-delete, be-action) never see it."
                    (append
                      (if (listp record) record (list record))
                      (decorate-record-with-target-ids record-type
-                       form
-                       (form-field-keys record-type form)
-                       rows user record)))
+                       form field-keys rows user record)
+                     ;; Authored captions: the "<field>-captions"
+                     ;; sibling, read off the same view-result rows
+                     ;; as the permalink siblings above.
+                     (decorate-record-with-captions record-type
+                       field-keys rows user record)))
                  user)))
         ;; Public pages: :public-url on the wire record (fresh guest
         ;; check; omitted, never nil). A forward call into

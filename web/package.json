@@ -14,7 +14,8 @@
     "test:saved-views": "node src/savedViews.test.mjs",
     "test:public-link": "node src/publicLink.test.mjs",
     "test:styling-html": "node src/stylingHtml.test.mjs",
-    "test:picker-search": "node src/pickerSearch.test.mjs"
+    "test:picker-search": "node src/pickerSearch.test.mjs",
+    "test:image-captions": "node src/imageCaptions.test.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

@@ -4836,6 +4836,79 @@ EOF
               "the part 1 printf format is identical in both files"
 }
 
+test_ci_quicklisp_pin_mirrors_dockerfile() {
+    # CI (.github/workflows/ci.yaml) carries the third copy of the
+    # Quicklisp dist pin, both parts, and each part fails in its own
+    # silent way. A part 1 after the Roswell action comes too late —
+    # the action's sbcl-bin install is the first `ros` command there,
+    # i.e. the bootstrap — and a part 2 after `make install-dependencies`
+    # enforces nothing; either leaves CI on the rolling dist, red or
+    # green by luck. A parser of the workflow's own could pin a wrong
+    # dist consistently, since part 2 checks the installed dist against
+    # the same parse.
+    local real="$REPO_ROOT/Dockerfile"
+    local ci="$REPO_ROOT/.github/workflows/ci.yaml"
+    assert_file "$ci"
+
+    # 1. The parser, by behavior: the workflow's own url="$(...)" line,
+    #    run by bash in a scratch directory where Dockerfile is the
+    #    fixture, must return what the bake's parser returns for it.
+    source_host_fns
+    local parse_line d f wf_url
+    parse_line=$(grep -m1 "^ *url=" "$ci")
+    assert_contains "$parse_line" 'ARG QUICKLISP_DISTINFO_URL=' \
+              "the workflow carries a QUICKLISP_DISTINFO_URL parse line"
+    d="$H/ci-parse"
+    mkdir -p "$d"
+    cat > "$d/two-args" <<'EOF'
+ARG ROSWELL_VERSION="v23.10.14.114"
+ARG QUICKLISP_DISTINFO_URL="http://beta.quicklisp.org/dist/quicklisp/2026-01-01/distinfo.txt"
+ARG SBCL_VERSION="2.5.10"
+ARG QUICKLISP_DISTINFO_URL="http://beta.quicklisp.org/dist/quicklisp/2099-01-01/distinfo.txt"
+EOF
+    printf 'ARG SBCL_VERSION="2.5.10"\n' > "$d/no-arg"
+    for f in "$real" "$d/two-args" "$d/no-arg"; do
+        cp "$f" "$d/Dockerfile"
+        wf_url=$(cd "$d" && eval "$parse_line" && printf '%s' "${url:-}")
+        assert_eq "$wf_url" "$(dockerfile_quicklisp_distinfo_url "$f")" \
+                  "the workflow's parser agrees with the bake's on $(basename "$f")"
+    done
+    assert_contains "$(dockerfile_quicklisp_distinfo_url "$real")" '/dist/quicklisp/' \
+              "the real Dockerfile has a pin for the parsers to agree on — the loop above is not vacuous"
+
+    # 2. Part 1: the opt, in the Dockerfile's printf format, written once.
+    assert_eq "$(grep -o "printf 'quicklisp\.dist[^']*'" "$real")" \
+              "$(grep -o "printf 'quicklisp\.dist[^']*'" "$ci")" \
+              "the part 1 printf format is identical in Dockerfile and workflow"
+    assert_eq "$(grep -c "printf 'quicklisp\.dist" "$ci")" "1" \
+              "the workflow writes the opt once"
+
+    # 3. Part 2: the Dockerfile's three --eval strings, fail-closed.
+    local evals_dockerfile evals_ci part2_run
+    evals_dockerfile=$(pin_part2_evals "$real")
+    evals_ci=$(pin_part2_evals "$ci")
+    assert_eq "$evals_dockerfile" "$evals_ci" \
+              "the workflow's part 2 carries the Dockerfile's three --eval strings, byte for byte"
+    assert_eq "$(printf '%s\n' "$evals_ci" | wc -l)" "3" \
+              "three --evals extracted from the workflow"
+    part2_run=$(sed -n '/Quicklisp dist pin, part 2/,/--quit/p' "$ci" \
+                    | grep -m1 'ros run')
+    assert_contains "$part2_run" '--disable-debugger' \
+              "the workflow's part 2 carries --disable-debugger"
+    assert_not_contains "$(cat "$ci")" 'quicklisp.txt' \
+              "the workflow never names the rolling pointer"
+
+    # 4. Placement: part 1 before the Roswell action; part 2 after it
+    #    and before the dependency install.
+    local action_line part1_line part2_line install_line
+    action_line=$(grep -n 'uses: macnod/roswell-action' "$ci" | cut -d: -f1)
+    part1_line=$(grep -n "printf 'quicklisp\.dist" "$ci" | cut -d: -f1)
+    part2_line=$(grep -n 'ros run -- --disable-debugger' "$ci" | cut -d: -f1)
+    install_line=$(grep -n 'run: make install-dependencies' "$ci" | cut -d: -f1)
+    assert_eq "$((part1_line < action_line))$((part2_line > action_line))$((part2_line < install_line))" "111" \
+              "in the workflow, part 1 precedes the Roswell action; part 2 follows it and precedes make install-dependencies"
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -5049,6 +5122,7 @@ main() {
     t aws_fn_scalar_runs_script_functions
     t host_ros_replay_is_clean
     t host_quicklisp_pin_mirrors_dockerfile
+    t ci_quicklisp_pin_mirrors_dockerfile
     t host_nvme_by_id_keeps_the_vol_prefix
 
     echo

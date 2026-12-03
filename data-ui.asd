@@ -101,4 +101,5 @@
                 (:file "reset-tables-tests")
                 (:file "request-serialization-tests")
                 (:file "saved-views-tests")
-                (:file "id-array-tests")))))
+                (:file "id-array-tests")
+                (:file "caption-tests")))))

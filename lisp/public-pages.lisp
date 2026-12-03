@@ -132,13 +132,27 @@ list-result records)."
            (not (getf field-def :suppress-sibling)))
     collect sibling))
 
+(defun public-record-caption-keys (type-key field-keys)
+  ":private: The authored-caption \"<field>-captions\" sibling keys
+for the captioned fields in FIELD-KEYS (decorate-record-with-captions
+emits these on be-rec and list-result records; a key is present only
+when the field has pairs)."
+  (loop for key in field-keys
+    for field-def = (u:tree-get *compiled-model* type-key :fields key)
+    for caption-alias = (u:tree-get field-def :source
+                          :caption-alias-key)
+    when caption-alias
+    collect (caption-sibling-key key)))
+
 (defun project-public-record (type-key record field-keys)
-  ":private: Rebuild RECORD keeping only :id, the FIELD-KEYS, and the
-  \"<field>-id\" siblings present on the record. The envelope's own
+  ":private: Rebuild RECORD keeping only :id, the FIELD-KEYS, the
+  \"<field>-id\" siblings and the authored-caption \"<field>-captions\"
+  siblings present on the record. The envelope's own
   decorations (:roles, :update / :delete caps) never survive the
   rebuild, and neither does any field the View form did not name."
   (let ((keys (append (cons :id field-keys)
-                (public-record-sibling-keys type-key field-keys))))
+                (public-record-sibling-keys type-key field-keys)
+                (public-record-caption-keys type-key field-keys))))
     (loop for key in keys
       for value = (getf record key)
       when value
@@ -190,8 +204,10 @@ wrapper (:record <projected plist> :created-at <string> :updated-at
 body printer never sees them. Reads (be-list TYPE-KEY *guest-user*
 :form :view-form :skip-allowed-values t) with the given :sort, :limit
 (nil unless given), and :filters; projects each record through
-public-view-field-keys plus :id plus the \"<field>-id\" siblings; and
-attaches record-timestamps once for the batch. NIL immediately when
+public-view-field-keys plus :id plus the
+\"<field>-id\" siblings and the authored-caption
+\"<field>-captions\" siblings; and attaches record-timestamps once
+for the batch. NIL immediately when
 (public-type-p TYPE-KEY) is false — eligibility lives in the read
 helpers, not only in the route, so a direct call on a scoped,
 guest-disabled, user-setting, or role-less type reads nothing. Never
@@ -461,7 +477,7 @@ section.children{margin-top:2rem;border-top:1px solid #eee;padding-top:1rem}
 section.children h2{font-size:1.1rem}
 .child{margin:.75rem 0;padding:.5rem .75rem;border:1px solid #eee;border-radius:6px}
 .child .meta{margin:.15rem 0 .35rem}
-footer.site{border-top:1px solid #eee;margin-top:2rem;padding:.75rem 1rem;color:#888;font-size:.9rem}
+footer.site{border-top:1px solid #eee;margin:2rem auto;padding:.75rem 1rem;color:#888;font-size:.9rem;text-align:center;max-width:44rem}
 footer.site .slot{margin:0 0 .5rem 0}
 ul.index{list-style:none;padding:0}
 ul.index li{margin:.5rem 0}"

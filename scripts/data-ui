@@ -221,6 +221,13 @@ docs
 stop
     Stops the database container and removes it. This is normally not necessary.
 
+stop-repl-db
+    Stops and removes the dev REPL database container and its volume
+    (the throwaway 5444 database of 'repl' with no profile). The manual
+    fix for a 'repl' session that died without cleaning up (Emacs
+    killed, for example) and left port 5444 in use. Takes no argument:
+    a named REPL shares its profile's database with its app.
+
 field <model-name> <field-name>
     Read a top-level field from a model file (models/<model-name>.lisp
     or models/local/<model-name>.lisp, set-model's order).
@@ -1843,6 +1850,28 @@ function stop_database_quietly {
     # --volumes does not touch anyway).
     echo "Stopping and removing database container and volumes"
     compose down --volumes &>/dev/null
+}
+
+function stop_repl_db {
+    # 'stop-repl-db': manual teardown of the dev REPL database (the
+    # throwaway 5444 container of 'repl' with no profile) for a session
+    # that died before its stop_database_quietly ran. A session killed
+    # with its Emacs (the hangup reaches the script too) never gets
+    # there, and the next 'repl' dies in preflight: port 5444 is
+    # already in use. Manual by design: 'repl' installs no exit trap,
+    # so an orphaned database keeps its data until this verb runs.
+    cd "$(canonical_checkout_root)" 2>/dev/null || true
+    # Pinned, never export_repl_environment: its := defaults keep
+    # pre-set values, and a shell that inherited a profile's
+    # environment (the :deploy-model hook inherits its host profile's)
+    # would aim 'down --volumes' at that profile's database. These two
+    # are the whole identity 'compose down' acts on: -p names the
+    # project (container and network labels), and the file declares the
+    # volume, whose name is ${DB_CONTAINER}-pgdata.
+    DB_CONTAINER=pg-data-ui-repl
+    DB_DOCKER_COMPOSE=tests/docker-compose-pg-data-ui-repl.yaml
+    export DB_CONTAINER DB_DOCKER_COMPOSE
+    stop_database
 }
 
 function export_repl_environment {
@@ -7244,6 +7273,12 @@ case "$ACTION" in
         cd "$(canonical_checkout_root)" 2>/dev/null || true
         export_test_environment
         stop_database
+        ;;
+    stop-repl-db)
+        [[ -z "${2:-}" ]] || die "stop-repl-db takes no arguments (the dev" \
+            "REPL database only; a named REPL's database belongs" \
+            "to its profile)."
+        stop_repl_db
         ;;
     field)
         cd "$(canonical_checkout_root)" 2>/dev/null || true

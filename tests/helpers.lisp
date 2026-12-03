@@ -1015,6 +1015,23 @@ derived value is asserted there)."
     (explain! results)
     (when collect results)))
 
+(defun run-caption-tests (&optional collect)
+  "Authored image captions (:ui :caption on :image / :image-list):
+  the compile rules as pure compile-model probes (no model needed)
+  and the \"<field>-captions\" {name, caption} sibling on the
+  captions-test fixture (seeded by seed-captions-fixture, defined in
+  tests/caption-tests.lisp)."
+  (let ((results
+          (append
+            ;; Compile probes (pure compile-model, no DB)
+            (run 'caption-compile)
+            ;; Values: be-list / be-rec / rec, the column dump, the
+            ;; wire, fe-fields, the public projection, be-update
+            (with-model "captions-test" #'seed-captions-fixture
+              (run 'caption-values)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-wire-null-tests (&optional collect)
   "REST wire shape of record values: nil scalars as JSON null, list
 fields and envelope collections as []. Runs on the modelbank-test
@@ -1504,6 +1521,7 @@ groups."
                    ("default-sort"   . run-default-sort-tests)
                    ("filtered-rollup" . run-filtered-rollup-tests)
                    ("agg-distinct"    . run-agg-distinct-tests)
+                   ("caption"         . run-caption-tests)
                    ("update-permission" . run-update-permission-tests)
                    ("row-write"      . run-row-write-tests)
                    ("spawn"          . run-spawn-tests)

@@ -28,6 +28,8 @@ import { hashPermalink, bestLinkUrl } from './publicLink'
 import { slotFromInfo, headingStyleFromInfo } from './stylingHtml'
 import { Markdown } from './Markdown'
 import { MarkdownWithToc } from './MarkdownWithToc'
+import { captionFor, fieldCaptions } from './imageCaptions'
+import type { ImageCaption } from './imageCaptions'
 import { PageDescription } from './PageDescription'
 import { FieldHelp } from './FieldHelp'
 import { composeReply, normalizeRoles, lastOffset,
@@ -123,6 +125,12 @@ interface Field {
   // View-form FK link gate — emitted on suppressed shapes too
   // (the sibling id's absence withholds the link, not this key).
   target?: string
+  // :caption wire value (:widget :image / :image-list only): the
+  // field key whose text column captions the image. Keyword →
+  // downcased string (plist-to-json), e.g. "cover-caption". Gates
+  // reading the record's "<field>-captions" sibling — the
+  // {name, caption} pairs the lightbox looks its path up in.
+  caption?: string
 }
 
 // What a region field's render needs beyond the field itself:
@@ -997,7 +1005,9 @@ function Region({ spec, parentId, onShowAll }: {
                       }}
                       title={text || undefined}
                     >
-                      {renderCellValue(rec[f], field)}
+                      {renderCellValue(
+                        rec[f], field,
+                        fieldCaptions(rec, field, f))}
                     </td>
                   )
                 })}
@@ -1011,7 +1021,10 @@ function Region({ spec, parentId, onShowAll }: {
                     {viewFieldKeys.map(f => (
                       <FieldRow key={f} field={viewForm[f]}>
                         {renderReadOnlyField(
-                          viewForm[f], rec[f])}
+                          viewForm[f], rec[f],
+                          { fieldKey: f, record: rec,
+                            viewTypeList: [], isViewForm: false,
+                            open: null })}
                       </FieldRow>
                     ))}
                     <div style={{
@@ -1654,7 +1667,7 @@ function cellText(val: any, field: Field): string {
 }
 
 function renderCellValue(
-  val: any, field: Field
+  val: any, field: Field, captions?: ImageCaption[]
 ): React.ReactNode {
   const widget = field['widget'] || ''
   const text = cellText(val, field)
@@ -1689,6 +1702,7 @@ function renderCellValue(
     return (
       <ThumbnailGrid
         type={field.table || ''} paths={sorted} size={40} max={1}
+        captions={captions}
       />
     )
   }
@@ -1699,6 +1713,7 @@ function renderCellValue(
     return (
       <ThumbnailGrid
         type={field.table || ''} paths={[path]} size={40}
+        captions={captions}
       />
     )
   }
@@ -1778,10 +1793,12 @@ function CellChip({ value, active, nav, onFilter, onOpen,
 }
 
 function ImagePreview({
-  type, path
+  type, path, captions
 }: {
   type: string
   path: string
+  // The record's "<field>-captions" sibling, handed to the lightbox.
+  captions?: ImageCaption[]
 }) {
   const [open, setOpen] = useState(false)
   const name = basename(path)
@@ -1813,6 +1830,7 @@ function ImagePreview({
         <ImageModal
           type={type}
           paths={[path]}
+          captions={captions}
           index={0}
           onClose={() => setOpen(false)}
           onNavigate={() => {}}
@@ -1963,8 +1981,9 @@ function renderFormField(
 // --- Image helpers ---
 
 // Stored image values are full paths; the basename is the
-// display/download name (alt text, download suggestion), the full
-// path is the lightbox caption.
+// display/download name (thumbnail alt, download suggestion). The
+// full path is the lightbox caption's fallback: an authored caption
+// (the record's "<field>-captions" sibling) wins over it.
 function basename(path: string): string {
   return path.split('/').pop() || path
 }
@@ -1977,13 +1996,17 @@ function fileUrl(type: string, path: string): string {
 }
 
 function ImageModal({
-  type, paths, index, onClose, onNavigate
+  type, paths, index, onClose, onNavigate, captions
 }: {
   type: string
   paths: string[]
   index: number
   onClose: () => void
   onNavigate: (index: number) => void
+  // The record's "<field>-captions" sibling: {name, caption}
+  // pairs. An authored caption for the current path replaces the
+  // path in the strip; absent → the path (the shipped slice).
+  captions?: ImageCaption[]
 }) {
   // Live values through refs (the fetchListRef pattern): the
   // keyboard handler must not close over `paths` or `index` —
@@ -2006,10 +2029,14 @@ function ImageModal({
   // token rotates mid-session — a pre-baked src would hold the
   // dead token for the life of this open.
   const currentPath = paths[i]
+  // An authored caption wins; the full stored path is the
+  // fallback. filename stays the basename for download.
+  const authored = captionFor(captions, currentPath)
   const current = {
     src: fileUrl(type, currentPath),
     filename: basename(currentPath),
-    caption: currentPath
+    caption: authored || currentPath,
+    alt: authored || basename(currentPath)
   }
 
   useEffect(() => {
@@ -2108,10 +2135,10 @@ function ImageModal({
         </a>
         <button type="button" onClick={onClose}>Close</button>
       </div>
-      {/* Caption strip: the image's full stored path (the
+      {/* Caption strip: the authored caption when the record has
+          one for this path, else the image's full stored path (the
           disambiguator for same-named files). `filename` stays the
-          basename for download/alt; this slot is the hook point for
-          the Post MVP authored-caption layer. */}
+          basename for download; `alt` follows the caption. */}
       {current.caption && (
         <div
           onClick={e => e.stopPropagation()}
@@ -2130,7 +2157,7 @@ function ImageModal({
       )}
       <img
         src={current.src}
-        alt={current.filename}
+        alt={current.alt}
         onClick={e => e.stopPropagation()}
         style={{
           maxWidth: '90vw',
@@ -2150,11 +2177,14 @@ const modalLinkStyle: React.CSSProperties = {
 }
 
 function ThumbnailGrid({
-  type, paths, size, max
+  type, paths, size, max, captions
 }: {
   type: string
   paths: string[]
   size?: number
+  // The record's "<field>-captions" sibling, handed to the lightbox.
+  // Thumbnail labels and thumbnail alt stay the basename.
+  captions?: ImageCaption[]
   // Render at most `max` thumbnails; the lightbox still pages
   // through the full `paths` list (indices align because the
   // shown thumbnails are a prefix slice).
@@ -2222,6 +2252,7 @@ function ThumbnailGrid({
           type={type}
           paths={paths}
           index={modalIndex}
+          captions={captions}
           onClose={() => setModalIndex(null)}
           onNavigate={setModalIndex}
         />
@@ -2312,6 +2343,8 @@ function renderReadOnlyField(
     return (
       <ThumbnailGrid
         type={field.table || ''} paths={paths}
+        captions={fieldCaptions(ctx?.record, field,
+          ctx?.fieldKey)}
       />
     )
   }
@@ -2324,6 +2357,8 @@ function renderReadOnlyField(
     return (
       <ImagePreview
         type={field.table || ''} path={path}
+        captions={fieldCaptions(ctx?.record, field,
+          ctx?.fieldKey)}
       />
     )
   }
@@ -7096,13 +7131,17 @@ function App() {
             }
 
             if (fieldMeta['read-only'] === true) {
-              // Edit/Add read-only fields stay exactly as they
-              // are — no ctx, no link branch.
+              // Edit/Add read-only fields stay plain: the ctx
+              // carries the record for captions only — the link
+              // branch stays shut because isViewForm is false and
+              // open is null (the page body's existing spelling).
               return (
                 <FieldRow key={f} field={fieldMeta}>
                   {renderReadOnlyField(
-                    fieldMeta, formValues[f]
-                  )}
+                    fieldMeta, formValues[f],
+                    { fieldKey: f, record: formValues,
+                      viewTypeList: [], isViewForm: false,
+                      open: null })}
                 </FieldRow>
               )
             }
@@ -7499,7 +7538,9 @@ function App() {
                           />
                         </span>
                       )
-                      : renderCellValue(rec[f], field)}
+                      : renderCellValue(
+                          rec[f], field,
+                          fieldCaptions(rec, field, f))}
                   </td>
                 )
               })}

@@ -1,5 +1,5 @@
 ---
-description: "Implement one backlog item from the production Data UI Backlog app (backlog.demo.data-ui.com) end to end, as the invoking agent's own machine account. Starts only from 30 Ready (flips the item to 40 Implementing with a '→ 40 Implementing' journal Event) or 40 Implementing (resumes an interrupted run — no duplicate event); every other state stops and asks. Plan source: the item's canonical 'Plan: <item title>' row (kind Simple or Synthesized); 2+ Independents without one → stop and suggest synthesize-plan; a lone Independent → stop and ask; no plans → the item's own description, flagged. Guards the data-ui git repo clean and the live image up before any write. Invoking the skill is Donnie's explicit permission to edit Lisp files for the item; changes are left unstaged, the final gate is scripts/data-ui tests, and on completion the item is flipped to 50 Code Complete with an event plus an implementation-summary journal Note. 60 Done stays Donnie's — he reviews, commits, and flips. Use when Donnie asks to implement, work, or start a backlog item ('implement X', 'start implementing X', '/implement-plan <item title>'). Project-scoped to data-ui; works from any harness (Emacs gptel, OpenCode) on evo-x2."
+description: "Implement one backlog item from the production Data UI Backlog app (backlog.demo.data-ui.com) end to end, as the invoking agent's own machine account. Starts only from 30 Ready (flips the item to 40 Implementing with a '→ 40 Implementing' journal Event) or 40 Implementing (resumes an interrupted run — no duplicate event); every other state stops and asks. Plan source: the item's canonical 'Plan: <item title>' row (kind Simple or Synthesized); 2+ Independents without one → stop and suggest synthesize-plan; a lone Independent → stop and ask; no plans → the item's own description, flagged. Guards the data-ui git repo clean and the live image up before any write. Invoking the skill is Donnie's explicit permission to edit Lisp files for the item; changes are left unstaged, the final gate is scripts/data-ui tests, and on completion the item is flipped to 50 Code Complete with an event plus an implementation-summary journal Note; when the item's description carries a `Parent: <title>` marker (a child item), the parent's journal also gets a `Land: <child title>` tally note. 60 Done stays Donnie's — he reviews, commits, and flips. Use when Donnie asks to implement, work, or start a backlog item ('implement X', 'start implementing X', '/implement-plan <item title>'). Project-scoped to data-ui; works from any harness (Emacs gptel, OpenCode) on evo-x2."
 name: implement-plan
 ---
 
@@ -83,7 +83,7 @@ $B --name rose item type=plans id=$PLAN_ID \
 Both checks precede every write — a failed guard leaves the app untouched.
 
 - **Repo clean.** `git -C ~/common-lisp/data-ui status --porcelain` must output nothing. Untracked files count — including this family's own skill dirs awaiting Donnie's commit; he commits them first. Not empty → stop, show him the output; the house rule is that Donnie provides a clean repo.
-- **Live image up.** `(eval-in-data-ui "(lisp-implementation-type)")` must return a value — via the `Eval` tool (Emacs harnesses) or `emacsclient -e` (OpenCode; see global.md → Elisp Access for quoting). Error or no socket → stop; ask Donnie to start the Data UI image and Slime. Never start Emacs yourself, never pass `-a` to emacsclient.
+- **Live image up.** `(eval-in-data-ui "(lisp-implementation-type)")` must return a value — via the `Eval` tool (Emacs harnesses) or `emacsclient -s "$(~/r/elisp/ai/agents/emacs-instances --slime)" -e` (OpenCode; see global.md → Elisp Access — find the Emacs instance first: a bare `emacsclient` lands in an instance without Slime and answers `Not connected` while the image is fine). Error, `emacs-instances --slime` exit 1 (no instance holds a Slime connection), or no socket → stop; ask Donnie to start the Data UI image and Slime. Never start Emacs yourself, never pass `-a` to emacsclient.
 
 ### 6. Flip to 40 Implementing (or resume)
 
@@ -128,10 +128,10 @@ The invocation of this skill is Donnie's explicit permission to edit Lisp source
 
 - Re-read the doc for each area before touching it: `docs/model-reference.md` (models/fixtures), `docs/lisp-style.md` (any Lisp), `docs/hook-registry.md` (hook code) — plus whichever doc AGENT.md names for the area (`docs/rest.md` for the REST layer, `docs/deployment.md` for deploy work, ...).
 - Track the implementation steps with your harness's todo/task-list mechanism.
-- After editing any `.lisp` or `.el` file: verify parentheses — `(ai-check-parens "<file>")` via the `Eval` tool or `emacsclient -e` — then reload it into the live image before testing anything (`eval-in-data-ui` with `(load "...")`; `(hard-reset)` when the change is broad), or you test stale code. Mind the `rest.lisp` reload gotcha in AGENT.md.
+- After editing any `.lisp` or `.el` file: verify parentheses — `(ai-check-parens "<file>")` via the `Eval` tool or `emacsclient -s <socket> -e` (the resolved Slime instance) — then reload it into the live image before testing anything (`eval-in-data-ui` with `(load "...")`; `(hard-reset)` when the change is broad), or you test stale code. Mind the `rest.lisp` reload gotcha in AGENT.md.
 - Test only through `tests/helpers.lisp` runners; you may add a `run-*` helper there (agents are explicitly permitted to modify that file), but the test suites themselves still need human permission. Test models come only from `models/test/`. Long in-image suites use the background-thread + file pattern (60s eval timeout — never poll with sleeps).
 - Frontend changes: `npm install && npm run build` in `web/` — without the build, changes are invisible.
-- **Final gate:** `scripts/data-ui tests` (full suite against the code on disk, isolated test database) must pass before the wrap-up writes of steps 8–9.
+- **Final gate:** `scripts/data-ui tests` (full suite against the code on disk, isolated test database) must pass before the wrap-up writes of steps 8–9b.
 - Never stage or commit anything. All changes stay unstaged for Donnie's review.
 - In-session direction from Donnie overrides the plan document where they conflict — record every deviation in the summary note.
 - **Cannot complete** (blocked, tests failing, plan turns out wrong)? Stop implementing. Leave the item at `40 Implementing` — no 50 flip, no summary note — and report exactly where the work stands: files touched, what is done, what is not, and why. A later run resumes at 40.
@@ -177,6 +177,62 @@ $B --name rose insert type=notes data="$DATA" \
 
 `inserted:false` → a prior run already filed this note (an interrupted run that got as far as the note). Stop and ask Donnie whether to update the existing row — never re-file under a retitled name.
 
+### 9b. Note the parent, when the item is a child
+
+A **child item** carries a marker line in its description: `Parent: <item title>` — plain text, spelled exactly `Parent:`, the line starting with it (an optional list bullet before it is tolerated), the rest of the line the parent's exact title. Each child that reaches code complete adds one tally note to its parent's journal, so an umbrella item (for example "Blog project") can be closed once every child in its dependency list has landed. Nothing here touches the parent's state — its Open → Implementing → Done path is Donnie's.
+
+Detect the marker and resolve the parent by exact title (the title `in` filter is `:eq`-bug-safe):
+
+```bash
+MARK='^[[:space:]]*([-*+][[:space:]]+)?Parent:'
+PARENT_TITLE=$($B --name rose item type=items id=$ITEM_ID \
+  | jq -r '.result.record.description // ""' \
+  | grep -m1 -E "$MARK" \
+  | sed -E "s/$MARK//; s/^[[:space:]]+//; s/[[:space:]]+\$//")
+
+# empty PARENT_TITLE → not a child: skip the rest of this step
+PF=$(jq -nc --arg t "$PARENT_TITLE" '[["items","title","in",[$t]]]')
+$B --name rose list type=items filters="$PF" limit=1 \
+  | jq '.result.records[0] | {id, title, status, "public-url"}'
+```
+
+No record → **stop and report**: the marker names no item (exact-title match; never guess or fuzzy-match). The child's own bookkeeping is complete by now — the 50 flip, its event and the summary note all stand — so this is a partial failure for step 10's report, not a reason to redo anything.
+
+Stamp the tally note on the parent. Its title is `Land: <child title>` — a note's identity is `(title, item)`, so the child's title keeps one note per child per parent:
+
+```bash
+NOW=$(date +%Y-%m-%dT%H:%M:%S)
+LINK=$($B --name rose item type=items id=$ITEM_ID \
+  | jq -r '.result.record | if (.["public-url"] | type) == "string"
+        and .["public-url"] != "" then .["public-url"]
+      else "https://backlog.demo.data-ui.com/#/app?type=items&id=\(.id)"
+      end')
+SUMMARY="$ITEM_TITLE reached 50 Code Complete on $NOW, by Rose"
+DESC="A child of this item: its description carries the marker."
+DESC="$DESC $SUMMARY. The implementation summary is on its journal:"
+DESC="$DESC $LINK"
+DATA=$(jq -nc --arg title "Land: $ITEM_TITLE" --arg item "$PARENT_TITLE" \
+  --arg author "Rose" --arg date "$NOW" \
+  --arg summary "$SUMMARY" --arg desc "$DESC" \
+  '{title:$title, item:$item, kind:"Note", author:$author, date:$date,
+    summary:$summary, description:$desc}')
+$B --name rose insert type=notes data="$DATA" \
+    roles='["backlog-agents","contributors"]' | jq '.result'
+# => {"id":"<uuid>","inserted":true} — keep the id as $LAND_NOTE_ID
+```
+
+`inserted:false` → this child's tally note already stands on the parent (an earlier run reached 50, the item was reopened and implemented again): the journal keeps the first stamp — take the returned id as `$LAND_NOTE_ID` and report its date; never retitle or reword it.
+
+Then count the parent's tally for the report:
+
+```bash
+$B --name rose list type=notes filters="$PF" limit=200 \
+  | jq -c '[.result.records[] | select(.title | startswith("Land: "))]
+      | {landed: length, children: map(.title[6:])}'
+```
+
+Donnie flips the parent to `60 Done` when every child in its dependency list appears there.
+
 ### 10. Verify and report
 
 ```bash
@@ -188,11 +244,15 @@ for ID in $EVENT_40_ID $EVENT_50_ID $NOTE_ID; do
   $B --name rose item type=notes id=$ID \
     | jq -c '.result.record | {title, kind, author, date}'
 done
+
+# the tally note — only when step 9b ran
+[ -n "$LAND_NOTE_ID" ] && $B --name rose item type=notes id=$LAND_NOTE_ID \
+  | jq -c '.result.record | {title, item, kind, author, date}'
 ```
 
-Check: item `status` is `50 Code Complete`; `contributors` include Donnie and you; `updated-at` bumped; each event and the note exist with the right author and date.
+Check: item `status` is `50 Code Complete`; `contributors` include Donnie and you; `updated-at` bumped; each event and the note exist with the right author and date; when step 9b ran, the tally note names the parent.
 
-Report to Donnie: the item title and its full state path (`30 → 40 → 50`, or `40 → 50` resuming, with the original-start date on a resume); the plan source used (canonical plan title + kind — noting title drift — or **item description, flagged**); files touched; test results including the final gate (`scripts/data-ui tests`) and the frontend build when `web/` changed; the events and note referenced by title (noting stale prior ones by date); the item's `public-url`. **All changes are unstaged** — he reviews, commits, then flips `60 Done` (by hand or change-item-state). No transactions — on partial failure say exactly what landed: a failed 50-flip leaves the work real but the item at `40 Implementing` (re-run step 8); a failed note insert leaves both flips standing (re-run step 9).
+Report to Donnie: the item title and its full state path (`30 → 40 → 50`, or `40 → 50` resuming, with the original-start date on a resume); the plan source used (canonical plan title + kind — noting title drift — or **item description, flagged**); files touched; test results including the final gate (`scripts/data-ui tests`) and the frontend build when `web/` changed; the events and note referenced by title (noting stale prior ones by date); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the insert came back `inserted:false` — and how many Land notes the parent holds); the item's `public-url`. **All changes are unstaged** — he reviews, commits, then flips `60 Done` (by hand or change-item-state). No transactions — on partial failure say exactly what landed: a failed 50-flip leaves the work real but the item at `40 Implementing` (re-run step 8); a failed note insert leaves both flips standing (re-run step 9); a failed parent lookup or tally-note insert leaves all of that standing (re-run step 9b once the marker names a real item).
 
 ## Inputs
 
@@ -206,7 +266,7 @@ Report to Donnie: the item title and its full state path (`30 → 40 → 50`, or
 - **The plan-source chain is stateless** — a resume resolves it the same way: the canonical plan is the kind-`Simple`-or-`Synthesized` row among the plans referencing the item. Title drift from a later item retitle doesn't change that (the kind marks canonical, not the title); only the conventional name drifts.
 - The only filters issued here are the items title `in` lookup, that same row applied to `type=notes` (journal reads) and `type=plans` (plan-source resolution). Never `["plans","item","eq",...]` or `["notes","item","eq",...]` (same-type `:eq` on a reference field 500s; backlog-api has the detail).
 - The clean-repo gate counts untracked files — this family's own skill dirs block the first run until Donnie commits them. That is the house rule (he provides a clean repo), not a bug.
-- Sequential writes: 40-flip update → event → *(implement)* → 50-flip update → event → note. Never parallel.
+- Sequential writes: 40-flip update → event → *(implement)* → 50-flip update → event → note → the parent's tally note, when the item is a child. Never parallel.
 - Reference fields submit display names (`status` = the state display name, `item` = the item title, `kind` = "Event" / "Note", `author` = your author row name); list fields submit arrays; JSON wire keys are hyphenated (the `data=` payloads).
-- Agents **create** and **update** but never **delete**; this skill updates one item and inserts at most two events and one note.
+- Agents **create** and **update** but never **delete**; this skill updates one item and inserts at most two events, one note, and one `Land:` tally note on the parent.
 - The old file-world skill, `implement-data-ui-plan`, was retired at the November 2026 cutover (skill dirs and org backlog files deleted; git history keeps them); its craft (clean repo, live image, permission framing, paren checks, test gates, unstaged wrap-up) lives on in steps 5, 7, and 10.
