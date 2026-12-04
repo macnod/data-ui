@@ -33,7 +33,7 @@
 ;;
 '(:title "Data UI Backlog"
   :name "backlog"
-  :version "0.2"
+  :version "0.3"
   :domain "backlog.demo.data-ui.com"
   :domain-stg "backlog-stg.demo.data-ui.com"
   ;; WARNING: :repl must be nil in production
@@ -59,7 +59,7 @@
      :default-sort (:queue-slot :asc)
      :views (:main (:tables (:items :item-tags :tags
                             :item-contributors :authors
-                            :states :plans))
+                            :states :plans :agent-configs))
              :tags (:tables (:tags))
              :states (:tables (:states))
              :authors (:tables (:authors)))
@@ -82,6 +82,16 @@
          :target :states
          :source (:view :main :table :states :column :name :agg :first)
          :source-all (:table :states :column :name :agg :list)
+         :column t)
+      :agent-config
+       (:type :text :sortable t
+         :ui (:label "Agent config" :widget :search-select
+              :filter-with :reference)
+         :target :agent-configs
+         :on-delete :set-null
+         :source (:view :main :table :agent-configs :column :name
+                  :agg :first)
+         :source-all (:table :agent-configs :column :name :agg :list)
          :column t)
       :target-date
        (:type :text :sortable t
@@ -119,16 +129,17 @@
       :updated-at
        (:ui (:label "Updated" :widget :textbox :read-only t)
          :sortable t))
-     :list-form (:fields (:title :status :tags :contributors :plans
-                         :target-date :queue-slot :created-at
-                         :updated-at))
+     :list-form (:fields (:title :status :agent-config :tags
+                         :contributors :plans :target-date
+                         :queue-slot :created-at :updated-at))
      :update-form (:fields t)
      :view-form (:fields t
                  :hide-list t
                  :children ((:type :notes :via :item
                              :sort (:date :desc))))
-     :add-form (:fields (:title :description :status :tags
-                         :contributors :target-date :queue-slot)))
+     :add-form (:fields (:title :description :status :agent-config
+                         :tags :contributors :target-date
+                         :queue-slot)))
 
    :tags
    (:table t
@@ -202,6 +213,39 @@
          :column t))
      :list-form (:fields t) :update-form (:fields t)
      :view-form (:fields t) :add-form (:fields t))
+
+   ;; Pipeline definitions for the automated planning loop: one
+   ;; row per configuration, the JSON body read by the driver over
+   ;; the API. An item opts in by pointing :agent-config at a row;
+   ;; deleting a row un-assigns its items (:on-delete :set-null),
+   ;; never deletes them.
+
+   :agent-configs
+   (:table t
+     :create :auto :update :auto :delete :auto :display t
+     :type-roles ("backlog-agents")
+     :default-sort (:name :asc)
+     :views (:main (:tables (:agent-configs)))
+     :fields
+     (:name
+       (:type :text :identity t :sortable t :searchable t
+         :ui (:label "Name" :widget :textbox)
+         :validations (:required)
+         :source (:view :main :column :name :agg :first)
+         :column t :not-null t :unique t)
+      :description
+       (:type :text
+         :ui (:label "Description" :widget :markdown)
+         :source (:view :main :column :description :agg :first)
+         :column t)
+      :config
+       (:type :text
+         :ui (:label "Config" :widget :code)
+         :source (:view :main :column :config :agg :first)
+         :column t))
+     :list-form (:fields (:name :description))
+     :update-form (:fields t) :view-form (:fields t)
+     :add-form (:fields t))
 
    ;; Plan kinds and note kinds — the reference tables behind the
    ;; kind chips (the states pattern). Rows are seeded from

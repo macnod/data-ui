@@ -44,7 +44,6 @@ Non-frontend code is SBCL Common Lisp, written by a human.
 
 ## Interaction Conventions
 
-- AI agents must not modify any Lisp source files outside `web/` and `tests/helpers.lisp` without special permission from a human. That code is complex and largely outside of AI's current capabilities.
 - The React frontend in `web/` was built with AI assistance; future frontend work will also involve AI.
 - Do not refactor, clean up, or "improve" Lisp code unless explicitly instructed.
 - Before any code is written, a thorough discussion of the goals must happen.
@@ -134,6 +133,14 @@ Two planning modes:
 
 - **Collaborative plan** — two agents each run `create-independent-plan`; then one of those or a third agent runs `synthesize-plan`; the review is a ping-pong where one agent runs `review-plan` and another runs `update-plan`, until a `review-plan` comes back `nothing substantive`; Donnie then marks the item `30 Ready`.
 - **Simple plan** — the plan is written by a single agent running `create-simple-plan`. The review usually proceeds the same ping-pong way, unless the plan is really simple, in which case Donnie reviews it himself and flips the item to `30 Ready`.
+
+**Parent and child items.** A complex item can be an umbrella: a parent with no plan and no code of its own, tracked through its children. There is no parent field and no children list type — the link is text, in both directions. The worked example is "Blog project" (journal note "Tracking", agreed 2026-12-01). Do not invent a different shape.
+
+- **Forward.** The parent's description names the work: a dependency list in work order, each entry a markdown link to the child — a hash link, `https://backlog.demo.data-ui.com/#/app?type=items&id=<child uuid>`, not the public URL (decided 2026-12-02: a public page depends on a live guest-read check and 404s once that is revoked, while the hash link needs only the item to exist and opens it inside the app). Related items that are not children (post-MVP, mentioned only) stay out of that list. "Blog project" letters its dependencies `(A)`, `(B)`, … and the child titles echo the letter; the letter is practice, not something the skills read.
+- **Back.** Each child carries a marker line in its description: `Parent: <parent title>`, the title written as a markdown link to the parent — `Parent: [<parent title>](https://backlog.demo.data-ui.com/#/app?type=items&id=<parent uuid>)` — spelled exactly `Parent:`, on a line of its own (an optional list bullet before it is tolerated), the parent's exact title after it (inside the brackets when linked; a plain-text title still reads). One parent only. Without the marker, the parent gets no tally note. Filing a child is `create-item` plus that line; the parent's description is updated to add the dependency entry.
+- **Tally.** When a child reaches `50 Code Complete`, `implement-plan` stamps a journal note on the parent titled `Land: <child title>`. `change-item-state` stamps the same note when a child closed by hand reaches `50` or `60`. The first stamp stands. Neither skill flips the parent's state.
+- **Parent states.** The parent stays `10 Open` until the first child starts implementing, then `40 Implementing`, then `60 Done` when every child in the dependency list has a Land note. Both flips are Donnie's, by hand or `change-item-state`.
+- **Finding children.** Item descriptions are not searchable, and `/api/list` omits them. Find children from the parent's dependency list, or read a description back with `item`. `search=Parent:` finds nothing.
 
 ## Working with the Frontend
 

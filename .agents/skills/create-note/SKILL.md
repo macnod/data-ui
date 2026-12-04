@@ -61,11 +61,19 @@ DATA=$(jq -nc --arg title "$NOTE_TITLE" --arg item "$ITEM_TITLE" \
     author:$author, date:$date,
     summary:$summary, description:$desc}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 # => {"id":"<uuid>","inserted":true}
 ```
 
-**`inserted` must be `true`.** `false` means a note with this title already exists on this item: stop, read the existing row back (the response names its id — the step 6 query with it), report its title and date, and ask Donnie whether to retitle the new note or hand-update the existing one. Never silently retitle.
+**`inserted` must be `true`.** A note with this title already on the item does not answer `inserted:false` — that reply needs a byte-identical payload, and a newly written note never is. It answers the **identity 500**: `status: "fail"`, `Database error 23505`, naming the `ix_rt_notes_identity` constraint. That is by design (a differing payload stays a loud error, never a silent dedup — the sty-unique-index doctrine): nothing was written, and the response names no id. Find the standing note with a journal read — the step 2 title row applied to `type=notes` — then read it back with the step 6 query, report its title and date, and ask Donnie whether to retitle the new note or hand-update the existing one. Never silently retitle.
+
+```bash
+JF=$(jq -nc --arg t "$ITEM_TITLE" '[["items","title","in",[$t]]]')
+$B --name rose list type=notes filters="$JF" limit=200 \
+  | jq -c --arg t "$NOTE_TITLE" \
+      '.result.records[] | select(.title == $t) | {id, title, date}'
+```
 
 ### 6. Verify and report
 
@@ -76,7 +84,7 @@ $B --name rose item type=notes id=$NOTE_ID \
 
 Check: every field matches what you submitted. The note appears in the item's journal automatically (notes embed under the item's view-form, newest first).
 
-Report to Donnie: the item title, the note title, the summary, and the item's `public-url`. A single insert — if it failed, nothing landed; report the error verbatim, no blind retries.
+Report to Donnie: the item title, the note title, the summary, and the item's `public-url`. A single insert — if it failed for any other reason, nothing landed; report the error verbatim, no blind retries. The identity 500 is the one failure handled in-flow (step 5).
 
 ## Inputs
 
@@ -87,8 +95,8 @@ Report to Donnie: the item title, the note title, the summary, and the item's `p
 
 ## Notes
 
-- Notes identity is `(:title :item)` — the duplicate check rides the insert response (`inserted`); no pre-check filter is needed, and this skill never filters notes at all (see next).
-- The only filter issued here is the items title `in` lookup — never `["notes","item","eq",...]` (same-type `:eq` on a reference field 500s; backlog-api has the detail).
+- Notes identity is `(:title :item)` — the duplicate check rides the insert: the identity 500 (step 5), never `inserted:false` for a newly written note. The insert line prints the whole error envelope on failure (`jq -c 'if .status == "success" then .result else . end'`); a bare `jq '.result'` would reduce the 500 to `null`.
+- The only filter issued here is the items title `in` lookup — on items for step 2, on notes for the step 5 journal read — never `["notes","item","eq",...]` (same-type `:eq` on a reference field 500s; backlog-api has the detail).
 - `summary` is the search surface: titles and summaries are the searchable note fields, descriptions never (nothing index-bearing on big text columns). The 1000-char cap keeps summaries safe for any index that may one day sit on the column.
 - Reference fields submit display names (`item` = the item title, `kind` = "Note", `author` = your author row name); list fields submit arrays; JSON wire keys are hyphenated (`data=` payloads).
 - Roles: notes are non-public rows, `["backlog-agents", "contributors"]` — the plans treatment; they carry no `public-url`, so reports reference them by title.

@@ -68,7 +68,17 @@ A non-success response (HTTP 4xx/5xx with a JSON error body) → report the erro
 
 ### 5. Stamp the transition event
 
-Every transition lands a journal Event, matching the seed pattern: title `→ <state>`, kind `Event`, author = you, date = now, no summary/description. The event's `item` reference resolves by title, so the item must already exist (it does — step 4 ran first).
+Every transition lands a journal Event, matching the seed pattern: title `→ <state>`, kind `Event`, author = you, date = now, no summary/description. The event's `item` reference resolves by title, so the item must already exist (it does — step 4 ran first). Notes identity is `(:title :item)` — one `→ <state>` event per item, forever — so **read the journal before stamping**: the read is the existence check, and the journal keeps the *first* entry into a state.
+
+```bash
+JF=$(jq -nc --arg t "$TITLE" '[["items","title","in",[$t]]]')
+EVENT_ID=$($B --name rose list type=notes filters="$JF" limit=200 \
+  | jq -r --arg t "→ $STATE" '.result.records[] | select(.title == $t) | .id')
+```
+
+`$EVENT_ID` non-empty → **re-entry**: the item held this state before. No insert. The status update stands and the journal keeps the first event — step 6's read-back shows its date for the report. Skip to step 6.
+
+Empty → stamp it:
 
 ```bash
 NOW=$(date +%Y-%m-%dT%H:%M:%S)
@@ -77,15 +87,16 @@ DATA=$(jq -nc --arg title "→ $STATE" --arg item "$TITLE" \
   '{title:$title, item:$item, kind:"Event",
     author:$author, date:$date}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
-# => {"id":"<uuid>","inserted":true}
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
+# => {"id":"<uuid>","inserted":true} — keep the id as $EVENT_ID
 ```
 
-**Re-entry collision:** notes identity is `(:title :item)` — one `→ <state>` event per item, forever. `inserted:false` means the item held this state before; the status update stands. Take the returned id (it names the pre-existing row) and read it back in step 6 to report its date — the journal keeps the *first* entry into that state.
+A duplicate on that insert — the **identity 500**: `status: "fail"`, `Database error 23505`, naming the `ix_rt_notes_identity` constraint — means the read missed a standing event (a journal past the 200-row window, or a concurrent flip). `/api/insert` answers `inserted:false` only for a byte-identical payload, and a dated event never is: a differing payload is a loud error by design (the sty-unique-index doctrine). Nothing was written — re-run the read, take the standing event's id as `$EVENT_ID`, and report its date; never retitle, reword, or retry.
 
 ### 5b. Note the parent, when the item is a child
 
-Runs only when the new state is `50 Code Complete` or `60 Done`. A **child item** carries a marker line in its description: `Parent: <item title>` — plain text, spelled exactly `Parent:`, the line starting with it (an optional list bullet before it is tolerated), the rest of the line the parent's exact title. Each child that reaches either state adds one tally note to its parent's journal, so an umbrella item (for example "Blog project") can be closed once every child in its dependency list has landed. This covers a child Donnie implements and closes by hand; implement-plan stamps the same note at 50, and the first stamp stands. Nothing here touches the parent's state.
+Runs only when the new state is `50 Code Complete` or `60 Done`. A **child item** carries a marker line in its description: `Parent: <item title>` — spelled exactly `Parent:`, the line starting with it (an optional list bullet before it is tolerated). The title is written as a markdown link to the parent, `Parent: [<item title>](<url>)` (decided 2026-12-02), and is the text inside the brackets; a plain-text title still reads — either way it must be the parent's exact title. The last `sed` strips the link. Each child that reaches either state adds one tally note to its parent's journal, so an umbrella item (for example "Blog project") can be closed once every child in its dependency list has landed. This covers a child Donnie implements and closes by hand; implement-plan stamps the same note at 50. The note is stamped **once per child**: this step reads the parent's journal first and inserts only when the note is absent, so a child arriving here at 60 with the note already standing never attempts a second insert. Nothing here touches the parent's state.
 
 Detect the marker and resolve the parent by exact title (the title `in` filter is `:eq`-bug-safe). `/api/list` omits `description`, so the item is read back here:
 
@@ -94,7 +105,7 @@ MARK='^[[:space:]]*([-*+][[:space:]]+)?Parent:'
 PARENT_TITLE=$($B --name rose item type=items id=$ITEM_ID \
   | jq -r '.result.record.description // ""' \
   | grep -m1 -E "$MARK" \
-  | sed -E "s/$MARK//; s/^[[:space:]]+//; s/[[:space:]]+\$//")
+  | sed -E "s/$MARK//; s/^[[:space:]]+//; s/[[:space:]]+\$//; s/^\[(.*)\]\([^)]+\)\$/\1/")
 
 # empty PARENT_TITLE → not a child: skip the rest of this step
 PF=$(jq -nc --arg t "$PARENT_TITLE" '[["items","title","in",[$t]]]')
@@ -104,15 +115,28 @@ $B --name rose list type=items filters="$PF" limit=1 \
 
 No record → **stop and report**: the marker names no item (exact-title match; never guess or fuzzy-match). The status change and its event stand; say so.
 
-Stamp the tally note on the parent. Its title is `Land: <child title>` — a note's identity is `(title, item)`, so the child's title keeps one note per child per parent:
+Read the parent's journal once — the read is both the existence check and the report's tally count. The tally note's title is `Land: <child title>` — a note's identity is `(title, item)`, so the child's title keeps one note per child per parent:
+
+```bash
+PARENT_NOTES=$($B --name rose list type=notes filters="$PF" limit=200)
+LAND_NOTE_ID=$(jq -r --arg t "Land: $TITLE" \
+  '.result.records[] | select(.title == $t) | .id' <<<"$PARENT_NOTES")
+
+# the parent's tally, for the report — before this flip's stamp
+jq -c '[.result.records[] | select(.title | startswith("Land: "))]
+    | {landed: length, children: map(.title[6:])}' <<<"$PARENT_NOTES"
+```
+
+`$LAND_NOTE_ID` non-empty → this child's tally note already stands on the parent (implement-plan stamped it at 50, or an earlier flip did): **do not insert**. The journal keeps the first stamp — never retitle or reword it; its date goes in the step 6 report. Skip the insert and go to step 6.
+
+Empty → stamp the tally note:
 
 ```bash
 NOW=$(date +%Y-%m-%dT%H:%M:%S)
-LINK=$($B --name rose item type=items id=$ITEM_ID \
-  | jq -r '.result.record | if (.["public-url"] | type) == "string"
-        and .["public-url"] != "" then .["public-url"]
-      else "https://backlog.demo.data-ui.com/#/app?type=items&id=\(.id)"
-      end')
+# the child's link is a hash link, never the public URL (decided 2026-12-02):
+# a public page depends on a live guest-read check and 404s once that is
+# revoked; the hash link needs only the item to exist
+LINK="https://backlog.demo.data-ui.com/#/app?type=items&id=$ITEM_ID"
 SUMMARY="$TITLE reached $STATE on $NOW, flipped by Rose"
 DESC="A child of this item: its description carries the marker."
 DESC="$DESC $SUMMARY. The child: $LINK"
@@ -122,19 +146,13 @@ DATA=$(jq -nc --arg title "Land: $TITLE" --arg item "$PARENT_TITLE" \
   '{title:$title, item:$item, kind:"Note", author:$author, date:$date,
     summary:$summary, description:$desc}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
-# => {"id":"<uuid>","inserted":true} — keep the id as $LAND_NOTE_ID
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
+# => {"id":"<uuid>","inserted":true} — keep the id as $LAND_NOTE_ID;
+#    the parent's tally is the count above plus this note
 ```
 
-`inserted:false` → this child's tally note already stands on the parent (implement-plan stamped it at 50, or an earlier flip did): the status change stands, and the journal keeps the first stamp — take the returned id as `$LAND_NOTE_ID` and report its date; never retitle or reword it.
-
-Then count the parent's tally for the report:
-
-```bash
-$B --name rose list type=notes filters="$PF" limit=200 \
-  | jq -c '[.result.records[] | select(.title | startswith("Land: "))]
-      | {landed: length, children: map(.title[6:])}'
-```
+A duplicate on that insert — the **identity 500** (step 5) — means the read missed a standing note: another agent stamped it between the read and the insert, or the parent's journal runs past the 200-row window. Nothing was written. The status change stands and the journal keeps that first stamp: re-run the read, take the standing note's id as `$LAND_NOTE_ID`, and report its date; never retitle, reword, or retry.
 
 Donnie flips the parent to `60 Done` when every child in its dependency list appears there.
 
@@ -156,7 +174,7 @@ $B --name rose item type=notes id=$EVENT_ID \
 
 Check: item `status` is the new state; `updated-at` bumped; contributors include you when the 40+ rule fired; the event's title/author/date are right; when step 5b ran, the tally note names the parent.
 
-Report to Donnie: the item title, **old → new** status, the contributors addition (if any), the event referenced by title (on re-entry, note the stale prior event's date); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the insert came back `inserted:false` — and how many Land notes the parent holds); and the item's `public-url`. No transactions — if the event insert failed, the status change stands; if step 5b's parent lookup or note insert failed, the status change and the event stand; say exactly what landed and what didn't.
+Report to Donnie: the item title, **old → new** status, the contributors addition (if any), the event referenced by title (on re-entry, the standing first event's date); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the note already stood — and how many Land notes the parent holds); and the item's `public-url`. No transactions — if the event insert failed, the status change stands; if step 5b's parent lookup or note insert failed, the status change and the event stand; say exactly what landed and what didn't.
 
 ## Inputs
 
@@ -166,7 +184,8 @@ Report to Donnie: the item title, **old → new** status, the contributors addit
 ## Notes
 
 - Sequential writes: update, then event, then the tally note when the item is a child — never parallel.
-- The update verb's response has no `inserted` flag; duplicate-identity semantics apply to the event insert and to the `Land:` tally note alike.
+- The update verb's response has no `inserted` flag. On inserts a duplicate never answers `inserted:false` for a freshly drafted payload — it is the identity 500 (step 5) — so the event and the `Land:` tally note both read the journal first instead of relying on that reply.
+- Every insert line prints `.result` on success and the whole error envelope on failure (`jq -c 'if .status == "success" then .result else . end'`); a bare `jq '.result'` would reduce the identity 500 to `null`.
 - The only filter issued here is the items title `in` lookup — never `["notes","item","eq",...]` (same-type `:eq` on a reference field 500s; backlog-api has the detail). Item targeting uses the bare uuid.
-- Errors from the update verb render as HTTP 4xx/5xx plus a JSON error body — report verbatim, no blind retries.
+- Errors from the update and insert verbs render as HTTP 4xx/5xx plus a JSON error body — report verbatim, no blind retries. The identity 500 on a journal insert is the one error handled in-flow (steps 5 and 5b).
 - Context: "next" item = lowest queue-slot among non-`60 Done` items — flipping something into `60 Done` changes what is next.

@@ -60,8 +60,8 @@ exists — never retitle, never file a near-synonym (two tags for one
 concept is palette rot).
 
 Know the palette's blind spot: a tag scoped out of your view does not
-appear here, but it still owns the name. The insert's duplicate check
-(step 4) is the real authority.
+appear here, but it still owns the name. The insert's duplicate
+rejection (step 4) is the real authority.
 
 ### 3. Draft the row
 
@@ -83,25 +83,32 @@ public rows and the shared-roles contract applies:
 DATA=$(jq -nc --arg name "$NAME" --arg desc "$DESC" \
   '{name:$name, description:$desc}')
 $B --name rose insert type=tags data="$DATA" \
-    roles='["public","backlog-agents","contributors"]' | jq '.result'
+    roles='["public","backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 # => {"id":"<uuid>","inserted":true}
 ```
 
 With no description, build the payload without it:
 `jq -nc --arg name "$NAME" '{name:$name}'`.
 
-**`inserted` must be `true`.** `false` means the name is taken — the
-response names the existing row's id; read it back:
+**`inserted` must be `true`.** A taken name does not answer
+`inserted:false` — that reply needs a byte-identical payload (same name
+*and* description), and a new draft never is. It answers the **identity
+500**: `status: "fail"`, `Database error 23505`, naming the tags
+`…_identity` unique index. That is by design (a differing payload stays
+a loud error, never a silent dedup — the sty-unique-index doctrine):
+nothing was created, and the response names no id. Find the standing tag
+in the step 2 palette and read it back:
 
 ```bash
 $B --name rose item type=tags id=$EXISTING_ID \
   | jq '.result.record | {name, description, roles}'
 ```
 
-Readable → report what exists and stop. Unreadable or erroring → the row
-exists but is scoped out of your view — the incident pattern; give
-Donnie the id (he can see everything) instead of guessing. Never work
-around a collision by retitling or recreating.
+Readable → report what exists and stop. Not in the palette at all → the
+name is owned by a tag scoped out of your view — the incident pattern;
+tell Donnie the name (he can see everything) instead of guessing. Never
+work around a collision by retitling or recreating.
 
 ### 5. Verify and report
 
@@ -131,9 +138,13 @@ ready to run over backlog-api — do not run it unasked.
 
 ## Notes
 
-- Tags identity is `(:name)` — the duplicate check rides the insert
-  response (`inserted`); the palette scan is style calibration and a
-  visible-collision courtesy, not the authority.
+- Tags identity is `(:name)` — the duplicate check rides the insert: the
+  identity 500 (step 4), never `inserted:false` for a new draft. The
+  palette scan is style calibration and the way to find a visible
+  standing row, not the authority. The insert line prints the whole
+  error envelope on failure (`jq -c 'if .status == "success" then
+  .result else . end'`); a bare `jq '.result'` would reduce the 500 to
+  `null`.
 - No journal event: tags are reference rows, not items — nothing to
   stamp. `created-at` / `updated-at` are read-only; never send them.
 - Reference fields submit display names; list fields submit arrays; JSON

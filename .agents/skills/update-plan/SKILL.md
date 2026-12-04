@@ -167,11 +167,12 @@ DATA=$(jq -nc --arg title "Update disposition — $N" --arg item "$ITEM_TITLE" \
     author:$author, date:$date,
     summary:$summary, description:$desc}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 # => {"id":"<uuid>","inserted":true}
 ```
 
-**`inserted` must be `true`.** `false` means a note with this title already exists on the item — a hand-filed `Update disposition — N`, or a counter miscount (a journal longer than the step 4 fetch): stop, read the existing row back (its id rides the response), report, and ask. Never retitle past it.
+**`inserted` must be `true`.** A note with this title already on the item — a hand-filed `Update disposition — N`, or a counter miscount (a journal longer than the step 4 fetch) — does not answer `inserted:false`: that reply needs a byte-identical payload, and a freshly written disposition never is. It answers the **identity 500** (`status: "fail"`, `Database error 23505`, naming the `ix_rt_notes_identity` constraint — a differing payload is a loud error by design, the sty-unique-index doctrine): nothing was written, and the response names no id. Re-run the step 4 fetch, find the standing row by title, read it back by id, report, and ask. Never retitle past it.
 
 ### 9. Ensure contributors, verify, and report
 
@@ -211,6 +212,7 @@ Report to Donnie: the item title and its state; the feedback source and round (w
 - Loop notes are kind `Review` or `Update`; this skill files `Update` only (review-plan files `Review`, create-note files `Note`, create-item / change-item-state file `Event`). Titles carry the counters; kinds are the query keys.
 - The state machine, one signal read by both loop skills: this skill folds when the latest loop note is a `Review` and stops when it is an `Update`; review-plan re-reviews when it is an `Update` and fresh-reviews otherwise.
 - The disposition must never claim changes that didn't land — hence plan row first, note second, and the note is skipped (with a report) when the plan update fails. A no-change run skips the plan write but still files its disposition.
+- **A duplicate is the identity 500, not `inserted:false`.** `/api/insert` answers `inserted:false` only for a byte-identical payload; the same title on the same item with any other content is a loud error by design (the sty-unique-index doctrine), and it names no id (step 8b). The insert line prints the whole error envelope on failure (`jq -c 'if .status == "success" then .result else . end'`); a bare `jq '.result'` would reduce the 500 to `null`.
 - Rejections are content, not closures: the reviewer reads the reasons, drops what it cannot beat, and hunts elsewhere — which is what keeps the loop productive.
 - Loop health is Donnie's read: the stop condition is shrinking dispositions (accepted deltas getting smaller) or the reviewer's `nothing substantive` — not reviewer silence.
 - Prior rejected findings are not re-raised without new evidence — the finiteness rule. From this side: a finding an earlier disposition rejected, re-raised without new evidence, deserves a hard look before acceptance.

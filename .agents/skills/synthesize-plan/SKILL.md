@@ -121,11 +121,20 @@ DATA=$(jq -nc --arg title "$PLAN_TITLE" --arg item "$ITEM_TITLE" \
   '{title:$title, item:$item, kind:"Synthesized",
     author:$author, summary:$summary, description:$desc}')
 $B --name rose insert type=plans data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 # => {"id":"<uuid>","inserted":true}
 ```
 
-**`inserted` must be `true`.** `false` means a plan with this exact title already exists — a prior synthesis under the convention title, or a legacy row that happens to hold it: stop, read the existing row back (the response names its id — the step 12 query with it), report its title, item, author, and dates, and ask Donnie how to proceed. Never silently retitle, never update it in place — re-synthesis goes through him.
+**`inserted` must be `true`.** A plan with this exact title already existing — a prior synthesis under the convention title, or a legacy row that happens to hold it — does not answer `inserted:false`: that reply needs a byte-identical payload, and a newly drafted plan never is. It answers the **identity 500**: `status: "fail"`, `Database error 23505`, naming the `ix_rt_plans_identity` index. That is by design (a differing payload stays a loud error, never a silent dedup — the sty-unique-index doctrine): nothing was created, and the response names no id — find the standing row by title:
+
+```bash
+TF=$(jq -nc --arg t "$PLAN_TITLE" '[["plans","title","in",[$t]]]')
+$B --name rose list type=plans filters="$TF" limit=1 \
+  | jq -c '.result.records[0] | {id, title, kind, item, author}'
+```
+
+Read the existing row back (the step 12 query with its id), report its title, item, author, and dates, and ask Donnie how to proceed. Never silently retitle, never update it in place — re-synthesis goes through him.
 
 ### 9. Update the item — link, contributors, (flip)
 
@@ -155,7 +164,15 @@ The plans link is an **item-side write**: the plan insert stored the plan's own 
 
 ### 10. Stamp the transition event
 
-Only when the flip happened (item was `10 Open`). Same discipline as change-item-state: title `→ 20 Planning`, kind `Event`, author = you, date = now, no summary/description.
+Only when the flip happened (item was `10 Open`). Same discipline as change-item-state: title `→ 20 Planning`, kind `Event`, author = you, date = now, no summary/description. Notes identity is `(:title :item)` — one `→ 20 Planning` event per item, forever — and the item may have held `20 Planning` earlier (reopened, planned again), so **read the journal before stamping**; it keeps the *first* entry into the state:
+
+```bash
+JF=$(jq -nc --arg t "$ITEM_TITLE" '[["items","title","in",[$t]]]')
+EVENT_ID=$($B --name rose list type=notes filters="$JF" limit=200 \
+  | jq -r '.result.records[] | select(.title=="→ 20 Planning") | .id')
+```
+
+`$EVENT_ID` non-empty → **re-entry**: the update stands and there is no insert; report the standing event's date in step 12. Empty → stamp it:
 
 ```bash
 NOW=$(date +%Y-%m-%dT%H:%M:%S)
@@ -164,11 +181,12 @@ DATA=$(jq -nc --arg title "→ 20 Planning" --arg item "$ITEM_TITLE" \
   '{title:$title, item:$item, kind:"Event",
     author:$author, date:$date}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
-# => {"id":"<uuid>","inserted":true}
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
+# => {"id":"<uuid>","inserted":true} — keep the id as $EVENT_ID
 ```
 
-**Re-entry collision:** notes identity is `(:title :item)` — `inserted:false` means the item held `20 Planning` at some earlier time; the update stands. Take the returned id and report the existing event's date in step 12 — the journal keeps the *first* entry into the state.
+The **identity 500** on that insert — `status: "fail"`, `Database error 23505`, naming the `ix_rt_notes_identity` constraint — means the read missed a standing event (a journal past the 200-row window, or a concurrent flip). `/api/insert` answers `inserted:false` only for a byte-identical payload, and a dated event never is: a differing payload is a loud error by design (the sty-unique-index doctrine). Nothing was written — re-run the read, take the standing event's id as `$EVENT_ID`, and report its date; never retitle, reword, or retry.
 
 ### 11. Write the journal note
 
@@ -187,11 +205,19 @@ DATA=$(jq -nc --arg title "$NOTE_TITLE" --arg item "$ITEM_TITLE" \
     author:$author, date:$date,
     summary:$summary, description:$desc}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 # => {"id":"<uuid>","inserted":true}
 ```
 
-**`inserted` must be `true`.** `false` means a note with this title already exists on this item (a prior synthesis note): stop, read it back, report its title and date, and ask Donnie.
+**`inserted` must be `true`.** A note with this title already on the item (a prior synthesis note) does not answer `inserted:false` — that reply needs a byte-identical payload, and a newly written note never is. It answers the **identity 500** (`Database error 23505`, naming the `ix_rt_notes_identity` constraint; step 10 has the detail): nothing was written, and the response names no id — find the standing note with a journal read, report its title and date, and ask Donnie.
+
+```bash
+JF=$(jq -nc --arg t "$ITEM_TITLE" '[["items","title","in",[$t]]]')
+$B --name rose list type=notes filters="$JF" limit=200 \
+  | jq -c --arg t "$NOTE_TITLE" \
+      '.result.records[] | select(.title == $t) | {id, title, date}'
+```
 
 ### 12. Verify and report
 
@@ -220,7 +246,8 @@ No transactions — sequential writes, stop on the first failure, and report exa
 - At least two candidates are required — a synthesis cross-checks independent plans against each other; a lone plan has no peer to catch its mistakes. Promoting a lone plan is Donnie's call.
 - The item stays at `20 Planning` — plan completion is not approval. Flipping to `30 Ready` is Donnie's (change-item-state).
 - An existing Synthesized plan on the item stops the skill — every re-synthesis goes through Donnie. The same goes for insert collisions on the title.
-- The only filters issued here are the items title `in` lookup, that same row applied to `type=plans` (the candidate read), and to `type=notes` (the journal read). Never `["plans","item","eq",...]` or `["notes","item","eq",...]` (same-type `:eq` on a reference field 500s; backlog-api has the detail).
+- **Duplicates are the identity 500, not `inserted:false`.** `/api/insert` answers `inserted:false` only for a byte-identical payload; the same identity with any other content is a loud error by design (the sty-unique-index doctrine), and it names no id — hence the title lookup in step 8, the journal read before the event in step 10, and the journal read that finds a standing note in step 11. The insert lines print the whole error envelope on failure (`jq -c 'if .status == "success" then .result else . end'`); a bare `jq '.result'` would reduce the 500 to `null`.
+- The only filters issued here are the items title `in` lookup, that same row applied to `type=plans` (the candidate read), and to `type=notes` (the journal read), plus the plans title `in` lookup that finds a colliding plan (step 8). Never `["plans","item","eq",...]` or `["notes","item","eq",...]` (same-type `:eq` on a reference field 500s; backlog-api has the detail).
 - The plans link is an item-side write: the plan insert stores the plan's own `item` reference but creates no `rt_item_plans` joiner row (the engine writes joiners only from the type owning the list field) — the step 9 update surfaces the plan on the item.
 - The journal gains at most two rows: the transition Event (only when the item was flipped from `10 Open`) and the synthesis Note. The file-world `::COMPLETE::` final-line marker is retired here — an app row is atomic, born complete (seeded legacy descriptions carry it as file residue).
 - `summary` is the search surface: titles and summaries are the searchable plan fields, descriptions never.

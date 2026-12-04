@@ -16,6 +16,7 @@ import { columnsStorageKey, deleteColumnStorageKey,
          supportsColumnVisibility } from './columns'
 import FilePath from './FilePath'
 import SearchSelect from './SearchSelect'
+import LinkIcon from './LinkIcon'
 import { parseHash, parseQueryString, canonicalize,
          buildUrlState, urlStatesEqual, writeUrl,
          serializeUrlState, hashFor, viewQueryOf, parseScope,
@@ -24,12 +25,15 @@ import type { RecordMode, ScopeState, UrlState } from './urlState'
 import { SavedViewsRow, SaveViewControl } from './SavedViewsBar'
 import { viewFromRecord, viewsForType, planSave } from './savedViews'
 import type { SavedView } from './savedViews'
-import { hashPermalink, bestLinkUrl } from './publicLink'
+import { hashPermalink, bestLinkUrl, hasPublicUrl,
+         linkLabel } from './publicLink'
 import { slotFromInfo, headingStyleFromInfo } from './stylingHtml'
 import { Markdown } from './Markdown'
 import { MarkdownWithToc } from './MarkdownWithToc'
 import { captionFor, fieldCaptions } from './imageCaptions'
 import type { ImageCaption } from './imageCaptions'
+import { isBrowserImage, fileBadge, firstImageIndex }
+  from './fileKind'
 import { PageDescription } from './PageDescription'
 import { FieldHelp } from './FieldHelp'
 import { composeReply, normalizeRoles, lastOffset,
@@ -1047,8 +1051,12 @@ function Region({ spec, parentId, onShowAll }: {
                       {/* Review fix 2026-11-03: the record
                           permalink hop. A plain hash anchor —
                           the href is byte-identical to the
-                          Best Link URL the child's own view
-                          form manufactures, so the click rides
+                          hash permalink the child's own view
+                          form's copy-link button (Public Link /
+                          Link; formerly Best Link) copies when
+                          the record has no public page (with
+                          one, the button copies that page's
+                          URL instead), so the click rides
                           the existing history listener (the
                           same path as a pasted permalink):
                           atomic tab/type switch, strict view-
@@ -1695,14 +1703,16 @@ function renderCellValue(
   if (widget === 'image-list') {
     const paths: string[] = Array.isArray(val) ? val : []
     if (paths.length === 0) return text || ''
-    // List cells show only the first path alphabetically (the
-    // cover shot); the lightbox still pages through all of them.
+    // List cells show one thumbnail: the first image alphabetically
+    // (the cover shot), so a README beside screenshots does not take
+    // its place. A list of only files shows its first file. The
+    // lightbox still pages through all of them.
     const sorted =
       [...paths].sort((a, b) => a.localeCompare(b))
     return (
       <ThumbnailGrid
-        type={field.table || ''} paths={sorted} size={40} max={1}
-        captions={captions}
+        type={field.table || ''} paths={sorted} size={40}
+        cover captions={captions}
       />
     )
   }
@@ -1802,26 +1812,20 @@ function ImagePreview({
 }) {
   const [open, setOpen] = useState(false)
   const name = basename(path)
-  const src = fileUrl(type, path)
 
   return (
     <>
-      <img
-        src={src}
-        alt={name}
+      <div
         onClick={() => setOpen(true)}
-        onError={e => {
-          (e.target as HTMLImageElement).style
-            .display = 'none'
-        }}
         style={{
-          width: '60px',
-          height: '60px',
-          objectFit: 'cover',
-          flexShrink: 0,
-          cursor: 'pointer'
+          cursor: 'pointer', display: 'inline-flex',
+          alignItems: 'center', flexWrap: 'wrap',
+          gap: '0.5rem', maxWidth: '100%', flexShrink: 0
         }}
-      />
+      >
+        <FileThumb type={type} path={path} size={60} alt={name}
+          label />
+      </div>
       {open && (
         // The inline arrows' identity churn is load-bearing: it
         // is what keeps a future React.memo on the lightbox
@@ -1995,6 +1999,83 @@ function fileUrl(type: string, path: string): string {
   return token ? `${base}&token=${encodeURIComponent(token)}` : base
 }
 
+// The non-image face of a stored file: a bordered box with the
+// extension for a badge. With `alt` it is role="img" under that
+// label — the analog of the alt it replaces. Without it, it is
+// decorative: wherever the file name follows as text — the
+// lightbox card, a form's single-image tile. Theme variables
+// only, so it reads in both themes.
+function FileTile({ path, size, alt }: {
+  path: string, size: number, alt?: string
+}) {
+  return (
+    <div
+      role={alt ? 'img' : undefined}
+      aria-label={alt}
+      aria-hidden={alt ? undefined : true}
+      style={{
+        width: `${size}px`, height: `${size}px`,
+        boxSizing: 'border-box',
+        display: 'flex', alignItems: 'center',
+        justifyContent: 'center',
+        border: '1px solid var(--border)',
+        borderRadius: '4px',
+        background: 'var(--tab-inactive-bg)',
+        color: 'var(--fg)',
+        fontWeight: 600,
+        fontSize: `${Math.max(10, Math.round(size / 5))}px`
+      }}
+    >
+      <span style={{
+        maxWidth: '100%', padding: '0 2px',
+        whiteSpace: 'nowrap', overflow: 'hidden',
+        textOverflow: 'ellipsis'
+      }}>
+        {fileBadge(path)}
+      </span>
+    </div>
+  )
+}
+
+// One stored file at thumbnail size: the image when the browser
+// draws it, else the tile. The tile is also the onError fallback —
+// a corrupt file, a deleted one, a PDF named .png — so the
+// browser's broken-image icon never shows. The failed URL is local
+// state, compared against the URL built this render: a token
+// rotation rebuilds the URL and the file is retried. With `label`
+// the tile is followed by the file's name, as text — the
+// single-image widget, which has no label of its own. The caller
+// lays the two out.
+function FileThumb({ type, path, size, alt, label }: {
+  type: string, path: string, size: number, alt: string,
+  label?: boolean
+}) {
+  const src = fileUrl(type, path)
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  return isBrowserImage(path) && failedSrc !== src ? (
+    <img
+      src={src}
+      alt={alt}
+      onError={() => setFailedSrc(src)}
+      style={{
+        width: `${size}px`, height: `${size}px`,
+        objectFit: 'cover', display: 'block'
+      }}
+    />
+  ) : (
+    <>
+      {/* The name follows as text, so the tile is decorative. */}
+      <FileTile path={path} size={size}
+        alt={label ? undefined : alt} />
+      {label && (
+        <span style={{ overflowWrap: 'anywhere' }}>
+          {basename(path)}
+        </span>
+      )}
+    </>
+  )
+}
+
 function ImageModal({
   type, paths, index, onClose, onNavigate, captions
 }: {
@@ -2017,6 +2098,11 @@ function ImageModal({
   const indexRef = useRef(index)
   pathsRef.current = paths
   indexRef.current = index
+  // URLs whose <img> failed to load in this lightbox. Keyed by the
+  // built URL, so a token rotation rebuilds it and the file is
+  // retried. Gone when the lightbox unmounts. Paging away and back
+  // does not retry: the URL is already in here.
+  const [failed, setFailed] = useState<string[]>([])
 
   // Shrink guard: modalIndex outlives a refetch, so `paths`
   // can shrink under an open modal (delete, filter, the
@@ -2038,6 +2124,10 @@ function ImageModal({
     caption: authored || currentPath,
     alt: authored || basename(currentPath)
   }
+  // A file the browser cannot draw — by its extension, or because
+  // the load failed — renders as a file card.
+  const asFile =
+    !isBrowserImage(currentPath) || failed.includes(current.src)
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -2155,17 +2245,41 @@ function ImageModal({
           {current.caption}
         </div>
       )}
-      <img
-        src={current.src}
-        alt={current.alt}
-        onClick={e => e.stopPropagation()}
-        style={{
-          maxWidth: '90vw',
-          maxHeight: '80vh',
-          objectFit: 'contain',
-          cursor: 'default'
-        }}
-      />
+      {asFile ? (
+        <div
+          onClick={e => e.stopPropagation()}
+          style={{
+            display: 'flex', flexDirection: 'column',
+            alignItems: 'center', gap: '0.75rem',
+            maxWidth: '90vw', cursor: 'default'
+          }}
+        >
+          <FileTile path={currentPath} size={120} />
+          <div style={{
+            textAlign: 'center', overflowWrap: 'anywhere'
+          }}>
+            {current.filename}
+          </div>
+          <a href={current.src} download={current.filename}
+            style={cardButtonStyle}>
+            Download
+          </a>
+        </div>
+      ) : (
+        <img
+          src={current.src}
+          alt={current.alt}
+          onClick={e => e.stopPropagation()}
+          onError={() => setFailed(f =>
+            f.includes(current.src) ? f : [...f, current.src])}
+          style={{
+            maxWidth: '90vw',
+            maxHeight: '80vh',
+            objectFit: 'contain',
+            cursor: 'default'
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -2176,8 +2290,17 @@ const modalLinkStyle: React.CSSProperties = {
   cursor: 'pointer'
 }
 
+const cardButtonStyle: React.CSSProperties = {
+  color: 'var(--fg)',
+  background: 'var(--button-bg)',
+  border: '1px solid var(--border)',
+  borderRadius: '4px',
+  padding: '0.35rem 0.9rem',
+  textDecoration: 'none'
+}
+
 function ThumbnailGrid({
-  type, paths, size, max, captions
+  type, paths, size, max, cover, captions
 }: {
   type: string
   paths: string[]
@@ -2186,9 +2309,16 @@ function ThumbnailGrid({
   // Thumbnail labels and thumbnail alt stay the basename.
   captions?: ImageCaption[]
   // Render at most `max` thumbnails; the lightbox still pages
-  // through the full `paths` list (indices align because the
-  // shown thumbnails are a prefix slice).
+  // through the full `paths` list. Without `cover` the shown
+  // thumbnails are a prefix slice, so a thumbnail's map index is
+  // its lightbox index; with `cover` the lightbox opens at
+  // `start + i` (see `shown` below).
   max?: number
+  // With `cover`, the one shown path is the first image of the
+  // list (firstImageIndex), or the first path when the list holds
+  // no image. The skip is by extension: a path whose extension
+  // says image and that then fails to load still takes the cover.
+  cover?: boolean
 }) {
   const [modalIndex, setModalIndex] = useState<number | null>(
     null
@@ -2198,10 +2328,16 @@ function ThumbnailGrid({
   if (!paths || paths.length === 0)
     return <span style={{ color: 'var(--muted-2)' }}>—</span>
 
-  // The lightbox pages through the full `paths` list (indices
-  // align: the shown thumbnails are a prefix slice). It builds
-  // its own URLs at render time — no pre-baked array here.
-  const shown = max != null ? paths.slice(0, max) : paths
+  // The lightbox pages through the full `paths` list, and each
+  // thumbnail opens on its own index. It builds its own URLs at
+  // render time — no pre-baked array here. What is shown: with
+  // `cover`, one path — the first image, so a README beside the
+  // screenshots never takes the cover shot's place; the first path
+  // when the list holds no image. Else a prefix of `paths`, at most
+  // `max`.
+  const start = cover ? firstImageIndex(paths) : 0
+  const count = cover ? 1 : max != null ? max : paths.length
+  const shown = paths.slice(start, start + count)
 
   return (
     <>
@@ -2212,27 +2348,20 @@ function ThumbnailGrid({
       }}>
         {shown.map((p, i) => {
           const name = basename(p)
+          const at = start + i
           return (
             <div
               key={p}
               data-no-row-click=""
-              onClick={() => setModalIndex(i)}
+              onClick={() => setModalIndex(at)}
               style={{
                 cursor: 'pointer',
                 textAlign: 'center',
                 width: `${thumbSize}px`
               }}
             >
-              <img
-                src={fileUrl(type, p)}
-                alt={name}
-                style={{
-                  width: `${thumbSize}px`,
-                  height: `${thumbSize}px`,
-                  objectFit: 'cover',
-                  display: 'block'
-                }}
-              />
+              <FileThumb type={type} path={p} size={thumbSize}
+                alt={name} />
               <div style={{
                 fontSize: '0.7rem',
                 overflow: 'hidden',
@@ -2771,12 +2900,14 @@ function App() {
   // its captured sequence is still the latest — a slow response
   // from before a write or a logout cannot land over a newer list.
   const savedViewsSeq = useRef(0)
-  // Clipboard-operation token for Best Link: fences a pending
+  // Clipboard-operation token for the copy-link button
+  // (Public Link / Link; formerly Best Link): fences a pending
   // writeText so record A's in-flight copy cannot paint
   // confirmation on record B's button.
   const clipboardToken = useRef(0)
-  // Best Link confirmation state: null | 'copied' | 'failed',
-  // with its clear timer.
+  // Copy-link button (Public Link / Link; formerly Best Link)
+  // confirmation state: null | 'copied' | 'failed', with its
+  // clear timer.
   const [copyState, setCopyState] =
     useState<'copied' | 'failed' | null>(null)
   const copyTimer = useRef<ReturnType<
@@ -5020,7 +5151,8 @@ function App() {
       { strict: true, attempt, url: false, type })
   }, [loggedIn, data, type, recordId, recordMode, listError])
 
-  // ---- Best Link copy (step 27) ----
+  // ---- Copy-link button copy (step 27; Public Link / Link,
+  // formerly Best Link) ----
   // The pending write is fenced by the clipboard-operation
   // token (record A's in-flight writeText must not paint
   // confirmation on record B's button); confirmation clears on
@@ -6813,7 +6945,22 @@ function App() {
         >
           <h3>{isViewMode ? 'View' : isEditMode ? 'Edit' : 'Add'} {data.result['type-key']}</h3>
 
-          <div style={{ marginBottom: '1rem' }}>
+          {/* Button row, shared by the Add / Edit / View forms. In
+              view mode only it is a flex row: Edit and Close keep
+              their cluster at the left, and the copy-link button
+              (Public Link / Link; formerly Best Link) — last in the
+              DOM, so tab order still follows visual order — sits
+              flush against the right edge (margin-left: auto is zero
+              on a plain block row). Centered cross-axis, so a link
+              button that wraps on a narrow screen never stretches
+              Edit and Close to its height. The Add and Edit rows
+              keep their inline layout. */}
+          <div
+            style={isViewMode
+              ? { marginBottom: '1rem', display: 'flex',
+                  alignItems: 'center' }
+              : { marginBottom: '1rem' }}
+          >
             {!isViewMode && (
               <button type="button" onClick={submitForm}>
                 {isEditMode ? 'Update' : 'Submit'}
@@ -6834,29 +6981,31 @@ function App() {
                 Edit
               </button>
             )}
-            {isViewMode && (
-              <button
-                type="button"
-                onClick={copyBestLink}
-                title={
-                  typeof editRecord?.['public-url'] === 'string'
-                  && editRecord['public-url'] !== ''
-                    ? 'Copies the public page.'
-                    : 'Copies the link to hand someone. The address bar may include filters.'}
-                style={{ marginLeft: '0.5rem' }}
-              >
-                Best Link{copyState === 'copied'
-                  ? ' — Copied'
-                  : copyState === 'failed'
-                    ? ' — Copy failed' : ''}
-              </button>
-            )}
             <button
               type="button" onClick={handleCancel}
               style={{ marginLeft: '0.5rem' }}
             >
               {isViewMode ? 'Close' : 'Cancel'}
             </button>
+            {isViewMode && (
+              <button
+                type="button"
+                onClick={copyBestLink}
+                title={hasPublicUrl(editRecord?.['public-url'])
+                  ? "Copies this record's public page URL"
+                    + ' (readable without signing in).'
+                  : "Copies this record's link in the app. Opening it"
+                    + ' requires access to the app. Unlike the address'
+                    + ' bar, it carries no filters.'}
+                style={{ marginLeft: 'auto' }}
+              >
+                <LinkIcon />{linkLabel(editRecord?.['public-url'])}
+                {copyState === 'copied'
+                  ? ' — Copied'
+                  : copyState === 'failed'
+                    ? ' — Copy failed' : ''}
+              </button>
+            )}
           </div>
 
           {(formFieldKeys(isEditMode

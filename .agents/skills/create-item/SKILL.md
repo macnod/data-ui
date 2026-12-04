@@ -28,6 +28,16 @@ All API calls go through the `backlog` wrapper — it resolves your identity, lo
 - **target-date** — only when Donnie named a deadline.
 - **queue-slot** — computed below; always sent explicitly (blank = NULL = sorts last, invisible to "next item").
 
+**Title check, first.** Before any drafting or slot math, confirm the title is free — one lookup with the title `in` row (the `:eq`-bug-safe shape):
+
+```bash
+F=$(jq -nc --arg t "$TITLE" '[["items","title","in",[$t]]]')
+$B --name rose list type=items filters="$F" limit=1 \
+  | jq -c '.result.records[0] | {id, title, status}'
+```
+
+A record → the title is taken: stop and tell Donnie which row holds it. A title exists once, forever, and `/api/insert` does not say so politely — a re-filed title with a new description is rejected with the identity 500 (step 4), never answered with `inserted:false`.
+
 ### 2b. Split an oversized description
 
 When the full description draft ($DRAFT) exceeds ~300 words (≈ 2000 characters, ballpark — count words), the description field does not carry it:
@@ -76,11 +86,12 @@ DATA=$(jq -nc --arg title "$TITLE" --arg desc "$DESC" \
   '{title:$title, description:$desc, status:$status,
     tags:$tags, contributors:$contribs, "queue-slot":$slot}')
 $B --name rose insert type=items data="$DATA" \
-    roles='["public","backlog-agents","contributors"]' | jq '.result'
+    roles='["public","backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 # => {"id":"<uuid>","inserted":true}
 ```
 
-**`inserted` must be `true`.** A duplicate identity (title already exists) returns the *existing* row's id with `inserted: false` and creates nothing — if you see that, stop and tell Donnie which row already holds the title.
+**`inserted` must be `true`.** A duplicate title does not answer `inserted:false` here — that reply needs a byte-identical payload, and a freshly drafted item never is. It answers the **identity 500**: `status: "fail"`, `Database error 23505: duplicate key value violates unique constraint`, naming the items `…_identity` unique index. That is by design (a differing payload stays a loud error, never a silent dedup — the sty-unique-index doctrine): nothing was created, and the response names no id. Run the step 2 title lookup, then stop and tell Donnie which row already holds the title.
 
 ### 5. Stamp the Created event
 
@@ -92,7 +103,8 @@ DATA=$(jq -nc --arg item "$TITLE" --arg author "Rose" --arg date "$NOW" \
   '{item:$item, kind:"Event", title:"Created",
     author:$author, date:$date}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 ```
 
 ### 5b. Insert the Details note (overflow path only)
@@ -106,11 +118,12 @@ DATA=$(jq -nc --arg item "$TITLE" --arg author "Rose" --arg date "$NOW" \
     author:$author, date:$date,
     summary:$summary, description:$desc}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 # => {"id":"<uuid>","inserted":true}
 ```
 
-**`inserted` must be `true`.** `false` would mean a note titled "Details" already exists on the item — impossible on a fresh one (its only journal row is the Created event, and a pre-existing item title already stopped the skill at step 4) — so treat it as an anomaly: stop, read the existing row back (its id rides the response), and tell Donnie.
+**`inserted` must be `true`.** Anything else — the identity 500, or `inserted:false` — would mean a note titled "Details" already exists on the item, which is impossible on a fresh one (its only journal row is the Created event): treat it as an anomaly — stop, find the row with the step 2 title lookup applied to `type=notes`, and tell Donnie.
 
 ### 6. Verify and report
 
@@ -136,7 +149,8 @@ Report to Donnie: the title, the slot with its neighbors (the items before and a
 ## Notes
 
 - Agents **create** and **update** but never **delete** (role spelling omits it); this skill only inserts.
-- **Child items.** When Donnie files an item as a child of another (an umbrella item such as "Blog project"), the child's description carries a marker line on its own: `Parent: <parent title>` — plain text, spelled exactly `Parent:`, the parent's exact title after it. implement-plan and change-item-state read that line to stamp a `Land: <child title>` tally note on the parent when the child reaches code complete; without the marker, the parent gets no note.
+- **Duplicates are the identity 500, not `inserted:false`.** `/api/insert` answers `inserted:false` only for a byte-identical payload; the same title with any other content is a loud error by design (the sty-unique-index doctrine), and it names no id — hence the read-first title check in step 2. The insert lines print the whole error envelope on failure (`jq -c 'if .status == "success" then .result else . end'`); a bare `jq '.result'` would reduce the 500 to `null`.
+- **Child items.** When Donnie files an item as a child of another (an umbrella item such as "Blog project"), the child's description carries a marker line on its own, at the bottom: `Parent: [<parent title>](https://backlog.demo.data-ui.com/#/app?type=items&id=<parent uuid>)` — spelled exactly `Parent:`, then the parent's exact title as a markdown link to it (a hash link, not the public URL — decided 2026-12-02; look the parent's id up before writing the line). implement-plan and change-item-state read that line — the title inside the brackets — to stamp a `Land: <child title>` tally note on the parent when the child reaches code complete; without the marker, the parent gets no note. Then add the child to the parent's dependency list, as a markdown link to the child in the same hash form.
 - Insert order is sequential (item, then Created event, then the overflow Details note) — never parallel writes.
 - The birth "Details" note is this skill's overflow valve, not a create-note call: fixed title, kind Note, and a verbatim body of any length — note descriptions are not sortable and carry no index, so nothing needs trimming (create-note's compactness craft governs standalone notes; the report carries the word count).
 - JSON wire keys are hyphenated (`queue-slot`) — the `data=` payloads carry them; the server upper-cases and keywordizes them.

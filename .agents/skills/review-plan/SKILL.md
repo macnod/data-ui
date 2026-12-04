@@ -133,11 +133,12 @@ DATA=$(jq -nc --arg title "Review findings — $N" --arg item "$ITEM_TITLE" \
     author:$author, date:$date,
     summary:$summary, description:$desc}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
 # => {"id":"<uuid>","inserted":true}
 ```
 
-**`inserted` must be `true`.** `false` means a note with this title already exists on the item — a hand-filed `Review findings — N`, or a counter miscount (a journal longer than the step 4 fetch): stop, read the existing row back (its id rides the response), report, and ask. Never retitle past it.
+**`inserted` must be `true`.** A note with this title already on the item — a hand-filed `Review findings — N`, or a counter miscount (a journal longer than the step 4 fetch) — does not answer `inserted:false`: that reply needs a byte-identical payload, and a freshly written review never is. It answers the **identity 500** (`status: "fail"`, `Database error 23505`, naming the `ix_rt_notes_identity` constraint — a differing payload is a loud error by design, the sty-unique-index doctrine): nothing was written, and the response names no id. Re-run the step 4 fetch, find the standing row by title, read it back by id, report, and ask. Never retitle past it.
 
 ### 8. Ensure contributors
 
@@ -172,6 +173,7 @@ Report to Donnie: the item title and its state; the mode and round, and what tri
 ## Notes
 
 - Loop notes are kind `Review` or `Update`; this skill files `Review` only (update-plan files `Update`, create-note files `Note`, create-item / change-item-state file `Event`). Titles carry the counters; kinds are the query keys.
+- **A duplicate is the identity 500, not `inserted:false`.** `/api/insert` answers `inserted:false` only for a byte-identical payload; the same title on the same item with any other content is a loud error by design (the sty-unique-index doctrine), and it names no id (step 7). The insert line prints the whole error envelope on failure (`jq -c 'if .status == "success" then .result else . end'`); a bare `jq '.result'` would reduce the 500 to `null`.
 - The state machine, one signal read by both loop skills: update-plan folds when the latest loop note is a `Review` and stops when it is an `Update`; this skill re-reviews when it is an `Update` and fresh-reviews otherwise.
 - The only filters issued here are the items title `in` lookup, that same row applied to `type=notes` and `type=plans`. Never `["notes","item","eq",...]`, `["plans","item","eq",...]`, or `["notes","kind","eq",...]` — kind filtering, where a skill needs it, is the target-keyed row `[["note-kinds","name","in",["Review","Update"]]]` (same-type `:eq` on a reference field 500s; backlog-api has the detail).
 - Never edits the plan row — folding feedback is update-plan's. Never flips item state — the loop runs at `20 Planning`, and approval to `30 Ready` is Donnie's.

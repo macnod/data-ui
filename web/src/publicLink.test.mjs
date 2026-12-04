@@ -21,7 +21,7 @@ const out = ts.transpileModule(src, {
 const mod = await import(
   'data:text/javascript;base64,'
   + Buffer.from(out).toString('base64'))
-const { hashPermalink, bestLinkUrl } = mod
+const { hashPermalink, bestLinkUrl, hasPublicUrl, linkLabel } = mod
 
 let passed = 0
 function ok(name, fn) {
@@ -78,6 +78,64 @@ ok('bestLinkUrl: a number falls back', () => {
 })
 ok('bestLinkUrl: an object falls back', () => {
   assert.equal(bestLinkUrl({ url: 'x' }, 'HASH'), 'HASH')
+})
+
+// ---- hasPublicUrl ----
+const PUBLIC = 'https://backlog.demo.data-ui.com/p/items/x'
+ok('hasPublicUrl: a nonempty string is a public URL', () => {
+  assert.equal(hasPublicUrl(PUBLIC), true)
+})
+ok('hasPublicUrl: undefined is not', () => {
+  assert.equal(hasPublicUrl(undefined), false)
+})
+ok('hasPublicUrl: null is not', () => {
+  assert.equal(hasPublicUrl(null), false)
+})
+ok('hasPublicUrl: empty string is not', () => {
+  assert.equal(hasPublicUrl(''), false)
+})
+ok('hasPublicUrl: [] (the plist-to-json nil shape) is not', () => {
+  assert.equal(hasPublicUrl([]), false)
+})
+ok('hasPublicUrl: a number is not', () => {
+  assert.equal(hasPublicUrl(42), false)
+})
+ok('hasPublicUrl: an object is not', () => {
+  assert.equal(hasPublicUrl({ url: 'x' }), false)
+})
+
+// ---- linkLabel ----
+// The button's label: Public Link when the click copies the public
+// page URL, Link when it falls back to the hash permalink.
+ok('linkLabel: a public URL reads Public Link', () => {
+  assert.equal(linkLabel(PUBLIC), 'Public Link')
+})
+ok('linkLabel: undefined reads Link', () => {
+  assert.equal(linkLabel(undefined), 'Link')
+})
+ok('linkLabel: null reads Link', () => {
+  assert.equal(linkLabel(null), 'Link')
+})
+ok('linkLabel: empty string reads Link', () => {
+  assert.equal(linkLabel(''), 'Link')
+})
+ok('linkLabel: [] (the plist-to-json nil shape) reads Link', () => {
+  assert.equal(linkLabel([]), 'Link')
+})
+ok('linkLabel: a number reads Link', () => {
+  assert.equal(linkLabel(42), 'Link')
+})
+ok('linkLabel: an object reads Link', () => {
+  assert.equal(linkLabel({ url: 'x' }), 'Link')
+})
+// Label and copied URL share one predicate: the label says
+// Public Link exactly when bestLinkUrl does not fall back.
+ok('linkLabel agrees with bestLinkUrl on every shape', () => {
+  const shapes = [PUBLIC, undefined, null, '', [], 42, { url: 'x' }]
+  for (const v of shapes) {
+    assert.equal(linkLabel(v) === 'Public Link',
+      bestLinkUrl(v, 'HASH') !== 'HASH')
+  }
 })
 
 console.log(`\n${passed} tests passed`)

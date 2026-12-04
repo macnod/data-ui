@@ -95,7 +95,7 @@ CONTRIBS=$(jq -nc --arg d "Donnie" --arg a "Rose" \
   '(($e // []) + [$d, $a]) | unique')
 ```
 
-**Fresh start** (item was `30 Ready`) — update, then event, sequentially:
+**Fresh start** (item was `30 Ready`) — update, then read the journal, then the event only when it is absent, sequentially. Notes identity is `(:title :item)` — one `→ 40 Implementing` event per item, forever — and the item may have made an earlier excursion into the state (reopened to 30 and started again), so the journal is read before stamping and keeps the first entry:
 
 ```bash
 DATA=$(jq -nc --arg s "40 Implementing" --argjson c "$CONTRIBS" \
@@ -103,17 +103,27 @@ DATA=$(jq -nc --arg s "40 Implementing" --argjson c "$CONTRIBS" \
 $B --name rose update type=items filters=$ITEM_ID data="$DATA" | jq .
 # => {"status":"success","result":"<uuid>"} — result must equal $ITEM_ID
 
+EVENT_40_ID=$($B --name rose list type=notes filters="$F" limit=200 \
+  | jq -r '.result.records[] | select(.title=="→ 40 Implementing") | .id')
+```
+
+`$EVENT_40_ID` non-empty → the journal already holds the event: **no insert**. The flip stands and the first entry stays; report its date as the original start (the resume read below shows it).
+
+Empty → stamp it:
+
+```bash
 NOW=$(date +%Y-%m-%dT%H:%M:%S)
 DATA=$(jq -nc --arg title "→ 40 Implementing" --arg item "$ITEM_TITLE" \
   --arg author "Rose" --arg date "$NOW" \
   '{title:$title, item:$item, kind:"Event",
     author:$author, date:$date}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
-# => {"id":"<uuid>","inserted":true}
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
+# => {"id":"<uuid>","inserted":true} — keep the id as $EVENT_40_ID
 ```
 
-`inserted:false` on the event means the item held `40 Implementing` at some earlier time (an earlier excursion — e.g. reopened to 30 and started again); the update stands, the journal keeps the first entry. Read the existing event back by the returned id and note its date in the report.
+The **identity 500** on that insert — `status: "fail"`, `Database error 23505`, naming the `ix_rt_notes_identity` constraint — means the read missed a standing event (a journal past the 200-row window, or a concurrent flip). `/api/insert` answers `inserted:false` only for a byte-identical payload, and a dated event never is: a differing payload is a loud error by design (the sty-unique-index doctrine). Nothing was written — re-run the read, take the standing event's id as `$EVENT_40_ID`, and report its date; never retitle, reword, or retry. Every later journal insert in this skill (steps 8, 9, 9b) is handled the same way.
 
 **Resume** (item already `40 Implementing`) — **no status key, no event**. Send the update only if Donnie or you are missing from `contributors` (a no-op update needlessly re-stamps `updated-at`); if both are present, skip the update entirely. Report "resuming — first entry into `40 Implementing` kept from <date>", taking the date from the journal:
 
@@ -138,7 +148,7 @@ The invocation of this skill is Donnie's explicit permission to edit Lisp source
 
 ### 8. Flip to 50 Code Complete
 
-Only when the plan is implemented and every gate is green. Same discipline as step 6's fresh start — update, then event, sequentially:
+Only when the plan is implemented and every gate is green. Same discipline as step 6's fresh start — update, then read the journal, then the event only when it is absent, sequentially. The item may have held `50` earlier (reopened and re-implemented); the journal keeps the first entry:
 
 ```bash
 DATA=$(jq -nc --arg s "50 Code Complete" --argjson c "$CONTRIBS" \
@@ -146,21 +156,40 @@ DATA=$(jq -nc --arg s "50 Code Complete" --argjson c "$CONTRIBS" \
 $B --name rose update type=items filters=$ITEM_ID data="$DATA" | jq .
 # => {"status":"success","result":"<uuid>"} — result must equal $ITEM_ID
 
+EVENT_50_ID=$($B --name rose list type=notes filters="$F" limit=200 \
+  | jq -r '.result.records[] | select(.title=="→ 50 Code Complete") | .id')
+```
+
+`$EVENT_50_ID` non-empty → the journal already holds the event: **no insert**. The flip stands; report the first entry's date.
+
+Empty → stamp it:
+
+```bash
 NOW=$(date +%Y-%m-%dT%H:%M:%S)
 DATA=$(jq -nc --arg title "→ 50 Code Complete" --arg item "$ITEM_TITLE" \
   --arg author "Rose" --arg date "$NOW" \
   '{title:$title, item:$item, kind:"Event",
     author:$author, date:$date}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
-# => {"id":"<uuid>","inserted":true}
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
+# => {"id":"<uuid>","inserted":true} — keep the id as $EVENT_50_ID
 ```
 
-`inserted:false` on the event → the item held `50 Code Complete` earlier (reopened and re-implemented); the update stands; report the stale event's date.
+The **identity 500** here is handled as in step 6: the read missed a standing event, nothing was written — re-run the read, take the standing event's id as `$EVENT_50_ID`, and report its date.
 
 ### 9. File the implementation-summary Note
 
-A Note-kind journal entry — the app-world equivalent of the old skill's DONE-with-summary. Title `Implementation summary` (unique per item), author = you, date = now, `summary` always sent (≤1000 chars, the searchable surface), `description` = the body, any length (not sortable, no index): what was built, files touched, tests run and their results, deviations from the plan, and what Donnie should look at first in review.
+A Note-kind journal entry — the app-world equivalent of the old skill's DONE-with-summary. Title `Implementation summary` (unique per item), author = you, date = now, `summary` always sent (≤1000 chars, the searchable surface), `description` = the body, any length (not sortable, no index): what was built, files touched, tests run and their results, deviations from the plan, and what Donnie should look at first in review. The note is filed once per item, so the journal is read first:
+
+```bash
+NOTE_ID=$($B --name rose list type=notes filters="$F" limit=200 \
+  | jq -r '.result.records[] | select(.title=="Implementation summary") | .id')
+```
+
+`$NOTE_ID` non-empty → a prior run already filed this note (an interrupted run that got as far as the note): **no insert**. Stop and ask Donnie whether to update the existing row — never re-file under a retitled name.
+
+Empty → file it:
 
 ```bash
 [ "${#SUMMARY}" -le 1000 ] || { echo "summary over 1000 chars" >&2; exit 1; }
@@ -171,15 +200,16 @@ DATA=$(jq -nc --arg title "Implementation summary" --arg item "$ITEM_TITLE" \
     author:$author, date:$date,
     summary:$summary, description:$desc}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
-# => {"id":"<uuid>","inserted":true}
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
+# => {"id":"<uuid>","inserted":true} — keep the id as $NOTE_ID
 ```
 
-`inserted:false` → a prior run already filed this note (an interrupted run that got as far as the note). Stop and ask Donnie whether to update the existing row — never re-file under a retitled name.
+The **identity 500** here is handled as in step 6, with step 9's own follow-up: the read missed a standing note, nothing was written — re-run the read, take the standing note's id as `$NOTE_ID`, and stop and ask as above.
 
 ### 9b. Note the parent, when the item is a child
 
-A **child item** carries a marker line in its description: `Parent: <item title>` — plain text, spelled exactly `Parent:`, the line starting with it (an optional list bullet before it is tolerated), the rest of the line the parent's exact title. Each child that reaches code complete adds one tally note to its parent's journal, so an umbrella item (for example "Blog project") can be closed once every child in its dependency list has landed. Nothing here touches the parent's state — its Open → Implementing → Done path is Donnie's.
+A **child item** carries a marker line in its description: `Parent: <item title>` — spelled exactly `Parent:`, the line starting with it (an optional list bullet before it is tolerated). The title is written as a markdown link to the parent, `Parent: [<item title>](<url>)` (decided 2026-12-02), and is the text inside the brackets; a plain-text title still reads — either way it must be the parent's exact title. The last `sed` strips the link. Each child that reaches code complete adds one tally note to its parent's journal, so an umbrella item (for example "Blog project") can be closed once every child in its dependency list has landed. The note is stamped **once per child**: this step reads the parent's journal first and inserts only when the note is absent, so a re-run after a reopen never attempts a second insert. Nothing here touches the parent's state — its Open → Implementing → Done path is Donnie's.
 
 Detect the marker and resolve the parent by exact title (the title `in` filter is `:eq`-bug-safe):
 
@@ -188,7 +218,7 @@ MARK='^[[:space:]]*([-*+][[:space:]]+)?Parent:'
 PARENT_TITLE=$($B --name rose item type=items id=$ITEM_ID \
   | jq -r '.result.record.description // ""' \
   | grep -m1 -E "$MARK" \
-  | sed -E "s/$MARK//; s/^[[:space:]]+//; s/[[:space:]]+\$//")
+  | sed -E "s/$MARK//; s/^[[:space:]]+//; s/[[:space:]]+\$//; s/^\[(.*)\]\([^)]+\)\$/\1/")
 
 # empty PARENT_TITLE → not a child: skip the rest of this step
 PF=$(jq -nc --arg t "$PARENT_TITLE" '[["items","title","in",[$t]]]')
@@ -198,15 +228,28 @@ $B --name rose list type=items filters="$PF" limit=1 \
 
 No record → **stop and report**: the marker names no item (exact-title match; never guess or fuzzy-match). The child's own bookkeeping is complete by now — the 50 flip, its event and the summary note all stand — so this is a partial failure for step 10's report, not a reason to redo anything.
 
-Stamp the tally note on the parent. Its title is `Land: <child title>` — a note's identity is `(title, item)`, so the child's title keeps one note per child per parent:
+Read the parent's journal once — the read is both the existence check and the report's tally count. The tally note's title is `Land: <child title>` — a note's identity is `(title, item)`, so the child's title keeps one note per child per parent:
+
+```bash
+PARENT_NOTES=$($B --name rose list type=notes filters="$PF" limit=200)
+LAND_NOTE_ID=$(jq -r --arg t "Land: $ITEM_TITLE" \
+  '.result.records[] | select(.title == $t) | .id' <<<"$PARENT_NOTES")
+
+# the parent's tally, for the report — before this run's stamp
+jq -c '[.result.records[] | select(.title | startswith("Land: "))]
+    | {landed: length, children: map(.title[6:])}' <<<"$PARENT_NOTES"
+```
+
+`$LAND_NOTE_ID` non-empty → this child's tally note already stands on the parent (an earlier run reached 50, the item was reopened and implemented again): **do not insert**. The journal keeps the first stamp — never retitle or reword it; its date goes in the step 10 report. Skip the insert and go to step 10.
+
+Empty → stamp the tally note:
 
 ```bash
 NOW=$(date +%Y-%m-%dT%H:%M:%S)
-LINK=$($B --name rose item type=items id=$ITEM_ID \
-  | jq -r '.result.record | if (.["public-url"] | type) == "string"
-        and .["public-url"] != "" then .["public-url"]
-      else "https://backlog.demo.data-ui.com/#/app?type=items&id=\(.id)"
-      end')
+# the child's link is a hash link, never the public URL (decided 2026-12-02):
+# a public page depends on a live guest-read check and 404s once that is
+# revoked; the hash link needs only the item to exist
+LINK="https://backlog.demo.data-ui.com/#/app?type=items&id=$ITEM_ID"
 SUMMARY="$ITEM_TITLE reached 50 Code Complete on $NOW, by Rose"
 DESC="A child of this item: its description carries the marker."
 DESC="$DESC $SUMMARY. The implementation summary is on its journal:"
@@ -217,19 +260,13 @@ DATA=$(jq -nc --arg title "Land: $ITEM_TITLE" --arg item "$PARENT_TITLE" \
   '{title:$title, item:$item, kind:"Note", author:$author, date:$date,
     summary:$summary, description:$desc}')
 $B --name rose insert type=notes data="$DATA" \
-    roles='["backlog-agents","contributors"]' | jq '.result'
-# => {"id":"<uuid>","inserted":true} — keep the id as $LAND_NOTE_ID
+    roles='["backlog-agents","contributors"]' \
+  | jq -c 'if .status == "success" then .result else . end'
+# => {"id":"<uuid>","inserted":true} — keep the id as $LAND_NOTE_ID;
+#    the parent's tally is the count above plus this note
 ```
 
-`inserted:false` → this child's tally note already stands on the parent (an earlier run reached 50, the item was reopened and implemented again): the journal keeps the first stamp — take the returned id as `$LAND_NOTE_ID` and report its date; never retitle or reword it.
-
-Then count the parent's tally for the report:
-
-```bash
-$B --name rose list type=notes filters="$PF" limit=200 \
-  | jq -c '[.result.records[] | select(.title | startswith("Land: "))]
-      | {landed: length, children: map(.title[6:])}'
-```
+A duplicate on that insert — the **identity 500** (step 6) — means the read missed a standing note: another agent stamped it between the read and the insert, or the parent's journal runs past the 200-row window. Nothing was written. The flips stand and the journal keeps that first stamp: re-run the read, take the standing note's id as `$LAND_NOTE_ID`, and report its date; never retitle, reword, or retry.
 
 Donnie flips the parent to `60 Done` when every child in its dependency list appears there.
 
@@ -252,7 +289,7 @@ done
 
 Check: item `status` is `50 Code Complete`; `contributors` include Donnie and you; `updated-at` bumped; each event and the note exist with the right author and date; when step 9b ran, the tally note names the parent.
 
-Report to Donnie: the item title and its full state path (`30 → 40 → 50`, or `40 → 50` resuming, with the original-start date on a resume); the plan source used (canonical plan title + kind — noting title drift — or **item description, flagged**); files touched; test results including the final gate (`scripts/data-ui tests`) and the frontend build when `web/` changed; the events and note referenced by title (noting stale prior ones by date); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the insert came back `inserted:false` — and how many Land notes the parent holds); the item's `public-url`. **All changes are unstaged** — he reviews, commits, then flips `60 Done` (by hand or change-item-state). No transactions — on partial failure say exactly what landed: a failed 50-flip leaves the work real but the item at `40 Implementing` (re-run step 8); a failed note insert leaves both flips standing (re-run step 9); a failed parent lookup or tally-note insert leaves all of that standing (re-run step 9b once the marker names a real item).
+Report to Donnie: the item title and its full state path (`30 → 40 → 50`, or `40 → 50` resuming, with the original-start date on a resume); the plan source used (canonical plan title + kind — noting title drift — or **item description, flagged**); files touched; test results including the final gate (`scripts/data-ui tests`) and the frontend build when `web/` changed; the events and note referenced by title (noting standing first entries by date); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the note already stood — and how many Land notes the parent holds); the item's `public-url`. **All changes are unstaged** — he reviews, commits, then flips `60 Done` (by hand or change-item-state). No transactions — on partial failure say exactly what landed: a failed 50-flip leaves the work real but the item at `40 Implementing` (re-run step 8); a failed note insert leaves both flips standing (re-run step 9); a failed parent lookup or tally-note insert leaves all of that standing (re-run step 9b once the marker names a real item).
 
 ## Inputs
 
@@ -263,6 +300,7 @@ Report to Donnie: the item title and its full state path (`30 → 40 → 50`, or
 
 - **End state is `50 Code Complete`, never `60 Done`**: commit and the 60 flip are Donnie's — the house workflow (the agent never stages or commits; the human reviews, then closes).
 - **Resume semantics:** `40 Implementing` is re-enterable; the journal keeps the *first* `→ 40 Implementing` event; a resume stamps no duplicate events and skips a no-op item update (a pointless `updated-at` re-stamp).
+- **Journal inserts read first:** every event and note this skill writes is checked against the journal before the insert, so a standing row is never posted twice. A duplicate that slips past a read surfaces as the identity 500, never as `inserted:false` — `/api/insert` gives that reply only for a byte-identical payload (step 6 has the detail). The insert lines print the whole error envelope on failure (`jq -c 'if .status == "success" then .result else . end'`); a bare `jq '.result'` would reduce the 500 to `null`.
 - **The plan-source chain is stateless** — a resume resolves it the same way: the canonical plan is the kind-`Simple`-or-`Synthesized` row among the plans referencing the item. Title drift from a later item retitle doesn't change that (the kind marks canonical, not the title); only the conventional name drifts.
 - The only filters issued here are the items title `in` lookup, that same row applied to `type=notes` (journal reads) and `type=plans` (plan-source resolution). Never `["plans","item","eq",...]` or `["notes","item","eq",...]` (same-type `:eq` on a reference field 500s; backlog-api has the detail).
 - The clean-repo gate counts untracked files — this family's own skill dirs block the first run until Donnie commits them. That is the house rule (he provides a clean repo), not a bug.

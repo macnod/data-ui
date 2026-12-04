@@ -705,8 +705,8 @@ Widget semantics:
 - `:password-read`: single masked box for typing an *existing* secret that is not stored by this form (e.g. settings Current Password); no confirmation, no placeholder, `autoComplete="current-password"`
 - `:button`: action button (update form only)
 - `:hidden`: omitted from form entirely
-- `:image`: display thumbnail (always read-only for MVP); optional `:caption <field>` — an authored caption, see the `:caption` row above
-- `:image-list`: display thumbnail grid (always read-only for MVP); optional `:caption <field>` — an authored caption per image in the list, see the `:caption` row above
+- `:image`: display thumbnail (always read-only for MVP); optional `:caption <field>` — an authored caption, see the `:caption` row above. A stored file the browser cannot draw (a PDF beside a gallery's screenshots) renders as a file tile in the thumbnail and as a file card with a Download link in the lightbox, and so does a file that fails to load — never the browser's broken-image icon. On a form the tile has its file name beside it
+- `:image-list`: display thumbnail grid (always read-only for MVP); optional `:caption <field>` — an authored caption per image in the list, see the `:caption` row above. A stored file the browser cannot draw (a PDF beside a gallery's screenshots) renders as a file tile in the thumbnail and as a file card with a Download link in the lightbox, and so does a file that fails to load — never the browser's broken-image icon. A list cell shows the first image of the list, or its first file when there is none
 
 Compiler default injection (missing keys get safe compile-time defaults):
 

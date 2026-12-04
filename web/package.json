@@ -15,7 +15,8 @@
     "test:public-link": "node src/publicLink.test.mjs",
     "test:styling-html": "node src/stylingHtml.test.mjs",
     "test:picker-search": "node src/pickerSearch.test.mjs",
-    "test:image-captions": "node src/imageCaptions.test.mjs"
+    "test:image-captions": "node src/imageCaptions.test.mjs",
+    "test:file-kind": "node src/fileKind.test.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",
