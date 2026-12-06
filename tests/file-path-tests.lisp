@@ -18,14 +18,19 @@
   (apply #'compile-model types))
 
 (defun fp-file-types (&key (name-ui '(:label "File" :widget :textbox))
-                        (dir-type :missing))
+                        (dir-type :missing)
+                        image-field)
   "Build a two-type model (:d directories + :f files). NAME-UI is the
 :ui plist for the :f :name field. DIR-TYPE is the :directory-type value
-for that field's :ui (:missing leaves the key out entirely)."
+for that field's :ui (:missing leaves the key out entirely). IMAGE-FIELD,
+when given, is a field-def plist placed first on :f under the key :image
+(the thumbnail mirror of the upload shape the demo models use)."
   (flet ((with-dir-type (ui)
            (if (eq dir-type :missing)
              ui
-             (add-to-plist ui (list :directory-type dir-type)))))
+             (add-to-plist ui (list :directory-type dir-type))))
+         (mirror ()
+           (when image-field (list :image image-field))))
     `(:d
        (:table t
          :create :auto :update :auto :delete :auto
@@ -47,7 +52,8 @@ for that field's :ui (:missing leaves the key out entirely)."
          :type-roles ("fp-users")
          :views (:main (:tables (:f)))
          :fields
-         (:name (:type :text :identity t :path t
+         (,@(mirror)
+           :name (:type :text :identity t :path t
                   :ui ,(with-dir-type name-ui)
                   :validations (:required)
                   :source (:view :main :column :name :agg :first)
@@ -99,6 +105,54 @@ compiled :ui carries both keys."
       (fp-file-types
         :name-ui '(:label "File" :widget :file-path)
         :dir-type "directories"))))
+
+(defun fp-signal-text (thunk)
+  "Call THUNK and return the signaled error's text; nil when nothing
+signals."
+  (handler-case (funcall thunk)
+    (error (e) (princ-to-string e))))
+
+(test image-widget-on-path-field
+  ":widget :image on the :path t field fails compile, and the message
+names the field and :file-path: finalize-ui makes the image widget
+read-only, so the add form could never send the path /api/upload
+needs (the media-figures-test shape that failed in the browser)."
+  (let ((text (fp-signal-text
+                (lambda ()
+                  (fp-compile
+                    (fp-file-types
+                      :name-ui '(:label "File" :widget :image)))))))
+    (is-true (and text (search (format nil "~s" :name) text)))
+    (is-true (and text (search ":file-path" text)))))
+
+(test image-list-widget-on-path-field
+  ":widget :image-list on the :path t field fails compile the same
+way."
+  (let ((text (fp-signal-text
+                (lambda ()
+                  (fp-compile
+                    (fp-file-types
+                      :name-ui '(:label "Files" :widget :image-list)))))))
+    (is-true (and text (search ":file-path" text)))))
+
+(test image-mirror-beside-file-path-compiles
+  "The upload shape the demo models use stays legal: :widget :file-path
+on the :path t field, with an :image mirror field (:column nil) whose
+:source reads the path column. The guard looks at the path field
+only."
+  (let* ((compiled (fp-compile
+                     (fp-file-types
+                       :name-ui '(:label "File" :widget :file-path)
+                       :dir-type :d
+                       :image-field '(:type :text
+                                       :ui (:label "Image" :widget :image)
+                                       :source (:view :main :column :name
+                                               :agg :first)
+                                       :column nil))))
+         (fields (u:tree-get compiled :f :fields)))
+    (is (eq :file-path (u:tree-get fields :name :ui :widget)))
+    (is (eq t (u:tree-get fields :image :ui :read-only)))
+    (is-false (getf (getf fields :image) :path))))
 
 (in-suite file-path-wire)
 

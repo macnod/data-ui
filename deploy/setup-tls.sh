@@ -1,5 +1,7 @@
 #!/bin/bash
-# One-time TLS setup for *.demo.data-ui.com on the deploy host (evo-x2).
+# One-time TLS setup for a domain family on the deploy host (evo-x2):
+# a certbot lineage for the apex and its wildcard, DNS-01 through
+# Route 53, installed for HAProxy.
 #
 # - Creates an access key for the certbot-evo-x2 IAM user (least
 #   privilege: DNS-01 record changes in the data-ui.com hosted zone)
@@ -9,17 +11,36 @@
 # - Builds the combined pem and adds /etc/haproxy/certs/ to the :443
 #   bind, so SNI picks the right cert per domain from here on
 #
+# TLS_DOMAIN names the lineage (default demo.data-ui.com); the
+# certificate covers it and *.<TLS_DOMAIN>. The IAM user needs a
+# policy scoped to that domain's hosted zone first (docs/deployment.md,
+# TLS), which this script does not create.
+#
+# TLS_RETIRE_CRT is the path of an explicit cert on the :443 bind that
+# the new lineage replaces, a paid certificate say. It is dropped from
+# the bind once the lineage's pem is in place; the file stays on disk.
+#
 # Run as your normal user; sudo is used where needed. Renewals are
 # automatic afterwards via certbot.timer + the deploy hook.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LINEAGE="demo.data-ui.com"
+LINEAGE="${TLS_DOMAIN:-demo.data-ui.com}"
 CERTS_DIR="/etc/haproxy/certs"
 HOOK_SRC="$SCRIPT_DIR/letsencrypt-haproxy-hook.sh"
 HOOK_DST="/etc/letsencrypt/renewal-hooks/deploy/haproxy-pem.sh"
 HAPROXY_CFG="/etc/haproxy/haproxy.cfg"
 IAM_USER="certbot-evo-x2"
+RETIRE_CRT="${TLS_RETIRE_CRT:-}"
+
+# The path becomes a sed pattern, so allow nothing regex-special
+# beyond the dot, which is escaped.
+if [[ -n "$RETIRE_CRT" && ! "$RETIRE_CRT" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    echo "TLS_RETIRE_CRT must be an absolute path of [A-Za-z0-9._/-]," >&2
+    echo "got: $RETIRE_CRT" >&2
+    exit 1
+fi
+RETIRE_CRT_RE="${RETIRE_CRT//./\\.}"
 
 # 1. Root AWS credentials for certbot-dns-route53. TLS_AWS_AUTH=
 # instance-role (prod-2) skips this step entirely — no IAM call, no
@@ -86,6 +107,32 @@ if ! grep -Eq "bind \*:443 .*crt $CERTS_DIR/" "$HAPROXY_CFG"; then
     echo "Added crt $CERTS_DIR/ to the :443 bind in $HAPROXY_CFG."
 fi
 
+# 5b. Retire the explicit cert (TLS_RETIRE_CRT). An explicit crt wins
+# over a directory pem carrying the same names, so every reload up to
+# here kept serving the old certificate; this edit is the switch. Only
+# once the replacement pem is on disk and the certs directory is on
+# the bind, so the bind never loses a certificate.
+if [[ -n "$RETIRE_CRT" ]]; then
+    if ! { sudo test -s "$CERTS_DIR/$LINEAGE.pem" \
+           && grep -Eq "bind \*:443 .*crt $CERTS_DIR/" "$HAPROXY_CFG"; }; then
+        echo "Not retiring $RETIRE_CRT: no $CERTS_DIR/$LINEAGE.pem," \
+             "or the certs directory is not on the :443 bind." >&2
+        exit 1
+    fi
+    # First cert on the line, or after another crt. The sed keeps the
+    # separator it matched, so the neighbouring tokens stay apart.
+    if grep -Eq \
+         "^ *bind \*:443 ssl( crt|.* crt) $RETIRE_CRT_RE( |\$)" "$HAPROXY_CFG"
+    then
+        sudo sed -E -i \
+             "/^ *bind \*:443 ssl /s@( crt $RETIRE_CRT_RE)( |\$)@\2@" \
+             "$HAPROXY_CFG"
+        echo "Removed crt $RETIRE_CRT from the :443 bind in $HAPROXY_CFG."
+    else
+        echo "crt $RETIRE_CRT is not on the :443 bind; nothing to retire."
+    fi
+fi
+
 # 6. Validate and reload.
 if [[ -d /etc/haproxy/conf.d ]]; then
     sudo haproxy -c -f "$HAPROXY_CFG" -f /etc/haproxy/conf.d >/dev/null
@@ -95,4 +142,15 @@ fi
 sudo systemctl reload haproxy
 echo
 echo "Done. Verify with:"
-echo "  curl -sv https://anything.demo.data-ui.com 2>&1 | grep -E 'subject|issuer'"
+if getent hosts "anything.$LINEAGE" >/dev/null; then
+    echo "  curl -sv https://anything.$LINEAGE 2>&1 | grep -E 'subject|issuer'"
+else
+    # No wildcard DNS record for this family: ask HAProxy directly.
+    echo "  openssl s_client -connect 127.0.0.1:443" \
+         "-servername anything.$LINEAGE </dev/null 2>/dev/null" \
+         "| openssl x509 -noout -issuer -enddate"
+fi
+if [[ -n "$RETIRE_CRT" ]]; then
+    echo "To roll back, put 'crt $RETIRE_CRT' back on the :443 bind" \
+         "and reload."
+fi

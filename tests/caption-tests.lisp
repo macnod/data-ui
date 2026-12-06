@@ -622,8 +622,8 @@ verbatim), on every form that names the field."
 
 (test caption-public-projection
   "guest-records and guest-record carry the sibling — the pairs are
-for the (E) renderer — and the body renderer draws nothing new: a
-public page reads exactly as before."
+for the (E) renderer — and the body draws the (E) figures from them
+and nothing else: the sibling key's name never prints."
   (let* ((wrappers (guest-records :albums))
          (a (cap-find (mapcar (lambda (w) (getf w :record)) wrappers)
                *cap-a*))
@@ -642,7 +642,15 @@ public page reads exactly as before."
          (getf single :gallery-captions)))
     (is (equal '((:name "/a/cover.png" :caption "Cover A"))
          (getf single :cover-captions)))
-    (is-false (search "captions" html) "~a" html)))
+    (is (search "<figcaption>One</figcaption>" html) "~a" html)
+    (is (search "<figcaption>Cover A</figcaption>" html) "~a" html)
+    (is (search "<img src=\"/p/files/photos/a/one.png\" alt=\"One\">"
+          html)
+      "~a" html)
+    (is (search "<img src=\"/p/files/albums/a/cover.png\" alt=\"Cover A\">"
+          html)
+      "~a" html)
+    (is-false (search "-captions" html) "~a" html)))
 
 (test caption-be-update-still-succeeds
   "A be-update on A that changes the cover caption succeeds, and the

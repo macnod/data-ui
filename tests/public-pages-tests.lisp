@@ -1357,3 +1357,447 @@ server's 400 needs a raw client)."
     (let ((text (if (stringp body) body
                   (b:octets-to-string body :encoding :utf-8))))
       (getf (getf (json-to-plist text) :result) :access-token))))
+
+;;
+;; Media figures (E) — figures with captions, gallery order, file
+;; cards, the preview image, and pdf on the public file route, on
+;; the media-figures-test fixture (run-public-pages-media-tests).
+;;
+
+(defun pp-media (path &key caption post (roles '("public"))
+                 (data "fake media bytes"))
+  "An images row the way an upload would make it (pp-image's shape),
+with its caption and the post it belongs to, and public like
+pp-image's unless ROLES says otherwise: an explicit :roles nil
+makes it private. Returns the row id."
+  (let ((token (th-make-file :images path :data-string data))
+        (row (append (list (path-field :images) path :user "admin")
+                   (when caption `(:caption ,caption))
+                   (when post `(:post ,post)))))
+    (if roles
+      (be-insert :images row "admin" :roles roles :file-token token)
+      (be-insert :images row "admin" :file-token token))))
+
+(defun pp-media-post (title &key summary (body "Body.") tags)
+  "A public post. Returns the row id."
+  (be-insert :posts
+    (append `(:title ,title :body ,body)
+      (when summary `(:summary ,summary))
+      (when tags `(:tags ,tags)))
+    "admin" :roles '("public")))
+
+(defun pp-media-id (type-key title)
+  (be-id type-key `((,type-key :title :eq ,title)) "admin"))
+
+(defun pp-media-count (needle html)
+  "How many times NEEDLE occurs in HTML, non-overlapping."
+  (loop with start = 0
+    for pos = (search needle html :start2 start)
+    while pos
+    sum 1
+    do (setf start (+ pos (length needle)))))
+
+(defun pp-media-seed ()
+  "Seed the media-figures-test fixture. Posts first: an image's :post
+is the post's title; the articles last: a cover is an image's path.
+One gallery post holds every kind the renderer sorts — two
+captioned images, an uncaptioned one, a blank caption, a pdf, an svg
+and an html the route refuses, and a private image — inserted out of
+order. Returns the id plist the tests re-query with pp-media-id."
+  (be-insert :tags '(:name "lisp") "admin" :roles '("public"))
+  (be-insert :tags '(:name "web") "admin" :roles '("public"))
+  (pp-media-post "Gallery post" :body "Gallery body text."
+    :tags '("lisp" "web"))
+  (pp-media-post "Inline image post"
+    :body (concatenate 'string "Before "
+             "![The detached shot](/p/files/images/mf-09-detached.png"
+             " \"A title\") after"))
+  (pp-media-post "Report post"
+    :body (concatenate 'string
+             "![Off-site](https://example.com/x.png) then "
+             "![The chart](/p/files/images/mf-09-detached.png)"))
+  (pp-media-post "Two-field post"
+    :summary "![In summary](/p/files/images/mf-09-detached.png)"
+    :body "![In body](/p/files/images/mf-01-hero.png)")
+  (pp-media-post "Plain post" :body "No pictures here.")
+  (dolist (spec
+            '(("/mf-03-diagram.png"
+                :caption "Says \"quoted\", <tag> & more")
+              ("/mf-01-hero.png" :caption "The hero shot")
+              ("/mf-04-blank.png" :caption "   ")
+              ("/mf-02-data.png")
+              ("/mf-07-page.html")
+              ("/mf-05-report.pdf" :caption "The full report")
+              ("/mf-08-private.png" :roles nil)
+              ("/mf-06-logo.svg")))
+    (apply #'pp-media (first spec) :post "Gallery post" (rest spec)))
+  (pp-media "/mf-09-detached.png")
+  (pp-media "/mf-10-only.pdf" :post "Report post")
+  (be-insert :articles
+    '(:title "Article with a cover" :cover "/mf-01-hero.png"
+      :body "Article body.")
+    "admin" :roles '("public"))
+  (be-insert :articles
+    '(:title "Article without a cover"
+      :body "![The fallback](/p/files/images/mf-09-detached.png)")
+    "admin" :roles '("public"))
+  (list
+    :gallery (pp-media-id :posts "Gallery post")
+    :inline (pp-media-id :posts "Inline image post")
+    :report (pp-media-id :posts "Report post")
+    :two-field (pp-media-id :posts "Two-field post")
+    :plain (pp-media-id :posts "Plain post")
+    :article (pp-media-id :articles "Article with a cover")
+    :bare-article (pp-media-id :articles "Article without a cover")))
+
+(defun pp-media-page (title)
+  "The record document of the public post titled TITLE."
+  (render-record-document :posts (pp-media-id :posts title)
+    :origin *pp-origin*))
+
+(defun pp-media-article (html)
+  "The <article> of HTML — the body, without the head, where the
+preview image repeats the first figure's URL."
+  (subseq html (search "<article>" html)))
+
+(defun pp-media-og-image (html)
+  "The og:image content of HTML, or nil when the page has none."
+  (let ((start (search "property=\"og:image\" content=\"" html)))
+    (when start
+      (let* ((from (+ start (length "property=\"og:image\" content=\"")))
+             (to (position #\" html :start from)))
+        (subseq html from to)))))
+
+(defun pp-media-json-ld (html)
+  "The page's JSON-LD object, parsed (the pp-json-ld-block
+extraction), or nil."
+  (let* ((marker "<script type=\"application/ld+json\">")
+         (start (search marker html)))
+    (when start
+      (y:parse (subseq html (+ start (length marker))
+               (search "</script>" html :from-end t))))))
+
+(def-suite public-pages-media-suite
+  :description "Media figures (E): captioned figures, gallery order,
+file cards, the preview image, and pdf on the public file route")
+
+(in-suite public-pages-media-suite)
+
+(test media-figure-caption-and-alt
+  ;; a caption is the alt text and the <figcaption>; no caption leaves
+  ;; the file name as alt, with nothing under the figure; a blank
+  ;; caption is no caption; the record title is no longer alt text
+  (let ((html (pp-media-page "Gallery post")))
+    (is (search (concatenate 'string
+                  "<figure><img src=\"/p/files/images/mf-01-hero.png\""
+                  " alt=\"The hero shot\">"
+                  "<figcaption>The hero shot</figcaption></figure>")
+          html)
+      "~a" html)
+    (is (search (concatenate 'string
+                  "<figure><img src=\"/p/files/images/mf-02-data.png\""
+                  " alt=\"mf-02-data.png\"></figure>")
+          html)
+      "~a" html)
+    (is (search (concatenate 'string
+                  "<figure><img src=\"/p/files/images/mf-04-blank.png\""
+                  " alt=\"mf-04-blank.png\"></figure>")
+          html)
+      "~a" html)
+    (is (null (search "alt=\"Gallery post\"" html)))))
+
+(test media-figure-caption-escapes
+  ;; HTML in a caption is escaped in the alt attribute and in the
+  ;; <figcaption> alike
+  (let ((html (pp-media-page "Gallery post")))
+    (is (search (concatenate 'string
+                  "<figure><img src=\"/p/files/images/mf-03-diagram.png\""
+                  " alt=\"Says &quot;quoted&quot;, &lt;tag&gt; "
+                  "&amp; more\">"
+                  "<figcaption>Says &quot;quoted&quot;, &lt;tag&gt; "
+                  "&amp; more</figcaption></figure>")
+          html)
+      "~a" html))
+  ;; a caption is one line: a newline and a run of spaces collapse
+  (let* ((post (pp-media-post "Lines post"))
+         (id (pp-media "/mf-lines.png" :post "Lines post"
+               :caption (format nil "First~%line   second"))))
+    (unwind-protect
+        (let ((html (pp-media-page "Lines post")))
+          (is (search (concatenate 'string
+                        "<figure><img src=\"/p/files/images/mf-lines.png\""
+                        " alt=\"First line second\">"
+                        "<figcaption>First line second</figcaption>"
+                        "</figure>")
+                html)
+            "~a" html))
+      (be-delete :images id "admin")
+      (be-delete :posts post "admin"))))
+
+(test media-target-image-caption
+  ;; the :target shape with a caption: one captioned figure, and no
+  ;; relations row for it (the other producer of the <dl>)
+  (let* ((html (render-record-document :articles (getf *fixture* :article)
+                  :origin *pp-origin*))
+         (article (pp-media-article html)))
+    (is (search (concatenate 'string
+                  "<figure><img src=\"/p/files/images/mf-01-hero.png\""
+                  " alt=\"The hero shot\">"
+                  "<figcaption>The hero shot</figcaption></figure>")
+          html)
+      "~a" html)
+    (is (equal "http://public-pages.test/p/files/images/mf-01-hero.png"
+          (pp-media-og-image html)))
+    (is (null (search "<dt>Cover</dt>" html)))
+    (is (null (search "<dd>/mf-01-hero.png</dd>" html)))
+    (is (= 1 (pp-media-count "/p/files/images/mf-01-hero.png" article))))
+  ;; a NULL cover: no figure and no row (the row printed NIL)
+  (let ((html (render-record-document :articles
+                  (getf *fixture* :bare-article) :origin *pp-origin*)))
+    (is (null (search "<figure" html)))
+    (is (null (search "<dt>Cover</dt>" html)))
+    (is (equal "http://public-pages.test/p/files/images/mf-09-detached.png"
+          (pp-media-og-image html)))))
+
+(test media-gallery-order
+  ;; the figures follow the stored path, whatever the insertion order
+  ;; (03, 01, 04, 02, 07, 05, 08, 06). The names are searched, not the
+  ;; URLs: a refused card carries no URL
+  (let* ((article (pp-media-article (pp-media-page "Gallery post")))
+         (positions
+           (loop for i from 1 to 8
+             for prefix = (format nil "mf-~2,'0d-" i)
+             collect (search prefix article))))
+    (dolist (pos positions)
+      (is-true (and pos (plusp pos)) "~a" positions))
+    (is (equal positions (sort (copy-list positions) #'<))
+      "~a" positions))
+  ;; the sort is the renderer's: the record's own value is untouched
+  (let ((fields (list :gallery (list "/b.png" "/a.png"))))
+    (media-entries :posts fields)
+    (is (equal '("/b.png" "/a.png") (getf fields :gallery)))
+    (is (equal '("/p/files/images/a.png" "/p/files/images/b.png")
+          (mapcar (lambda (entry) (getf entry :url))
+            (media-entries :posts fields))))))
+
+(test media-figures-one-block
+  ;; every figure after the Markdown fields, and before the <dl>
+  (let ((article (pp-media-article (pp-media-page "Gallery post"))))
+    (is (< (search "Gallery body text." article)
+         (search "<figure" article)))
+    (is (< (search "</figure>" article :from-end t)
+         (search "<dl class=\"fields\">" article)))))
+
+(test media-no-second-printing
+  ;; an :image-list is a list field too: its raw paths print no second
+  ;; time as a run, while the M2M tags row still does
+  (let ((html (pp-media-page "Gallery post")))
+    (is (null (search "<dt>Gallery</dt>" html)))
+    (is (null (search "<dd>/mf-" html)))
+    (is (search "<dt>Tags</dt><dd>lisp, web</dd>" html))
+    ;; neither captioned nor the preview, and its alt is the bare
+    ;; file name: the URL is on the page exactly once
+    (is (= 1 (pp-media-count "/p/files/images/mf-02-data.png" html)))))
+
+(test media-list-run-field-p
+  ;; no model needed for the predicate
+  (is-false (list-run-field-p '(:type :list :ui (:widget :image-list))))
+  (is-false (list-run-field-p '(:join-table :x :ui (:widget :image-list))))
+  (is-true (list-run-field-p '(:join-table :x :ui (:widget :checkbox-list))))
+  (is-true (list-run-field-p '(:type :list :ui (:widget :checkbox-list))))
+  (is-true (list-run-field-p '(:type :list))))
+
+(test media-file-card-pdf
+  ;; a PDF is a card — badge, the file name linked in a new tab, its
+  ;; caption — never an <img>
+  (let ((html (pp-media-page "Gallery post")))
+    (is (search (concatenate 'string
+                  "<figure class=\"file\">"
+                  "<span class=\"badge\">PDF</span> "
+                  "<a href=\"/p/files/images/mf-05-report.pdf\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "mf-05-report.pdf</a>"
+                  "<figcaption>The full report</figcaption></figure>")
+          html)
+      "~a" html)
+    (is (null (search "<img src=\"/p/files/images/mf-05-report.pdf\""
+                html)))))
+
+(test media-file-card-refused
+  ;; svg and html stay off the route: the card, with no anchor
+  (let ((html (pp-media-page "Gallery post")))
+    (is (search (concatenate 'string
+                  "<figure class=\"file\">"
+                  "<span class=\"badge\">SVG</span> mf-06-logo.svg"
+                  "</figure>")
+          html)
+      "~a" html)
+    (is (search (concatenate 'string
+                  "<figure class=\"file\">"
+                  "<span class=\"badge\">HTML</span> mf-07-page.html"
+                  "</figure>")
+          html)
+      "~a" html)
+    (is (null (search "href=\"/p/files/images/mf-06-logo.svg\"" html)))
+    (is (null (search "href=\"/p/files/images/mf-07-page.html\"" html))))
+  ;; a name with no extension wears FILE
+  (let* ((post (pp-media-post "No-extension post"))
+         (id (pp-media "/mf-noext" :post "No-extension post")))
+    (unwind-protect
+        (let ((html (pp-media-page "No-extension post")))
+          (is (search (concatenate 'string
+                        "<figure class=\"file\">"
+                        "<span class=\"badge\">FILE</span> mf-noext"
+                        "</figure>")
+                html)
+            "~a" html))
+      (be-delete :images id "admin")
+      (be-delete :posts post "admin"))))
+
+(test media-file-kind
+  (dolist (path '("/a.png" "/a.jpg" "/a.jpeg" "/a.gif" "/a.webp"))
+    (is (eq :image (public-file-kind path)) "~a" path))
+  (is (eq :file (public-file-kind "/a.pdf")))
+  ;; the route's extension match is lowercase-only
+  (dolist (path '("/a.svg" "/a.html" "/noext" "/Report.PDF"))
+    (is (null (public-file-kind path)) "~a" path))
+  ;; the invariant: the kind is non-nil exactly when the route serves
+  ;; the file at all
+  (dolist (path '("/a.png" "/a.jpg" "/a.jpeg" "/a.gif" "/a.webp"
+                  "/a.pdf" "/a.svg" "/a.html" "/noext" "/Report.PDF"))
+    (is (eq (and (public-file-content-type path) t)
+          (and (public-file-kind path) t))
+      "~a" path)))
+
+(test media-preview-image
+  ;; the first image figure
+  (let ((html (pp-media-page "Gallery post")))
+    (is (equal "http://public-pages.test/p/files/images/mf-01-hero.png"
+          (pp-media-og-image html)))
+    (is (equal (pp-media-og-image html)
+          (gethash "image" (pp-media-json-ld html)))))
+  ;; no image widget: the first inline Markdown image
+  (let ((html (pp-media-page "Inline image post")))
+    (is (equal "http://public-pages.test/p/files/images/mf-09-detached.png"
+          (pp-media-og-image html))))
+  ;; a PDF-only gallery: a file card is never the preview. The body's
+  ;; own inline image is, though an off-site image precedes it
+  (let* ((html (pp-media-page "Report post"))
+         (article (pp-media-article html)))
+    (is (= 1 (pp-media-count "<figure" article)))
+    (is (search "<figure class=\"file\">" article))
+    (is (null (search "<figure><img" article)))
+    (is (= 1 (pp-media-count "<img" article)))
+    (is (search "<img src=\"/p/files/images/mf-09-detached.png\""
+          article))
+    (is (equal "http://public-pages.test/p/files/images/mf-09-detached.png"
+          (pp-media-og-image html))))
+  ;; Markdown-field order: the summary's image, not the body's
+  (let ((html (pp-media-page "Two-field post")))
+    (is (equal "http://public-pages.test/p/files/images/mf-09-detached.png"
+          (pp-media-og-image html))))
+  ;; nothing to preview
+  (let ((html (pp-media-page "Plain post")))
+    (is (null (pp-media-og-image html)))
+    (is (null (gethash "image" (pp-media-json-ld html))))))
+
+(test media-md-first-image-url
+  (flet ((first-image (source)
+           (md-first-image-url (markdown-doc source))))
+    ;; depth-first, in document order — wherever the image sits
+    (is (equal "/p/files/images/x.png"
+          (first-image "## ![h](/p/files/images/x.png)")))
+    (is (equal "/p/files/images/x.png"
+          (first-image "- ![i](/p/files/images/x.png)")))
+    (is (equal "/p/files/images/x.png"
+          (first-image (concatenate 'string
+                        "| a | b |~%|---|---|~%"
+                        "| ![c](/p/files/images/x.png) | d |"))))
+    (is (equal "/p/files/images/x.png"
+          (first-image (concatenate 'string
+                        "First paragraph.~%~%"
+                        "![i](/p/files/images/x.png)"))))
+    ;; the query and the fragment are cut before the kind is asked,
+    ;; as the route cuts them: the URL comes back as written
+    (is (equal "/p/files/images/x.png?v=2#top"
+          (first-image "![i](/p/files/images/x.png?v=2#top)")))
+    ;; inside a link label
+    (is (equal "/p/files/images/x.png"
+          (first-image
+            "[![alt](/p/files/images/x.png)](https://example.com)")))
+    ;; a reference-style image carries no :source
+    (is (null (first-image (concatenate 'string
+                        "![a][r]~%~%[r]: /p/files/images/x.png"))))
+    ;; the walker's rule first: a dropped source is skipped
+    (is (equal "/p/files/images/y.png"
+          (first-image (concatenate 'string
+                        "![e](https://example.com/x.png) "
+                        "![d](data:image/png;base64,AAAA) "
+                        "![a](/api/file?type=images&path=/x.png) "
+                        "![k](/p/files/images/y.png)"))))
+    ;; then the route's: a /p/files/ source that is not an image file
+    (dolist (source '("/p/files/images/report.pdf"
+                      "/p/files/images/logo.svg"
+                      "/p/files/images/Photo.JPG"
+                      "/p/files/images/noext"))
+      (is (null (first-image (format nil "![x](~a)" source)))
+        "~a" source))
+    (is (equal "/p/files/images/b.png"
+          (first-image (concatenate 'string
+                        "![p](/p/files/images/report.pdf) "
+                        "![b](/p/files/images/b.png)"))))
+    (is (equal "/p/files/images/i.png"
+          (first-image (concatenate 'string
+                        "# ![h](/p/files/images/h.pdf)~%~%"
+                        "- ![i](/p/files/images/i.png)"))))
+    (is (null (first-image (concatenate 'string
+                        "![p](/p/files/images/report.pdf) "
+                        "![s](/p/files/images/logo.svg)"))))
+    ;; no image at all: every source dropped, an image inside a
+    ;; fenced code block, plain text with entities and raw HTML
+    (is (null (first-image (concatenate 'string
+                        "![e](https://example.com/x.png) "
+                        "![d](data:image/png;base64,AAAA)"))))
+    (is (null (first-image (concatenate 'string
+                        "```~%![i](/p/files/images/x.png)~%```"))))
+    (is (null (first-image "Text &amp; more <b>raw</b>")))))
+
+(test media-route-pdf
+  (let ((r (pp-route :get "/p/files/images/mf-05-report.pdf")))
+    (is (equal 200 (first r)))
+    (is (equal "application/pdf" (getf (third r) :content-type)))
+    (is (equal "public, max-age=3600"
+          (pp-header (second r) "Cache-Control")))
+    (is (equal "nosniff"
+          (pp-header (second r) "X-Content-Type-Options")))
+    (is (null (pp-header (second r) "Content-Security-Policy")))
+    (is (eq :file (fourth r))))
+  (let ((r (pp-route :head "/p/files/images/mf-05-report.pdf")))
+    (is (equal 200 (first r)))
+    (is (equal "application/pdf" (getf (third r) :content-type))))
+  ;; svg and html stay off the route
+  (dolist (path '("/p/files/images/mf-06-logo.svg"
+                  "/p/files/images/mf-07-page.html"))
+    (is (equal 404 (first (pp-route :get path))) "~a" path))
+  ;; the renderer does not authorize: the private image's path is on
+  ;; the page, and is a 404 at the route
+  (is (equal 404 (first (pp-route :get "/p/files/images/mf-08-private.png"))))
+  (is (search "/p/files/images/mf-08-private.png"
+        (pp-media-page "Gallery post"))))
+
+(test media-http-pdf
+  (let* ((r (pp-http "/p/files/images/mf-05-report.pdf"))
+         (stored (pp-file-bytes (fs-path :images "/mf-05-report.pdf"))))
+    (is (equal 200 (getf r :code)))
+    (is (equal "application/pdf" (pp-http-header r "Content-Type")))
+    (is (equal (write-to-string (length stored))
+          (pp-http-header r "Content-Length")))
+    (is (equalp stored (getf r :body)))
+    (is (equal "public, max-age=3600"
+          (pp-http-header r "Cache-Control")))
+    (is (equal "nosniff"
+          (pp-http-header r "X-Content-Type-Options")))
+    (let ((h (pp-http "/p/files/images/mf-05-report.pdf" :method :head)))
+      (is (equal 200 (getf h :code)))
+      (is (equal "application/pdf" (pp-http-header h "Content-Type")))
+      (is (zerop (length (getf h :body)))))))

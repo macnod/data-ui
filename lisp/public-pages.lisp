@@ -463,6 +463,8 @@ a{color:#6cf}
 img{max-width:100%;height:auto}
 figure{margin:1rem 0}
 figcaption{color:#888;font-size:.9rem}
+figure.file{border:1px solid #eee;border-radius:6px;padding:.5rem .75rem}
+.badge{font-weight:600;margin-right:.5rem}
 dl.fields{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem;margin:1rem 0}
 dl.fields dt{color:#888;font-size:.9rem}
 dl.fields dd{margin:0}
@@ -706,18 +708,53 @@ label through html-attribute); every other source — external,
 protocol-relative, data:, /api/file — becomes the escaped alt text
 with no <img>. The route authorizes the row at fetch time."
   (declare (ignore refs))
-  (let* ((source (getf rest :source))
-         (alt (md-nodes-plain (getf rest :label)))
+  (let* ((alt (md-nodes-plain (getf rest :label)))
          (alt-attr (html-attribute alt))
          (alt-text (html-escape alt))
          (title (getf rest :title))
          (title-attr (html-attribute title))
-         (url (and (stringp source)
-                 (public-url-policy source :image t))))
+         (url (md-image-url rest)))
     (if url
       (format nil "<img src=\"~a\" alt=\"~a\"~@[ title=\"~a\"~]>"
         (html-attribute url) (or alt-attr "") title-attr)
       alt-text)))
+
+(defun md-image-url (rest)
+  ":private: The <img> source of one :image node's link plist — its
+:source through public-url-policy's image rule — or nil, when the
+walker prints the alt text instead (external, data:, /api/file, or a
+reference-style image, which carries no :source)."
+  (and (stringp (getf rest :source))
+    (public-url-policy (getf rest :source) :image t)))
+
+(defun md-preview-image-url (rest)
+  ":private: The <img> source of one :image node's link plist when
+the public file route serves it as an image, or nil. md-image-url
+first, the walker's rule; then public-file-kind on the URL's path —
+public-cut-query drops everything from the first ? or #, as the
+route does — and the kind must be :image. The preview image is
+fetched as an image, so a PDF, an svg, an uppercase extension, or a
+name with no extension is never named, though the walker still
+prints its <img> for it."
+  (let ((url (md-image-url rest)))
+    (and url
+      (eq :image (public-file-kind (public-cut-query url)))
+      url)))
+
+(defun md-first-image-url (node)
+  ":private: The first image the preview can use in NODE's subtree —
+depth-first, in document order — or nil when the subtree holds
+none. Walks every list generically and stops at an :image node,
+whose link plist it hands to md-preview-image-url; an image that
+one refuses is skipped, not stopped at."
+  (cond
+    ((null node) nil)
+    ((and (consp node) (eq (car node) :image))
+      (md-preview-image-url (cdr (first (cdr node)))))
+    ((consp node)
+      (loop for child in node
+        thereis (md-first-image-url child)))
+    (t nil)))
 
 (defun md-table-html (rest refs)
   ":private: A 3bmd::table node: :head holds one row of (th contents
@@ -1228,38 +1265,70 @@ walker, in View-form order."
     (loop for key in (markdown-field-keys type-key)
       collect (markdown-html (getf fields key)))))
 
-(defun image-field-pairs (type-key fields)
-  ":private: (url alt) pairs for :widget :image / :image-list fields,
-View-form order. The asset type is (or (u:tree-get field-def :source
-:table) owner-type) — the same :table fe-fields emits. A string value
-is one image, a list of strings several, anything else is skipped and
-logged. The stored logical path begins with /; exactly one leading
-slash is stripped, then each remaining segment is percent-encoded. A
-double slash would be a 404 at the route, so the strip is not
-optional. The renderer never reads, hashes, copies, or authorizes
-bytes — 02's file route authorizes the row as guest at fetch time."
+(defun image-widget-p (def)
+  ":private: T when the field DEF is an image widget — the two
+widgets the figures draw and both producers of the relations <dl>
+leave alone."
+  (member (u:tree-get def :ui :widget) '(:image :image-list)))
+
+(defun image-field-values (type-key key value)
+  ":private: The stored paths of one image widget's VALUE: a string
+is one file, a list of strings several; anything else is skipped and
+logged."
+  (cond
+    ((stringp value) (list value))
+    ((and (listp value) (every #'stringp value)) value)
+    (t
+      (pl:pwarn :in "image-field-values"
+        :type-key type-key :field-key key :value value)
+      nil)))
+
+(defun media-caption (pairs path)
+  ":private: The authored caption for the stored PATH — the :caption
+of the pair whose :name is PATH, matched exactly and never by
+position (the wire contract of the \"<field>-captions\" sibling) — or
+nil when there is no pair: a blank caption yields no pair, and is no
+caption."
+  (loop for pair in pairs
+    when (string= (getf pair :name) path)
+    do (return (getf pair :caption))))
+
+(defun media-entry (asset pairs path)
+  ":private: One stored file as a renderer entry: :url (the asset
+type and the percent-encoded stored path), :name (the file name),
+:kind (public-file-kind) and :caption (media-caption, or nil). The
+renderer never reads, hashes, copies, or authorizes bytes — the file
+route authorizes the row as guest at fetch time."
+  (list :url (format nil "/p/files/~a/~a"
+            (string-downcase (string asset))
+            (encode-image-path path))
+    :name (file-namestring-or-basename path)
+    :kind (public-file-kind path)
+    :caption (media-caption pairs path)))
+
+(defun media-entries (type-key fields)
+  ":private: One entry per stored file of every image widget on the
+record, in View-form order. The asset type is (or (u:tree-get
+field-def :source :table) owner-type), the same :table fe-fields
+emits. Within an :image-list the entries are ordered by the stored
+path — the asset type's :path column, the file name; u:safe-sort
+returns a copy, and its predicate is given because it signals on an
+empty list. Captions come from the record's \"<field>-captions\"
+sibling, looked up by name, so the sort cannot mispair one."
   (loop for key in (public-view-field-keys type-key)
     for def = (u:tree-get *compiled-model* type-key :fields key)
-    for widget = (u:tree-get def :ui :widget)
-    when (member widget '(:image :image-list))
-    append (let* ((asset (or (u:tree-get def :source :table) type-key))
-                  (values (getf fields key))
-                  (strings (cond
-                             ((stringp values) (list values))
-                             ((and (listp values)
-                                (every #'stringp values))
-                               values)
-                             (t
-                               (pl:pwarn :in "image-field-pairs"
-                                 :type-key type-key :field-key key
-                                 :value values)
-                               nil))))
-             (loop for path in strings
-               collect (list
-                         (format nil "/p/files/~a/~a"
-                           (string-downcase (string asset))
-                           (encode-image-path path))
-                         (public-image-alt type-key fields path))))))
+    for values = (and (image-widget-p def)
+                    (image-field-values type-key key
+                      (getf fields key)))
+    when values
+    append
+    (let* ((asset (or (u:tree-get def :source :table) type-key))
+           (ordered (if (eq (u:tree-get def :ui :widget) :image-list)
+                      (u:safe-sort values :predicate #'string<)
+                      values))
+           (pairs (getf fields (caption-sibling-key key))))
+      (loop for path in ordered
+        collect (media-entry asset pairs path)))))
 
 (defun encode-image-path (path)
   ":private: The stored logical path (leading / stripped exactly
@@ -1271,21 +1340,85 @@ segments joined by /."
          (segments (re:split "/" trimmed)))
     (format nil "~{~a~^/~}" (mapcar #'url-encode-segment segments))))
 
-(defun public-image-alt (type-key fields path)
-  ":private: Alt text: the record title else the basename."
-  (let ((title (ignore-errors (public-title type-key
-                          (list :record fields)))))
-    (or (and (stringp title) (plusp (length title)) title)
-      (file-namestring-or-basename path))))
+(defun media-caption-text (entry)
+  ":private: The entry's caption as one line of plain text — the
+treatment of titles and descriptions — or nil when it has none. The
+stringp test comes first: collapse-whitespace formats its argument,
+so an absent caption would otherwise come back as the text NIL."
+  (let ((caption (getf entry :caption)))
+    (and (stringp caption)
+      (nonblank-string-p (collapse-whitespace caption)))))
+
+(defun media-figcaption (caption)
+  ":private: The <figcaption> element for a one-line CAPTION, or the
+empty string when there is none."
+  (if caption
+    (format nil "<figcaption>~a</figcaption>" (html-escape caption))
+    ""))
+
+(defun render-image-figure (entry)
+  ":private: An image the route serves: <img> whose alt is the
+caption, else the file name — never the record title, which
+describes the page, not the picture — and a <figcaption> when there
+is a caption. A blank caption shows nothing under the figure: a path
+there would be the raw-path row back again."
+  (let ((caption (media-caption-text entry)))
+    (format nil "<figure><img src=\"~a\" alt=\"~a\">~a</figure>"
+      (html-attribute (getf entry :url))
+      (or (html-attribute caption)
+        (html-escape (getf entry :name)))
+      (media-figcaption caption))))
+
+(defun render-file-card (entry)
+  ":private: A file the route does not serve as an image — a card:
+the extension for a badge (the SPA's file tile badge), the file
+name, and, when the route serves the file (pdf), an anchor that
+opens it in a new tab. A refused file (svg, html) is the card with
+no anchor: never a link the route answers 404. A caption, when the
+image has one, is the <figcaption>."
+  (let* ((caption (media-caption-text entry))
+         (name (getf entry :name))
+         (name-html
+           (if (eq (getf entry :kind) :file)
+             (format nil "<a href=\"~a\"~a>~a</a>"
+               (html-attribute (getf entry :url))
+               " target=\"_blank\" rel=\"noopener noreferrer\""
+               (html-escape name))
+             (html-escape name))))
+    (format nil
+      "<figure class=\"file\"><span class=\"badge\">~a</span> ~a~a</figure>"
+      (html-escape (string-upcase (or (u:file-extension name) "FILE")))
+      name-html
+      (media-figcaption caption))))
+
+(defun render-figure (entry)
+  ":private: One <figure> per stored file: the image, or the card."
+  (if (eq (getf entry :kind) :image)
+    (render-image-figure entry)
+    (render-file-card entry)))
+
+(defun render-figures (entries)
+  ":private: The figure block: every entry's figure, back to back."
+  (apply #'concatenate 'string (mapcar #'render-figure entries)))
 
 (defun file-namestring-or-basename (path)
   (let ((pos (position #\/ path :from-end t)))
     (if pos (subseq path (1+ pos)) path)))
 
-(defun first-image-url (type-key fields)
-  ":private: The first image field value's /p/files/ URL (og:image
-source; the caller makes it absolute), or nil."
-  (first (mapcar #'first (image-field-pairs type-key fields))))
+(defun preview-image-url (type-key fields)
+  ":private: The record's preview image as a site-absolute /p/files/
+URL, or nil. First the first image — never a file card — among the
+record's figures, in figure order. When the record has none, the
+first inline Markdown image that the walker's image URL rule
+accepts and the file route serves as an image
+(md-preview-image-url), in Markdown-field order and document
+order. The one value behind og:image and the JSON-LD image; the
+caller makes it absolute."
+  (or (loop for entry in (media-entries type-key fields)
+        when (eq (getf entry :kind) :image)
+        do (return (getf entry :url)))
+    (loop for key in (markdown-field-keys type-key)
+      thereis (md-first-image-url (markdown-doc (getf fields key))))))
 
 (defun scalar-field-row-p (type-key key fields)
   ":private: T when KEY contributes a <dl> row: a projected value
@@ -1338,19 +1471,21 @@ shows it, so it is excluded by identity-keys membership."
 
 (defun public-fk-links (type-key rec)
   ":private: The projected singular-target fields (View-form order)
-as <dt>/<dd> rows: a :suppress-sibling field, an ineligible target
-type, or a :users target renders the display value as text; otherwise
-guest-record the \"<field>-id\" sibling — a record yields an anchor
-to /p/<target>/<uuid> whose text is the target's public-title, no
-record yields the display string. Never resolve-reference-id; no
-second resolver. Targets of :users render as text only."
+that are not image widgets as <dt>/<dd> rows — a :target image
+field is a figure above, never a row: a :suppress-sibling field, an
+ineligible target type, or a :users target renders the display value
+as text; otherwise guest-record the \"<field>-id\" sibling — a record
+yields an anchor to /p/<target>/<uuid> whose text is the target's
+public-title, no record yields the display string. Never
+resolve-reference-id; no second resolver. Targets of :users render
+as text only."
   (let ((fields (getf rec :record)))
     (loop for key in (public-view-field-keys type-key)
       for def = (u:tree-get *compiled-model* type-key :fields key)
       for target = (getf def :target)
       for sibling = (u:make-keyword (format nil "~a-id" key))
       for sibling-id = (getf fields sibling)
-      when (singular-target-field-p def)
+      when (and (singular-target-field-p def) (not (image-widget-p def)))
       collect (let ((display (getf fields key)))
                 (format nil "<dt>~a</dt><dd>~a</dd>"
                   (html-escape (field-label type-key key))
@@ -1366,14 +1501,22 @@ second resolver. Targets of :users render as text only."
                         (html-escape display)))
                     (html-escape display)))))))
 
+(defun list-run-field-p (def)
+  ":private: T when the list field DEF prints a comma run in the
+relations <dl>: a :join-table or :type :list field whose widget is
+not an image widget. An :image-list is a list field too, but it
+renders as figures above the <dl>; printing its paths again would
+show the raw paths a second time."
+  (and (or (getf def :join-table) (eq (getf def :type) :list))
+    (not (image-widget-p def))))
+
 (defun render-m2m-runs (type-key fields)
   ":private: M2M list fields as <dt>/<dd> rows — a comma-separated
 run of display values (the projection already holds display values)."
   (loop for key in (public-view-field-keys type-key)
     for def = (u:tree-get *compiled-model* type-key :fields key)
     for values = (getf fields key)
-    when (and (or (getf def :join-table) (eq (getf def :type) :list))
-           (listp values) values)
+    when (and (list-run-field-p def) (listp values) values)
     collect (format nil "<dt>~a</dt><dd>~a</dd>"
                (html-escape (field-label type-key key))
                (html-escape (format nil "~{~a~^, ~}" values)))))
@@ -1434,17 +1577,15 @@ not the parent's."
 
 (defun render-record-body (type-key rec)
   ":private: The <article> per the body-order decision: h1 title,
-meta line, markdown fields, image figures, the scalar <dl>, the
-relations <dl>, then the child region."
+meta line, markdown fields, the figure block (images and file
+cards), the scalar <dl>, the relations <dl>, then the child region."
   (let* ((fields (getf rec :record))
-         (id (getf fields :id))
-         (images (image-field-pairs type-key fields)))
-    (format nil "<article><h1>~a</h1>~a~a~@[~{<figure><img src=\"~a\" alt=\"~a\"></figure>~}~]~a~a~a</article>"
+         (id (getf fields :id)))
+    (format nil "<article><h1>~a</h1>~a~a~a~a~a~a</article>"
       (html-escape (public-title type-key rec))
       (or (render-meta-line type-key rec) "")
       (render-markdown-fields type-key fields)
-      (loop for (url alt) in images
-        append (list (html-attribute url) (or (html-attribute alt) "")))
+      (render-figures (media-entries type-key fields))
       (or (render-scalar-dl type-key fields) "")
       (or (render-relations-dl type-key rec) "")
       (or (render-child-region type-key id) ""))))
@@ -1462,8 +1603,10 @@ relations <dl>, then the child region."
 string, or nil when guest-record finds no row (02 turns nil into
 404). Signals from valid-public-origin on a bad PUBLIC_ORIGIN. Head:
 <title>, meta description, canonical, og:article, article: times, the
-feed autodiscovery link, the JSON-LD BlogPosting block, the inline
-style — no executable script anywhere on the page."
+preview image (first image figure, else the first inline Markdown
+image the route serves as an image) as og:image and the JSON-LD
+image, the feed autodiscovery link, the JSON-LD BlogPosting block,
+the inline style — no executable script anywhere on the page."
   (let* ((origin (valid-public-origin origin))
          (rec (guest-record type-key id)))
     (when rec
@@ -1472,7 +1615,7 @@ style — no executable script anywhere on the page."
              (title (public-title type-key rec))
              (canonical (public-record-url origin type-key id))
              (site-title (getf chrome :title))
-             (image (first-image-url type-key fields))
+             (image (preview-image-url type-key fields))
              (image-absolute (when image
                                (public-origin-absolute origin image)))
              (author (author-display-value type-key fields))
@@ -1764,16 +1907,35 @@ CDATA."
 ;; BEGIN Public routes (todo child 2)
 ;;
 
-(defparameter *public-image-content-types*
+(defparameter *public-file-content-types*
   '(("png" . "image/png")
     ("jpg" . "image/jpeg")
     ("jpeg" . "image/jpeg")
     ("gif" . "image/gif")
-    ("webp" . "image/webp"))
-  "The public file route's extension whitelist: the stored basename's
+    ("webp" . "image/webp")
+    ("pdf" . "application/pdf"))
+  "The public file route's extension whitelist: the stored path's
 extension (the route does not sniff bytes) must name one of these, so
-the public route cannot become a generic download path. svg is
-refused.")
+the public route cannot become a generic download path. svg and html
+are refused: both can run script on the site's origin.")
+
+(defun public-file-content-type (path)
+  ":private: The Content-Type the public file route sends for a
+stored PATH — its extension in the route's whitelist — or nil when
+the route refuses it. The one classification the route and the
+renderer share, so a page never shows a link the route answers 404."
+  (cdr (assoc (string-downcase (or (u:file-extension path) ""))
+              *public-file-content-types* :test #'equal)))
+
+(defun public-file-kind (path)
+  ":private: :image when the route serves PATH as an image, :file
+when it serves it any other way (pdf today), nil when it refuses it
+(svg, html, an extension not on the whitelist)."
+  (let ((type (public-file-content-type path)))
+    (cond
+      ((null type) nil)
+      ((u:starts-with type "image/") :image)
+      (t :file))))
 
 (defparameter *public-origin-warned* nil
   "T after decorate-public-url has logged one invalid-origin warning;
@@ -1967,8 +2129,8 @@ model must allow guests, the path segments must decode safely, the
 row must be readable by the guest at fetch time (authorized-file-path
 collapses :missing and :forbidden to 404 — a private file and a
 missing file are indistinguishable from outside), and the stored
-basename's extension must be in the image whitelist. Returns the
-values 200 / headers / file-plist / :file, or the 404."
+path's extension must be in the route's whitelist (images and pdf).
+Returns the values 200 / headers / file-plist / :file, or the 404."
   (let* ((type-key (u:make-keyword type-raw))
          (type-def (u:tree-get *compiled-model* type-key))
          (path-segments
@@ -1981,11 +2143,7 @@ values 200 / headers / file-plist / :file, or the 404."
           (model-guest-allowed)
           path-segments)
       (let* ((path (format nil "/~{~a~^/~}" path-segments))
-             (extension
-               (string-downcase (or (u:file-extension path) "")))
-             (content-type
-               (cdr (assoc extension *public-image-content-types*
-                      :test #'equal))))
+             (content-type (public-file-content-type path)))
         (if content-type
           (multiple-value-bind (fs-path reason)
             (authorized-file-path type-key path *guest-user*)

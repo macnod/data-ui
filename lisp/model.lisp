@@ -4740,6 +4740,31 @@ single fact table F last, every real measure reads from F."
                    field-def))))
     fields))
 
+(defun valid-path-field-widget (type-key type-def)
+  ":private: The :path t field of TYPE-DEF (fields already compiled, so
+:widget is final) must not carry a display-only widget. An upload takes
+the stored path from that field's form part, and finalize-ui makes
+:image and :image-list :read-only t: such a form sends no path, and
+/api/upload fails. Signals report-e, naming :file-path as the widget
+the path field takes and the mirror field that shows the image
+instead."
+  (let* ((fields (getf type-def :fields))
+         (path-key (loop
+                     for field-key in fields by #'cddr
+                     for field-def in (cdr fields) by #'cddr
+                     when (getf field-def :path)
+                     do (return field-key))))
+    (when path-key
+      (let ((widget (u:tree-get fields path-key :ui :widget)))
+        (when (member widget '(:image :image-list))
+          (report-e "valid-path-field-widget"
+            "In type ~s, ~s is the :path t field and :widget ~s is ~
+             display-only: the form could not send the path an upload ~
+             needs. Give the path field :widget :file-path (with ~
+             :directory-type) and show the image on a mirror field, ~
+             whose :source reads the path column."
+            ~type-key ~path-key ~widget))))))
+
 (defun augment-update-form (type-def fields)
   "Ensure :update-form :fields includes status keys for any button fields it
 lists. When a model designer adds a button field with an :action attribute, the
@@ -6645,6 +6670,7 @@ legal. Signals report-e."
       (valid-hide-list type-key final-def)
       (valid-default-sort type-key final-def)
       (valid-title-field type-key final-def)
+      (valid-path-field-widget type-key final-def)
       ;; Belt-only on today's rollup matrix (:target is forbidden on
       ;; rollup fields, so has-reference finds nothing); kept so a
       ;; future relaxation does not silently lose the check.

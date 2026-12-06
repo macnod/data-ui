@@ -517,8 +517,8 @@ All demo instances live under `*.demo.data-ui.com`, so a single wildcard certifi
 ### The moving parts
 
 - **DNS:** A wildcard A record `*.demo.data-ui.com` points at the deploy host's public IP (Route 53). A small cron-driven script (`update-dns`) re-upserts the record if the host's IP changes, because residential ISPs consider a stable IP a premium feature.
-- **Certificate:** Let's Encrypt, obtained with certbot's Route 53 plugin. Wildcards require the DNS-01 challenge: certbot proves domain control by creating a TXT record, which it can do because it holds an IAM access key for exactly one capability: editing records in the data-ui.com hosted zone. (The IAM user, `certbot-evo-x2`, can do nothing else. Least privilege isn't paranoia; it's just manners.)
-- **HAProxy:** the `:443` bind has `crt /etc/haproxy/certs/`, a *directory*. HAProxy loads every pem in it and uses SNI to pick the right certificate per hostname. New cert for a new domain family? Drop a pem in the directory, reload. No bind-line surgery.
+- **Certificate:** Let's Encrypt, obtained with certbot's Route 53 plugin. Wildcards require the DNS-01 challenge: certbot proves domain control by creating a TXT record, which it can do because it holds an IAM access key for exactly one capability: editing records in hosted zones it has been granted, one policy per zone. (The IAM user, `certbot-evo-x2`, can do nothing else. Least privilege isn't paranoia; it's just manners.)
+- **HAProxy:** the `:443` bind is `crt /etc/haproxy/certs/`, a *directory*, and nothing else. HAProxy loads every pem in it and uses SNI to pick the right certificate per hostname. New cert for a new domain family? Drop a pem in the directory, reload. No bind-line surgery. A client that sends no SNI gets a default pem instead of a name match, today the `demo.data-ui.com` one.
 
 ### One-time setup
 
@@ -526,11 +526,25 @@ All demo instances live under `*.demo.data-ui.com`, so a single wildcard certifi
 
 Note the wildcard covers `anything.demo.data-ui.com` but **not** the bare `demo.data-ui.com`; that's why the cert requests both names.
 
+### Another domain family on the same host
+
+Every lineage on the host renews through the same timer and the same hook, so a second domain family is one IAM policy and one script run, in three steps.
+
+1. **IAM.** A managed policy scoped to the new domain's hosted zone, attached to `certbot-evo-x2` and shaped like `certbot-dns-route53-data-ui`: `ListHostedZones`, `GetChange`, and `ChangeResourceRecordSets` on that one zone's ARN. The script does not create it. The precedent is `certbot-dns-route53-sinistercode`, for the `sinistercode.com` zone (`Z2YP4EHL6JNPJV`).
+2. **Issue and install.** `TLS_DOMAIN=<name> deploy/setup-tls.sh` runs the same dance for `<name>` and `*.<name>`: certbot issues the certificate, the hook drops `<name>.pem` into `/etc/haproxy/certs/`, and SNI starts picking it per hostname. With `TLS_DOMAIN` unset the script is the `demo.data-ui.com` run that a fresh host and prod-2 use.
+3. **Retire what it replaces.** `TLS_RETIRE_CRT=<path>` takes that explicit `crt` off the `:443` bind once the new pem is on disk, and leaves the file in place. This is the switch: an explicit `crt` wins over a directory pem carrying the same names, so until this step every reload keeps serving the old certificate.
+
+A dry run against Let's Encrypt staging proves the IAM grant end to end before the first real issuance. It makes the real Route 53 change and then discards the certificate:
+
+    sudo certbot certonly --dns-route53 --dry-run -n -d <name> -d '*.<name>'
+
+evo-x2 carries two lineages this way: `demo.data-ui.com` since June 2026 and `sinistercode.com` since December 2026. The second replaced a paid GlobeSSL wildcard for the same names that sat ahead of the directory on the bind and was due to expire January 4, 2027; `TLS_RETIRE_CRT` took it off the bind, and the timer now renews that name like any other.
+
 ### Renewal (the part where you do nothing)
 
 The `certbot.timer` systemd unit fires twice a day. When the cert is within 30 days of expiry, certbot renews it via DNS-01 and then runs the deploy hook installed at `/etc/letsencrypt/renewal-hooks/deploy/haproxy-pem.sh` (source: `deploy/letsencrypt-haproxy-hook.sh`), which:
 
-1. concatenates `fullchain.pem` + `privkey.pem` into `/etc/haproxy/certs/demo.data-ui.com.pem` (HAProxy wants one file; written atomically via a `.new` + `mv`, mode 600),
+1. concatenates `fullchain.pem` + `privkey.pem` into `/etc/haproxy/certs/<lineage>.pem` (HAProxy wants one file; written atomically via a `.new` + `mv`, mode 600),
 2. reloads HAProxy.
 
 To rehearse the whole thing without touching the real certificate:

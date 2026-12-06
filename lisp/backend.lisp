@@ -2872,6 +2872,33 @@ raises a validation error."
           file-token
           path)))))
 
+(defun valid-upload-parts (type-key file-part logical-path)
+  ":private: The two multipart parts an upload is read from. FILE-PART is
+the post parameter named for TYPE-KEY's file field (the list Hunchentoot
+returns for a file part) and LOGICAL-PATH the one named for its :path t
+field. A type missing either field, a request missing either part, or a
+blank path signals report-ve here, naming what is missing — before
+valid-file-meta and the file copy meet a nil path or temp file."
+  (let ((file-key (file-field type-key))
+        (path-key (path-field type-key)))
+    (unless file-key
+      (report-ve "valid-upload-parts"
+        "Type ~s has no file field (:type :file); it takes no uploads."
+        ~type-key))
+    (unless path-key
+      (report-ve "valid-upload-parts"
+        "Type ~s has no path field (:path t); it takes no uploads."
+        ~type-key))
+    (unless (and (listp file-part) (first file-part))
+      (report-ve "valid-upload-parts"
+        "The upload carries no file under ~s, the file field of ~s."
+        ~file-key ~type-key))
+    (unless (and (stringp logical-path)
+              (plusp (length (u:trim logical-path))))
+      (report-ve "valid-upload-parts"
+        "The upload carries no path under ~s, the :path t field of ~s."
+        ~path-key ~type-key))))
+
 (defun valid-file-meta (type-key logical-path user roles)
   (valid-non-rollup-type-key type-key)
   (pl:pdebug :in "valid-file-meta" :step 1

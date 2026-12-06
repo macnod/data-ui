@@ -1,5 +1,5 @@
 ---
-description: "Review the canonical plan (kind Simple or Synthesized) attached to a backlog item in the production Data UI Backlog app (backlog.demo.data-ui.com), as the invoking agent's own machine account: verify the plan's factual claims against the actual code and report findings tagged [error] / [improvement] / [taste] with file/function citations, filed as a Review-kind journal note titled 'Review findings — N'. Takes just the item title — fresh review or re-review is read from the journal's latest loop note (kind Review or Update), and an in-session disposition list or instruction overrides. A re-review that finds nothing at [error]/[improvement] level ends with exactly 'nothing substantive' — the loop's stop signal, which also opens the note's summary on a closing review. Never edits the plan or the item's state; folding feedback in is update-plan. Stops when the item holds no canonical plan (Independents only → suggests synthesize-plan; none at all). Use when Donnie asks to review a plan ('review the plan for X', 're-review X', '/review-plan <item title>'). Project-scoped to data-ui; works from any harness (Emacs gptel, OpenCode) on evo-x2."
+description: "Review the canonical plan (kind Simple or Synthesized) attached to a backlog item in the production Data UI Backlog app (backlog.demo.data-ui.com), as the invoking agent's own machine account: verify the plan's factual claims against the actual code and report findings tagged [error] / [improvement] / [taste] with file/function citations, filed as a Review-kind journal note titled 'Review findings — N'. Takes just the item title — fresh review or re-review is read from the journal's latest loop note (kind Review or Update), a re-review takes every Update disposition filed since the latest Review, oldest first, and an in-session disposition list or instruction overrides. A re-review that finds nothing at [error]/[improvement] level ends with exactly 'nothing substantive' — the loop's stop signal, which also opens the note's summary on a closing review. Never edits the plan or the item's state; folding feedback in is update-plan. Stops when the item holds no canonical plan (Independents only → suggests synthesize-plan; none at all). Use when Donnie asks to review a plan ('review the plan for X', 're-review X', '/review-plan <item title>'). Project-scoped to data-ui; works from any harness (Emacs gptel, OpenCode) on evo-x2."
 name: review-plan
 ---
 
@@ -68,19 +68,29 @@ The item's journal decides the pass mode. One fetch (the same title row applied 
 
 ```bash
 $B --name rose list type=notes filters="$F" sort=date:desc limit=100 \
-  | jq -c '{latest_loop: [.result.records[]
-                | select(.kind=="Review" or .kind=="Update")][0],
-            review_count: ([.result.records[]
-                | select(.kind=="Review")] | length),
-            details: [.result.records[] | select(.title=="Details")][0]}'
+  | jq -c '[.result.records[] | select(.kind=="Review" or .kind=="Update")]
+           as $loop
+           | ([$loop | to_entries[] | select(.value.kind=="Review") | .key]
+              | min) as $last
+           | {latest_loop: $loop[0],
+              dispositions: [$loop | to_entries[]
+                  | select(.value.kind=="Update"
+                           and ($last == null or .key < $last))
+                  | {id: .value.id, title: .value.title,
+                     date: .value.date}]
+                | reverse,
+              review_count: ([.result.records[]
+                  | select(.kind=="Review")] | length),
+              details: [.result.records[] | select(.title=="Details")][0]}'
 ```
 
 - **Loop notes** are kind `Review` or `Update`; `latest_loop` is the first in date-desc order.
-- **Mode**: `latest_loop` is kind `Update` → **re-review** of that note — its `description` is the disposition list (update-plan's output format: accepted → what changed, rejected → why, flagged → for Donnie); fetch it via the `item` verb with the note's id. `latest_loop` is kind `Review`, or null → **fresh review**.
+- **Mode**: `latest_loop` is kind `Update` → **re-review**. `latest_loop` is kind `Review`, or null → **fresh review**.
+- **A re-review's input is every disposition since the last review.** `dispositions` holds each `Update` newer than the newest `Review`, oldest first; with no `Review` in the journal, all of them. Several in a row is normal (feedback Donnie gives in session can produce one disposition per answer, with no review between), and they are reviewed as one list, never the latest alone. Fetch each via the `item` verb with its id: its `description` is the disposition list (update-plan's output format: accepted → what changed, rejected → why, flagged → for Donnie). The fetch is one page of 100 notes; when that page holds no `Review` and the journal is longer, fetch the next pages (`offset=100`, then `200`, and so on) until the newest `Review` is in hand, and take every `Update` newer than it across the pages fetched, because the start of the range depends on it.
 - **Round counter** ($N): `review_count` + 1 — the new note is `Review findings — N`.
 - **Details note**: when present (create-item's overflow valve), fetch its `description` too — it carries the item's full original context and is part of ground truth.
 
-Announce the detected mode in the report. Donnie's in-session instruction always overrides: a pasted disposition list forces re-review of that list (say so in the report — it came from him, not the journal); "fresh review" forces a full pass regardless of journal state; other direction ("focus on the wire path") shapes the review without changing the mode.
+Announce the detected mode and range in the report (`Update disposition — M through — N`, or the one note). Donnie's in-session instruction always overrides: a pasted disposition list forces re-review of that list (say so in the report — it came from him, not the journal); "fresh review" forces a full pass regardless of journal state; other direction ("focus on the wire path") shapes the review without changing the mode.
 
 Read the prior Review notes' summaries for context (they ride the journal fetch) — a finding a prior disposition rejected stays settled unless you bring new evidence. That discipline is what keeps the loop finite.
 
@@ -103,12 +113,13 @@ $B --name rose list type=note-kinds | jq -c '.result.records[].name'
 - internal consistency: steps in a workable order, nothing referencing things that don't exist, self-containment — a Simple or Synthesized plan must carry everything implement-plan needs (no 'see the independents');
 - gaps: what the item's ask implies that the plan misses.
 
-**Re-review** — the disposition note is the input:
+**Re-review** — the dispositions since the last review are the input, oldest first (step 4):
 
 - **Accepted → confirm it landed**: read the current plan document and check each accepted change is actually present and correct.
 - **Rejected → contest only with evidence**: a citation the updater missed. Never re-argue judgment calls — taste stays taste.
 - **Flagged → Donnie's**: note their status; do not resolve them.
-- **Focus on what changed** since the last review — the accepted folds and whatever they touch — not a full re-derivation of the plan.
+- **One finding in more than one disposition**: the latest one to mention it gives the word that stands — a rejection later accepted on Donnie's direction is accepted, and is not re-argued.
+- **Focus on what changed** since the last review — the accepted folds across all the dispositions and whatever they touch — not a full re-derivation of the plan.
 - **Stop rule**: nothing at `[error]`/`[improvement]` level remaining → the note body ends with exactly `nothing substantive` (its own final line, nothing after it) — the loop's stop signal. `[taste]` findings may remain open at closure.
 
 **Findings format** — every finding carries its tag and a citation (file + function/section):
@@ -120,8 +131,8 @@ $B --name rose list type=note-kinds | jq -c '.result.records[].name'
 ### 7. Draft and insert the Review note
 
 - **title** — `Review findings — $N` (the counter from step 4; notes identity is `(:title :item)`, so each round's title is unique on the item).
-- **summary** — always sent, ≤1000 chars (the searchable surface): mode + round + counts + verdict, e.g. "Re-review (round 2) of Plan: X — 1 [error], 2 [improvement], 1 [taste]; loop continues". A closing review — one whose body ends with the exact line `nothing substantive` — starts its summary with those words (they are the summary's opening text), e.g. "Nothing substantive. Re-review (round 2) of Plan: X; loop closed", so the stop signal is readable in journal listings without opening the note.
-- **description** — the findings, any length (not sortable, no index). Opens with a thread line (`Fresh review of Plan: <title>` / `Re-review of Update disposition — M`), then the findings, each tagged with its citation; a closed loop ends with the exact line `nothing substantive`.
+- **summary** — always sent, ≤1000 chars (the searchable surface): mode + round + counts + verdict, e.g. "Re-review (round 2) of Plan: X, Update disposition — 1 through — 5 — 1 [error], 2 [improvement], 1 [taste]; loop continues". A closing review — one whose body ends with the exact line `nothing substantive` — starts its summary with those words (they are the summary's opening text), e.g. "Nothing substantive. Re-review (round 2) of Plan: X; loop closed", so the stop signal is readable in journal listings without opening the note.
+- **description** — the findings, any length (not sortable, no index). Opens with a thread line (`Fresh review of Plan: <title>` / `Re-review of Update disposition — M` for one disposition, `Re-review of Update disposition — M through — N` for several, oldest first), then the findings, each tagged with its citation; a closed loop ends with the exact line `nothing substantive`.
 
 ```bash
 [ "${#SUMMARY}" -le 1000 ] || { echo "summary over 1000 chars" >&2; exit 1; }
@@ -174,7 +185,7 @@ Report to Donnie: the item title and its state; the mode and round, and what tri
 
 - Loop notes are kind `Review` or `Update`; this skill files `Review` only (update-plan files `Update`, create-note files `Note`, create-item / change-item-state file `Event`). Titles carry the counters; kinds are the query keys.
 - **A duplicate is the identity 500, not `inserted:false`.** `/api/insert` answers `inserted:false` only for a byte-identical payload; the same title on the same item with any other content is a loud error by design (the sty-unique-index doctrine), and it names no id (step 7). The insert line prints the whole error envelope on failure (`jq -c 'if .status == "success" then .result else . end'`); a bare `jq '.result'` would reduce the 500 to `null`.
-- The state machine, one signal read by both loop skills: update-plan folds when the latest loop note is a `Review` and stops when it is an `Update`; this skill re-reviews when it is an `Update` and fresh-reviews otherwise.
+- The state machine, one signal read by both loop skills: update-plan folds when the latest loop note is a `Review` and stops when it is an `Update`; this skill re-reviews when it is an `Update` and fresh-reviews otherwise. The signal picks the mode only: a re-review's input is every `Update` since the latest `Review` (step 4), not the latest alone.
 - The only filters issued here are the items title `in` lookup, that same row applied to `type=notes` and `type=plans`. Never `["notes","item","eq",...]`, `["plans","item","eq",...]`, or `["notes","kind","eq",...]` — kind filtering, where a skill needs it, is the target-keyed row `[["note-kinds","name","in",["Review","Update"]]]` (same-type `:eq` on a reference field 500s; backlog-api has the detail).
 - Never edits the plan row — folding feedback is update-plan's. Never flips item state — the loop runs at `20 Planning`, and approval to `30 Ready` is Donnie's.
 - Prior rejected findings are not re-raised without new evidence — the finiteness rule.

@@ -127,12 +127,16 @@ The production Data UI Backlog app (`backlog.demo.data-ui.com`, model `models/ba
 
 Items move through six states — `10 Open` → `20 Planning` (a plan is being drafted) → `30 Ready` (plan approved; waiting to implement) → `40 Implementing` → `50 Code Complete` → `60 Done`. Approval to `30 Ready` is Donnie's; `60 Done` follows his review and commit of an implementation. The "next" item is the lowest queue-slot among non-`60 Done` items. Item titles stay short — a noun phrase naming the ask; spec details belong in the description, never the title.
 
+**Test items carry the `bogus` tag.** An item filed in the production backlog only to try something — a proof item, a probe of a skill, a throwaway run — is tagged `bogus` when it is filed. Such an item can be deleted at any time; the tag is what tells it from real work, so the test items can be kept as long as they are useful and deleted together afterwards.
+
 Plans (kinds Independent, Simple, Synthesized) and journal notes (kinds Event, Note, Review, Update) live on the item rows. The plan ping-pong loop (review-plan / update-plan) runs at `20 Planning` and closes on the reviewer's `nothing substantive`. All backlog work goes through the project-scoped skill family in `.agents/skills/` — create-item, create-note, change-item-state, create-independent-plan, create-simple-plan, synthesize-plan, review-plan, update-plan, implement-plan — each acting as the invoking agent's own machine account over the app's REST API (identity: global.md → Agent Identity).
 
 Two planning modes:
 
 - **Collaborative plan** — two agents each run `create-independent-plan`; then one of those or a third agent runs `synthesize-plan`; the review is a ping-pong where one agent runs `review-plan` and another runs `update-plan`, until a `review-plan` comes back `nothing substantive`; Donnie then marks the item `30 Ready`.
 - **Simple plan** — the plan is written by a single agent running `create-simple-plan`. The review usually proceeds the same ping-pong way, unless the plan is really simple, in which case Donnie reviews it himself and flips the item to `30 Ready`.
+
+An item at `20 Planning` with its `agent-config` set is driven by the planning driver (`~/r/backlog-driver`, woken by a one-minute timer): it stamps the pass event, picks the next step and runs it headless. A Note Donnie writes on such an item is feedback while it is un-folded — a Note of his from the first pass event on, plus any Note the entry event names as already present — and a Note after a closing review restarts the loop; at `60 Done` a Note restarts nothing unless he reopens the item to planning himself. The `loop-*` skills (`loop-create-plan`, `loop-review-plan`, `loop-update-plan`) are the driver's, not for hand use; by hand, load `create-simple-plan`, `review-plan` and `update-plan`.
 
 **Parent and child items.** A complex item can be an umbrella: a parent with no plan and no code of its own, tracked through its children. There is no parent field and no children list type — the link is text, in both directions. The worked example is "Blog project" (journal note "Tracking", agreed 2026-12-01). Do not invent a different shape.
 

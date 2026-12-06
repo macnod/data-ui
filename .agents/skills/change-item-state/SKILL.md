@@ -68,21 +68,20 @@ A non-success response (HTTP 4xx/5xx with a JSON error body) → report the erro
 
 ### 5. Stamp the transition event
 
-Every transition lands a journal Event, matching the seed pattern: title `→ <state>`, kind `Event`, author = you, date = now, no summary/description. The event's `item` reference resolves by title, so the item must already exist (it does — step 4 ran first). Notes identity is `(:title :item)` — one `→ <state>` event per item, forever — so **read the journal before stamping**: the read is the existence check, and the journal keeps the *first* entry into a state.
+Every transition lands a journal Event, matching the seed pattern: kind `Event`, author = you, date = now, no summary/description. The event's `item` reference resolves by title, so the item must already exist (it does — step 4 ran first). Notes identity is `(:title :item)`, so an item that enters a state again cannot reuse its first title: the title follows the pass rule (backlog-api → *Transition events and passes*) — the first entry into a state is `→ <state>`, and every later entry is `→ <state> (pass N)`. **Read the journal before stamping**: the read counts the entries already on the item, and the count decides the title.
 
 ```bash
 JF=$(jq -nc --arg t "$TITLE" '[["items","title","in",[$t]]]')
-EVENT_ID=$($B --name rose list type=notes filters="$JF" limit=200 \
-  | jq -r --arg t "→ $STATE" '.result.records[] | select(.title == $t) | .id')
-```
+PASSES=$($B --name rose list type=notes filters="$JF" limit=200 \
+  | jq --arg base "→ $STATE" '[.result.records[] | select(.title == $base
+      or (.title | startswith($base + " (pass ")))] | length')
+# => 0: the item never held this state — the event is "→ $STATE"
+#    1: a re-entry — the event is "→ $STATE (pass 2)"; 2 → (pass 3); and so on
+EVENT_TITLE=$(jq -rn --arg base "→ $STATE" --argjson n "$PASSES" \
+  'if $n == 0 then $base else $base + " (pass " + (($n + 1)|tostring) + ")" end')
 
-`$EVENT_ID` non-empty → **re-entry**: the item held this state before. No insert. The status update stands and the journal keeps the first event — step 6's read-back shows its date for the report. Skip to step 6.
-
-Empty → stamp it:
-
-```bash
 NOW=$(date +%Y-%m-%dT%H:%M:%S)
-DATA=$(jq -nc --arg title "→ $STATE" --arg item "$TITLE" \
+DATA=$(jq -nc --arg title "$EVENT_TITLE" --arg item "$TITLE" \
   --arg author "Rose" --arg date "$NOW" \
   '{title:$title, item:$item, kind:"Event",
     author:$author, date:$date}')
@@ -92,7 +91,9 @@ $B --name rose insert type=notes data="$DATA" \
 # => {"id":"<uuid>","inserted":true} — keep the id as $EVENT_ID
 ```
 
-A duplicate on that insert — the **identity 500**: `status: "fail"`, `Database error 23505`, naming the `ix_rt_notes_identity` constraint — means the read missed a standing event (a journal past the 200-row window, or a concurrent flip). `/api/insert` answers `inserted:false` only for a byte-identical payload, and a dated event never is: a differing payload is a loud error by design (the sty-unique-index doctrine). Nothing was written — re-run the read, take the standing event's id as `$EVENT_ID`, and report its date; never retitle, reword, or retry.
+A re-entry stamps a new row and leaves the first event untouched — never retitle or reword it. The status update stands; the report names the pass stamped (for example `→ 20 Planning (pass 2)`), and step 6's read-back shows its date.
+
+A duplicate on that insert — the **identity 500**: `status: "fail"`, `Database error 23505`, naming the `ix_rt_notes_identity` constraint — means the read missed a standing event with that title (a journal past the 200-row window, or a concurrent flip). `/api/insert` answers `inserted:false` only for a byte-identical payload, and a dated event never is: a differing payload is a loud error by design (the sty-unique-index doctrine). Nothing was written — re-run the read, take the standing row with that title as `$EVENT_ID`, and report its date; never retitle, reword, or retry.
 
 ### 5b. Note the parent, when the item is a child
 
@@ -174,7 +175,7 @@ $B --name rose item type=notes id=$EVENT_ID \
 
 Check: item `status` is the new state; `updated-at` bumped; contributors include you when the 40+ rule fired; the event's title/author/date are right; when step 5b ran, the tally note names the parent.
 
-Report to Donnie: the item title, **old → new** status, the contributors addition (if any), the event referenced by title (on re-entry, the standing first event's date); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the note already stood — and how many Land notes the parent holds); and the item's `public-url`. No transactions — if the event insert failed, the status change stands; if step 5b's parent lookup or note insert failed, the status change and the event stand; say exactly what landed and what didn't.
+Report to Donnie: the item title, **old → new** status, the contributors addition (if any), the event referenced by title (on a re-entry, the pass stamped — `→ <state> (pass N)`); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the note already stood — and how many Land notes the parent holds); and the item's `public-url`. No transactions — if the event insert failed, the status change stands; if step 5b's parent lookup or note insert failed, the status change and the event stand; say exactly what landed and what didn't.
 
 ## Inputs
 

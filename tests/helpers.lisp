@@ -1262,6 +1262,18 @@ would strand every later test)."
     (explain! results)
     (when collect results)))
 
+(defun run-public-pages-media-tests (&optional collect)
+  "Media figures (E) on the seeded media-figures-test fixture:
+figures with captions, gallery order, file cards, the preview
+image, and pdf on the public file route, direct and live HTTP.
+Seeded by pp-media-seed, defined in tests/public-pages-tests.lisp."
+  (load (u:join-paths *package-root* "tests" "public-pages-tests.lisp"))
+  (let ((results
+          (with-model "media-figures-test" #'pp-media-seed
+            (run 'public-pages-media-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-fk-eq-tests (&optional collect)
   ":fk-eq filter operator tests: SQL text, raw binding,
 storage-column matches, cross-type guard, and rejections on the
@@ -1549,6 +1561,7 @@ groups."
                    ("public-pages" . run-public-pages-tests)
                    ("public-pages-empty"
                                      . run-public-pages-empty-tests)
+                   ("public-pages-media" . run-public-pages-media-tests)
                    ("fk-eq"          . run-fk-eq-tests)
                    ("children"       . run-children-tests)
                    ("action-log"     . run-action-log-tests)

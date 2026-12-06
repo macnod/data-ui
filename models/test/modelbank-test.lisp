@@ -88,12 +88,11 @@
                 :users (:tables (:users) :scope :user)
                 :models (:tables (:models) :scope :user))
        :fields
-       (:name
-         (:type :text :identity t :path t
-           :ui (:label "File" :widget :image)
-           :validations (:required)
+       (:image
+         (:type :text
+           :ui (:label "Image" :widget :image)
            :source (:view :main :column :name :agg :first)
-           :column t :not-null t :unique t)
+           :column nil)
          :file
          ;; TODO: For :type :file, the validation :valid-file should exist
          ;;       The validation should allow for NIL, but should otherwise
@@ -102,6 +101,13 @@
          (:type :file
            :ui (:label "Select File" :widget :file)
            :validations (:required))
+         :name
+         (:type :text :identity t :path t
+           :ui (:label "File" :widget :file-path
+                :directory-type :directories)
+           :validations (:required)
+           :source (:view :main :column :name :agg :first)
+           :column t :not-null t :unique t)
          :user 
          (:type :text
            :autofill :user

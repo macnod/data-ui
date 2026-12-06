@@ -1033,6 +1033,8 @@ This endpoint will return failure if any of these conditions arise:
   - The user doesn't have create permissions on the parent directory.
   - The parent directory doesn't exist.
   - The user doesn't have create permission on the given type.
+  - The type has no file field or no path field.
+  - The POST carries no file part, or no path (a blank path is none).
   - The user tries to assign roles that the parent directory or the user doesn't
     have.
 
@@ -1062,7 +1064,10 @@ POST /api/upload"
         (abort-error e :type type)))
     (let* ((file-field (format nil "~(~a~)" (file-field type-key)))
            (file (h:post-parameter file-field h:*request*))
-           (temp-path (format nil "~a" (first file)))
+           ;; A non-file part arrives as a string; (first ...) would
+           ;; signal on it, outside the handler-case below.
+           (temp-path (when (listp file)
+                        (format nil "~a" (first file))))
            (target-field (format nil "~(~a~)" (path-field type-key)))
            (logical-path (h:post-parameter target-field h:*request*))
            (fs-path (fs-path type-key logical-path))
@@ -1079,6 +1084,11 @@ POST /api/upload"
         :fs-path fs-path)
       (handler-case
         (progn
+          ;; The named parts come first. Without them valid-file-meta
+          ;; runs on a nil path and dc-eclectic's "PATH must be a
+          ;; string or a pathname" leaves through the error arm — a
+          ;; 500 that names no missing part. A blank path is missing.
+          (valid-upload-parts type-key file logical-path)
           ;; TODO: Check file size and available disk space?
           (valid-file-meta type-key logical-path user roles)
           (u:copy-file temp-path fs-path)
