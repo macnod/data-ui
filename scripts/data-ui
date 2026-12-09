@@ -69,6 +69,17 @@ DATA_UI_STATE="${DATA_UI_STATE:-/data/data-ui}"
 HOST_STATE_DIR="$DATA_UI_STATE/profiles"
 SNAPSHOT_DIR="$DATA_UI_STATE/snapshots"
 
+# Item environments: a running app of its own for each backlog item's
+# clone under the planning driver's root,
+# /data/driver/{agent-config}/{item-slug}/repo. Each clone's settings
+# live in run/profile.env beside it (the profile.env vocabulary, never
+# a profile). The root is read here because the port allocator must see
+# the items' claims as well as the profiles': one union, so profile
+# create can never take a stopped item's port. ITEM_STOP_WAIT is how
+# long `item stop` waits for the two database containers to go.
+DATA_UI_DRIVER_ROOT="${DATA_UI_DRIVER_ROOT:-/data/driver}"
+ITEM_STOP_WAIT="${ITEM_STOP_WAIT:-120}"
+
 # Shared checkout machinery (source environments, selection, locks, the
 # re-exec envelope), sourced through THIS script's canonical root so
 # every clone runs its own copy. It defines die only if unset, so the
@@ -124,21 +135,28 @@ Usage:
 Commands:
 
 repl [profile]
-    Starts a Common Lisp REPL (using Roswell) that loads the test file at
-    \$TEST_FILE, but doesn't run the tests. You can connect to the REPL with a
-    client like Slime at the reported Swank port. Dev verb (throwaway
+    Starts a Common Lisp REPL (using Roswell) with the Data UI
+    system loaded and initialized: starts a PostgreSQL container,
+    initializes the database, builds the frontend (unnamed repl only),
+    and starts a Swank server — connect with a client like Slime at
+    the reported Swank port. Dev verb (throwaway
     5444 database) — demo profiles run under systemd units via the
     e-demo / demo verbs. With [profile], loads the profile's
     profile.env (complete partition) and auto set-model when MODEL_NAME
-    is set.
+    is set. In an item's clone (a backlog item's checkout under
+    /data/driver) it refuses: that image belongs to the item's unit —
+    see the item verbs.
 
 db [profile]
     Start the PostgreSQL database for the profile (or dev) and connect to it;
-    quiet-stop on exit.
+    quiet-stop on exit. Refuses in an item's clone: the item's app and
+    databases are its unit's; SQL goes through psql.
 
 psql [profile]
     Connect to an already-running PostgreSQL for the profile (or dev). Does not
-    start or stop the database.
+    start or stop the database. In an item's clone: the item's app
+    database, --test its test database (up after a test run), and psql's
+    own options pass through (psql -c '<statement>', psql -f file).
 
 e-demo start <profile> [--from <snapshot>]
 e-demo stop <profile>
@@ -212,21 +230,58 @@ profile create <model> [profile]
     and refuses a same-named top-level model in either tree. Committed
     models arrive via staging update instead.
 
-tests
-    Runs all the tests and reports success or failure.
+item create [item]
+item start [item] [--from <snapshot>]
+item stop [item]
+item restart [item]
+item status [item]
+item model <model> [item]
+item serve
+    The running app of a backlog item's own. Each item's clone under
+    /data/driver/{agent-config}/{item-slug}/repo (made by the planning
+    driver) gets an SBCL image with Swank, an app database in the
+    folder's pgdata/, and a test database of its own — never the dev
+    ports (5444, 4010, 8081, 5445). The item is a folder path or its
+    short name <agent-config>_<item-slug>; inside the clone it is omitted.
 
-docs
-    Generates the README file.
+    create: writes run/profile.env (six ports, secrets; mode 600) and
+    makes pgdata/ and pgdata-test/. Starts nothing; refuses when the
+    file stands.
+    start: enables and starts the user unit dataui-item@<name>, making
+    the environment first when the folder has none; nothing when the
+    app already runs. --from <snapshot> restores a snapshot into the
+    item's database first, with the app down.
+    stop: disables the unit and removes both database projects (the
+    app's data stays in pgdata/). The app runs from its first start
+    until this, or until the folder goes.
+    restart: restarts the unit on the clone's code and MODEL_NAME as
+    they stand now — no new ports, no rebuild.
+    status: KEY=value lines (UNIT, STATE, ports, URL, MODEL, LOG) and
+    no secret; exit 0 only once the app's HTTP port listens.
+    model: the model the app loads at its next start (MODEL_NAME in
+    run/profile.env). A live (set-model ...) in the image is not kept
+    across a restart; a running app is restarted.
+    serve: what the unit runs.
+
+    The app answers at http://127.0.0.1:<HTTP_PORT> (loopback only) and
+    logs to journald: journalctl --user -u dataui-item@<name>.
+
+tests
+    Runs all the tests and reports success or failure. In an item's
+    clone, on the item's own test database: fresh each run and left up
+    afterwards, for inspection (psql --test).
 
 stop
     Stops the database container and removes it. This is normally not necessary.
+    In an item's clone, removes the item's test database.
 
 stop-repl-db
     Stops and removes the dev REPL database container and its volume
     (the throwaway 5444 database of 'repl' with no profile). The manual
     fix for a 'repl' session that died without cleaning up (Emacs
     killed, for example) and left port 5444 in use. Takes no argument:
-    a named REPL shares its profile's database with its app.
+    a named REPL shares its profile's database with its app. Refuses in
+    an item's clone: it names the dev database.
 
 field <model-name> <field-name>
     Read a top-level field from a model file (models/<model-name>.lisp
@@ -343,6 +398,8 @@ snapshot save <name> <src-address>
       dev:<model>   the built-in dev environment (5444 REPL),
                     asserting the loaded model: dev:books
       stg:<profile> a host profile: stg:books
+      itm:<item>    a backlog item's own app database, by the item's
+                    short name: itm:simple-plan-sg_fix-eq
     The second token is the SOURCE on save, the DESTINATION on
     restore — same position, same vocabulary, role fixed by the verb.
     Snapshots live in the shared pool /data/data-ui/snapshots/
@@ -502,13 +559,28 @@ function claimed_profile_ports {
     done
 }
 
+function claimed_item_ports {
+    # The six ports each item's settings file claims, from every item
+    # folder under the driver root; never sourced. A missing root is an
+    # empty scan: a host without item clones sees nothing here.
+    local env
+    [[ -d "$DATA_UI_DRIVER_ROOT" ]] || return 0
+    for env in "$DATA_UI_DRIVER_ROOT"/*/*/run/profile.env; do
+        [[ -f "$env" ]] || continue
+        grep -E '^(HTTP_PORT|SWANK_PORT|DB_PORT|TEST_HTTP_PORT|TEST_SWANK_PORT|TEST_DB_PORT)=' "$env" \
+            | cut -d= -f2
+    done
+}
+
 TAKEN_PORTS=""
 
 function collect_taken_ports {
-    # One pass: reserved ports, other profiles' claims, live listeners.
-    TAKEN_PORTS=$(printf '%s\n%s\n%s\n' \
+    # One pass: reserved ports, other profiles' claims, items' claims
+    # (run/profile.env under DATA_UI_DRIVER_ROOT), live listeners.
+    TAKEN_PORTS=$(printf '%s\n%s\n%s\n%s\n' \
                       "$RESERVED_PORTS" \
                       "$(claimed_profile_ports)" \
+                      "$(claimed_item_ports)" \
                       "$(listening_ports)" | sort -u)
 }
 
@@ -532,6 +604,32 @@ function allocate_profile_ports {
     HTTP_PORT=$(next_free_port 8083)
     SWANK_PORT=$(next_free_port 4012)
     DB_PORT=$(next_free_port 5447)
+}
+
+function allocate_item_ports {
+    # An item's six ports, claimed from its creation until its folder
+    # goes, running or not: the app's HTTP, Swank and database ports
+    # from bases a hundred above the profiles' (profile create runs the
+    # staging checkout's script, which sees item claims only after the
+    # next staging update; the gap keeps a new profile away from items
+    # until then), and the test identity's from the next free port of
+    # each sequence. Each draw is recorded before the next one:
+    # next_free_port runs in a subshell and consults only TAKEN_PORTS,
+    # so an unrecorded draw would hand the test identity the app's own
+    # port.
+    collect_taken_ports
+    HTTP_PORT=$(next_free_port 8183)
+    TAKEN_PORTS+=$'\n'"$HTTP_PORT"
+    TEST_HTTP_PORT=$(next_free_port $(( HTTP_PORT + 1 )))
+    TAKEN_PORTS+=$'\n'"$TEST_HTTP_PORT"
+    SWANK_PORT=$(next_free_port 4112)
+    TAKEN_PORTS+=$'\n'"$SWANK_PORT"
+    TEST_SWANK_PORT=$(next_free_port $(( SWANK_PORT + 1 )))
+    TAKEN_PORTS+=$'\n'"$TEST_SWANK_PORT"
+    DB_PORT=$(next_free_port 5547)
+    TAKEN_PORTS+=$'\n'"$DB_PORT"
+    TEST_DB_PORT=$(next_free_port $(( DB_PORT + 1 )))
+    TAKEN_PORTS+=$'\n'"$TEST_DB_PORT"
 }
 
 function generate_profile_secrets {
@@ -1028,12 +1126,16 @@ function load_profile {
 # explicit address. Every address is <qualifier>:<name>, mandatory,
 # no unqualified fallback: stg:<profile> is a host profile, dev:<model>
 # is the built-in dev environment (the 5444 REPL) asserting its model,
-# prd:<instance> is a k3d production deploy. Identity comes from the
-# address, never from the live app.
+# itm:<item> is a backlog item's own app database (an item environment,
+# named by its short name <agent-config>_<item-slug>; the change is one
+# of naming — the arm loads the item's settings file, and the restore
+# body is the dev/stg one untouched), prd:<instance> is a k3d
+# production deploy. Identity comes from the address, never from the
+# live app.
 
 # One string, every parse-error site + both usage texts: the next arm
 # is one edit (round-2 should-fix).
-LEGAL_ADDRESSES="dev:<model> (e.g. dev:books), stg:<profile> (e.g. stg:books), prd:<instance> (e.g. prd:todos)"
+LEGAL_ADDRESSES="dev:<model> (e.g. dev:books), stg:<profile> (e.g. stg:books), itm:<item> (e.g. itm:simple-plan-sg_fix-eq), prd:<instance> (e.g. prd:todos)"
 
 function valid_snapshot_name {
     # Same grammar as profile names; the colon is illegal so an
@@ -1067,6 +1169,8 @@ function resolve_snapshot_address {
     # it IS the grammar spec.
     case "$qualifier" in
         dev)
+            # An item's clone never touches the development database.
+            item_refuse_dev_address
             local resolved
             resolved=$(resolve_model_file "$name")
             if [[ -z "$resolved" ]]; then
@@ -1085,11 +1189,24 @@ function resolve_snapshot_address {
             load_profile "$name"
             ADDRESS_MODEL="$MODEL_NAME"
             ;;
+        itm)
+            # The item's own app database. Only the naming is new: the
+            # settings file is loaded, and everything downstream
+            # (db_exec, the prerestore slot, stamp_admin_password, the
+            # restore body) is the dev/stg path as it stands.
+            local item_folder
+            item_folder="$(resolve_item_folder "$name")"
+            if [[ ! -f "${item_folder}/run/profile.env" ]]; then
+                die "Unknown item '${name}' for ${role} address itm:${name} (no settings file at ${item_folder}/run/profile.env; '$SCRIPT_NAME item start ${name}' makes one)."
+            fi
+            load_item_env "$item_folder"
+            ADDRESS_MODEL="$MODEL_NAME"
+            ;;
         prd)
             resolve_prd_address "$name" "$role"
             ;;
         *)
-            die "Unknown ${role} address qualifier '${qualifier}' in '${raw}'. Known qualifiers: dev, stg, prd."
+            die "Unknown ${role} address qualifier '${qualifier}' in '${raw}'. Known qualifiers: dev, stg, itm, prd."
             ;;
     esac
     ADDRESS_QUALIFIER="$qualifier"
@@ -1731,7 +1848,10 @@ function start_psql {
     if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${DB_PORT}\$"; then
         die "Nothing listening on port ${DB_PORT} for DB ${DB_NAME}. Is the instance up?"
     fi
-    psql -P pager=off -h $DB_HOST -p $DB_PORT -d $DB_NAME -U $DB_USER
+    # Extra arguments are psql's own (an item's clone passes -c / -f
+    # through, so a statement runs without a terminal); no caller in
+    # the dev and profile paths passes any.
+    psql -P pager=off -h $DB_HOST -p $DB_PORT -d $DB_NAME -U $DB_USER "$@"
 }
 
 function start_repl {
@@ -1803,34 +1923,6 @@ function run_tests {
         export REPORT="FAIL"
     fi
     rm -f "$out"
-}
-
-function generate_readme {
-    ros run -- "${SBCL_HEAP_ARGS[@]+"${SBCL_HEAP_ARGS[@]}"}" --disable-debugger \
-        --eval '(asdf:load-system :rbac :force t)' \
-        --load "$TEST_FILE" \
-        --eval "(rbac::generate-readme)" --quit
-    if [[ $? -eq 0 ]]; then
-        echo "Generated README.md"
-    else
-        echo "Failed to generate README.md"
-    fi
-}
-
-function compile {
-    ros run -- "${SBCL_HEAP_ARGS[@]+"${SBCL_HEAP_ARGS[@]}"}" --disable-debugger \
-        --eval "(push (uiop:getcwd) asdf:*central-registry*)" \
-        --eval "(ql:register-local-projects)" \
-        --eval "(asdf:load-system :rbac :force t)" \
-        --load "$TEST_FILE" \
-        --quit
-    if [[ $? -eq 0 ]]; then
-        echo
-        echo "Compilation successful."
-    else
-        echo
-        echo "Compilation failed."
-    fi
 }
 
 function stop_database {
@@ -1906,13 +1998,6 @@ function export_test_environment {
     export DB_CONTAINER DB_SERVICE DB_DOCKER_COMPOSE DB_PORT LOG_FILE \
            LOG_SEVERITY SWANK_PORT SWANK_INTERFACE HTTP_PORT RUN_TESTS
     export PGPASSWORD="$DB_PASSWORD"
-}
-
-function export_docs_environment {
-    export SKIP_DB="true"
-    export LOG_FILE="tests/docs.log"
-    unset SWANK_PORT &>/dev/null
-    export RUN_TESTS="false"
 }
 
 function get_model_field {
@@ -5971,6 +6056,764 @@ function demo_verb {
 }
 
 #
+# Item environments
+#
+# An app of its own for each backlog item's clone under
+# DATA_UI_DRIVER_ROOT (/data/driver/{agent-config}/{item-slug}/repo, made
+# by the backlog planning driver, ~/r/backlog-driver): an SBCL image with
+# Swank, an app database in the folder's pgdata/, and a test database of
+# its own. Planning and implementing runs then work in the item's own
+# code, image, databases and ports instead of the dev environment
+# (database 5444, Swank 4010, HTTP 8081, test database 5445), and the
+# item's app opens at http://127.0.0.1:<HTTP_PORT>.
+#
+# The launcher is this script, run from the clone, so every clone carries
+# the launcher that starts it. The settings file is run/profile.env
+# beside the clone: the profile.env vocabulary and the profile's file
+# name (stamp_admin_password's catch-all message names it), but never a
+# profile — nothing in the profiles directory is read or written here,
+# and create_profile, load_profile, write_profile_env,
+# ops/profile-run.sh and ops/dataui@.service stand as they are.
+#
+# The short name <agent-config>_<item-slug> comes from the folder path.
+# Neither part can hold an underscore, so the split is deterministic; the
+# driver never moves a folder, so the name is as stable as a uuid and
+# readable in systemctl, journalctl and docker ps. Named with it:
+#   dataui-item@<name>         the user unit (ops/dataui-item@.service and
+#                              ops/item-run, both in the driver repo)
+#   pg-data-ui-item-<name>     the app database's container and project
+#   pg-data-ui-item-test-<name>  the test database's container and project
+#   itm:<name>                 the snapshot address of its app database
+#
+
+function valid_item_config {
+    # The driver's rule for an agent-config name (its src/config.lisp):
+    # one path component — ^[a-z0-9][a-z0-9-]*$ and no trailing hyphen.
+    local name="$1"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ && "$name" != *- ]]
+}
+
+function valid_item_slug {
+    # The driver's rule for an item slug (its src/folders.lisp).
+    local name="$1"
+    [[ "$name" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
+}
+
+function item_name {
+    # The short name of an item folder: <agent-config>_<item-slug>.
+    echo "$(basename "$(dirname "${1%/}")")_$(basename "${1%/}")"
+}
+
+function item_clone_folder {
+    # The item folder of the invoking checkout — the directory above its
+    # canonical root — when the checkout is an item's clone; nothing
+    # otherwise. Any one of three signals marks it: its path is
+    # <DATA_UI_DRIVER_ROOT>/<config>/<slug>/repo; the settings file
+    # stands beside it; the driver's marker does (a proof folder has no
+    # marker, and a folder is briefly marker-less while the driver makes
+    # it). Every caller validates what this prints through
+    # resolve_item_folder, so a false positive is a refusal — the safe
+    # side. Nothing under ~/common-lisp or /data/data-ui/repos matches.
+    local root parent config slug
+    root="$(canonical_checkout_root)"
+    parent="$(dirname "$root")"
+    config="$(basename "$(dirname "$parent")")"
+    slug="$(basename "$parent")"
+    if [[ "$(basename "$root")" == repo ]] \
+            && [[ "$(readlink -m "$DATA_UI_DRIVER_ROOT")" == "$(dirname "$(dirname "$parent")")" ]] \
+            && valid_item_config "$config" && valid_item_slug "$slug"; then
+        echo "$parent"
+        return 0
+    fi
+    if [[ -f "$parent/run/profile.env" || -f "$parent/run/item.json" ]]; then
+        echo "$parent"
+        return 0
+    fi
+    return 1
+}
+
+function in_item_clone {
+    # True when the invoking checkout is an item's clone.
+    [[ -n "$(item_clone_folder)" ]]
+}
+
+function resolve_item_folder {
+    # resolve_item_folder [<path> | <agent-config>_<item-slug>]
+    # Validates the item and prints its folder: exactly
+    # <DATA_UI_DRIVER_ROOT>/<config>/<slug>/, both names legal by the
+    # driver's rules, and no symlink where the folder or its config
+    # directory should be. This is what keeps compose up, the test-data
+    # wipe and item stop off arbitrary paths. With no argument the item
+    # is the one whose clone this is. The folder need not exist yet; a
+    # marker is not required.
+    local named="${1:-}" given="" root config slug folder
+    if [[ -z "$named" ]]; then
+        named="$(item_clone_folder)" \
+            || die "Not inside an item's clone. Name the item: a folder under ${DATA_UI_DRIVER_ROOT}/<agent-config>/<item-slug>/ or its short name <agent-config>_<item-slug>."
+    fi
+    root="${DATA_UI_DRIVER_ROOT%/}"
+    if [[ "$named" == */* ]]; then
+        given="${named%/}"
+        config="$(basename "$(dirname "$given")")"
+        slug="$(basename "$given")"
+    else
+        [[ "$named" == *_* ]] \
+            || die "Invalid item '${named}': an item's short name is <agent-config>_<item-slug>."
+        config="${named%%_*}"
+        slug="${named#*_}"
+    fi
+    valid_item_config "$config" \
+        || die "Invalid item '${named}': '${config}' is not a legal agent-config name (^[a-z0-9][a-z0-9-]*\$, no trailing hyphen)."
+    valid_item_slug "$slug" \
+        || die "Invalid item '${named}': '${slug}' is not a legal item slug (^[a-z0-9]+(-[a-z0-9]+)*\$)."
+    folder="${root}/${config}/${slug}"
+    # The path named must be that folder and no other: readlink -m
+    # follows a symlink, so a link to anywhere — even elsewhere under
+    # the root — names a different folder.
+    [[ -z "$given" || "$(readlink -m "$given")" == "$(readlink -m "$folder")" ]] \
+        || die "Not an item folder under ${root}: ${named}."
+    [[ ! -L "$folder" && ! -L "${root}/${config}" ]] \
+        || die "The item folder ${named} is a symlink; refused."
+    echo "$folder"
+}
+
+function load_item_env {
+    # load_item_env FOLDER — the item's settings (run/profile.env) into
+    # the environment: sourced whole with set -a, every required key
+    # checked (a file missing a key is a loud refusal, never a silent
+    # re-invention), then PGPASSWORD. That export is load-bearing: this
+    # script exported the default password at its top, the file has no
+    # PGPASSWORD key, and a connection from the host is password
+    # authentication — so init SQL on a first start, `psql` and
+    # `psql --test` all fail without it.
+    local folder="${1%/}" key
+    local path="${folder}/run/profile.env"
+    if [[ ! -f "$path" ]]; then
+        die "No settings file at ${path}. Run '$SCRIPT_NAME item start' first: it makes the item's environment and starts the app."
+    fi
+    # shellcheck source=/dev/null
+    set -a
+    source "$path"
+    set +a
+    local required=(
+        ITEM_NAME ITEM_DIR
+        HTTP_PORT SWANK_PORT SWANK_INTERFACE DB_PORT
+        DB_NAME DB_USER DB_PASSWORD DB_HOST DB_CONTAINER DB_SERVICE DB_DOCKER_COMPOSE
+        PGDATA_DIR PG_UID PG_GID
+        TEST_HTTP_PORT TEST_SWANK_PORT TEST_DB_PORT TEST_DB_CONTAINER TEST_PGDATA_DIR
+        ADMIN_PASSWORD JWT_SECRET
+        DOCUMENT_ROOT FS_TEMP_DIRECTORY
+        MODEL_NAME HTTP_HOST WEB_DIRECTORY LOG_SEVERITY RUN_TESTS PUBLIC_ORIGIN
+    )
+    for key in "${required[@]}"; do
+        if [[ -z "${!key}" ]]; then
+            die "Item '${folder}' is missing required key: ${key} (${path}). Fix the file, or '$SCRIPT_NAME item stop' and remove it and run '$SCRIPT_NAME item start' again."
+        fi
+    done
+    export PGPASSWORD="$DB_PASSWORD"
+}
+
+function item_systemctl {
+    # systemctl --user, with the runtime directory a user manager needs
+    # when nothing interactive set it (a driver run, a unit): its socket.
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    systemctl --user "$@"
+}
+
+function item_wait_pg {
+    # Up to 120 s for the compose project's PostgreSQL to answer, the
+    # way ops/profile-run.sh waits: exec -T (no TTY) and -U "$DB_USER".
+    # Never wait_for_postgres: both its branches are exec -it / -U
+    # postgres, the dev shape (no TTY here, and no postgres role).
+    local waited=0
+    until compose exec -T "$DB_SERVICE" pg_isready -U "$DB_USER" &>/dev/null; do
+        if (( waited >= 120 )); then
+            return 1
+        fi
+        sleep 2; waited=$(( waited + 2 ))
+    done
+}
+
+function item_render_init_sql {
+    # The clone's init template rendered to DEST — never tests/init.sql
+    # in the clone, which would leave an untracked file behind.
+    local template="$DB_INIT_TEMPLATE" dest="$1"
+    [[ "$template" == /* ]] || template="$(canonical_checkout_root)/${template}"
+    sed "s/:database_name:/${DB_NAME}/" "$template" > "$dest"
+}
+
+function generate_item_secrets {
+    # The database and JWT secrets as a profile's. The admin password is
+    # development's, the same for every item: one login, loopback only,
+    # and the value the suite expects.
+    DB_PASSWORD=$(openssl rand -hex 16)
+    JWT_SECRET=$(openssl rand -hex 16)
+    ADMIN_PASSWORD=admin-password-1
+}
+
+function write_item_env {
+    # write_item_env FOLDER NAME DEST — the settings file, mode 600,
+    # written once: a restart, a reboot and every later item start keep
+    # the same ports and secrets.
+    local folder="$1" name="$2" dest="$3" pg_uid pg_gid
+    # D16, as write_profile_env stamps it: the unit user's ids (macnod),
+    # never $(id -u) of whoever ran item create.
+    pg_uid=$(id -u macnod)
+    pg_gid=$(id -g macnod)
+    (
+        umask 077
+        cat > "$dest" <<ENV
+HTTP_PORT=${HTTP_PORT}
+SWANK_PORT=${SWANK_PORT}
+SWANK_INTERFACE=127.0.0.1
+DB_PORT=${DB_PORT}
+DB_NAME=dataui
+DB_USER=dataui
+DB_PASSWORD=${DB_PASSWORD}
+DB_HOST=127.0.0.1
+HTTP_HOST=127.0.0.1
+DB_CONTAINER=pg-data-ui-item-${name}
+DB_SERVICE=pg-data-ui
+DB_DOCKER_COMPOSE=${folder}/repo/ops/pg-profile.yaml
+PGDATA_DIR=${folder}/pgdata
+PG_UID=${pg_uid}
+PG_GID=${pg_gid}
+TEST_HTTP_PORT=${TEST_HTTP_PORT}
+TEST_SWANK_PORT=${TEST_SWANK_PORT}
+TEST_DB_PORT=${TEST_DB_PORT}
+TEST_DB_CONTAINER=pg-data-ui-item-test-${name}
+TEST_PGDATA_DIR=${folder}/pgdata-test
+ADMIN_PASSWORD=${ADMIN_PASSWORD}
+JWT_SECRET=${JWT_SECRET}
+DOCUMENT_ROOT=${folder}/run/files
+FS_TEMP_DIRECTORY=${folder}/run/temp
+MODEL_NAME=${MODEL_NAME}
+WEB_DIRECTORY=web/dist
+LOG_SEVERITY=INFO
+RUN_TESTS=false
+PUBLIC_ORIGIN=http://127.0.0.1:${HTTP_PORT}
+ITEM_NAME=${name}
+ITEM_DIR=${folder}
+ENV
+    )
+    chmod 600 "$dest"
+}
+
+function item_create {
+    # item create [item] — gives an existing item folder its environment
+    # and starts nothing. Refuses when the settings file stands: the
+    # ports and the secrets are the item's from then on until the folder
+    # goes. A file missing a key is never made up.
+    local folder name env
+    folder="$(resolve_item_folder "${1:-}")"
+    name="$(item_name "$folder")"
+    env="${folder}/run/profile.env"
+    if [[ ! -d "$folder" ]]; then
+        die "No item folder at ${folder}: the driver makes it (the clone in repo/ and run/)."
+    fi
+    if [[ -f "$env" ]]; then
+        die "Item '${name}' has its settings file already (${env}). Its ports and secrets stay until the folder goes; for a new environment: '$SCRIPT_NAME item stop ${name}', remove the file, '$SCRIPT_NAME item start ${name}'."
+    fi
+    # Clear the name first, failures ignored: a folder deleted by hand
+    # leaves its unit and its two containers until a folder of that name
+    # is made again.
+    item_systemctl disable --now "dataui-item@${name}" &>/dev/null || true
+    docker rm -f "pg-data-ui-item-${name}" "pg-data-ui-item-test-${name}" &>/dev/null || true
+    allocate_item_ports
+    generate_item_secrets
+    MODEL_NAME=todos
+    mkdir -p "$folder/run/files" "$folder/run/temp"
+    mkdir -m 700 -p "$folder/pgdata" "$folder/pgdata-test"
+    write_item_env "$folder" "$name" "$env"
+    echo "Created the environment of item '${name}':"
+    echo "  folder:     ${folder}"
+    echo "  HTTP port:  ${HTTP_PORT}   (test: ${TEST_HTTP_PORT})"
+    echo "  Swank port: ${SWANK_PORT}   (test: ${TEST_SWANK_PORT})"
+    echo "  DB port:    ${DB_PORT}   (test: ${TEST_DB_PORT})"
+    echo "Next: $SCRIPT_NAME item start ${name}"
+}
+
+function item_apply_init_sql {
+    # The clone's init SQL, rendered to a temp file and applied with host
+    # psql, errors suppressed. Load-bearing on a first start:
+    # init-database's admin-user query errors on a missing users table;
+    # after a restart every CREATE TABLE fails harmlessly. Nothing else
+    # plays it for an item (no verb_start), so the PGPASSWORD that
+    # load_item_env exported is what lets it authenticate.
+    local init_sql
+    init_sql=$(mktemp)
+    item_render_init_sql "$init_sql"
+    psql -h "$DB_HOST" -p "$DB_PORT" -d "$DB_NAME" -U "$DB_USER" \
+         -f "$init_sql" &>/dev/null || true
+    rm -f "$init_sql"
+}
+
+function item_build_frontend {
+    # A clone has no web/dist (web/.gitignore has it) and / answers 404
+    # without it. Built here, inside the unit, so a driver wake never
+    # waits on npm. npm ci, never npm install: the lock file is tracked
+    # and install may rewrite it — a diff nobody made, in a clone the
+    # driver's deletion guard then keeps forever. A failed build is a
+    # warning: the API and Swank still come up, and the next start tries
+    # again.
+    if [[ -f web/dist/index.html ]]; then
+        return 0
+    fi
+    echo "Building the frontend (web/dist is missing)."
+    if (cd web && npm ci && npm run build); then
+        echo "Frontend built."
+    else
+        echo "WARNING: the frontend build failed; the API and Swank still come up, and the next start tries again." >&2
+    fi
+}
+
+function item_serve {
+    # What the unit runs (dataui-item@<name>, through ops/item-run):
+    # ops/profile-run.sh's order plus the frontend build — settings,
+    # directories, compose up, init SQL — then exec (main), which
+    # initializes, reaps, loads MODEL_NAME and blocks. At a fresh start
+    # *compiled-model* is nil, so set-model drops nothing and the rows
+    # survive restarts.
+    local folder
+    cd "$(canonical_checkout_root)" \
+        || die "cannot cd to the item's clone $(canonical_checkout_root)"
+    folder="$(resolve_item_folder "${1:-}")"
+    load_item_env "$folder"
+    refresh_sbcl_heap_args
+    # journald owns the log, as for a profile: never LOG_FILE, which
+    # lisp/data-ui.lisp would otherwise open.
+    unset LOG_FILE
+    # The Lisp default for the Swank interface is 0.0.0.0: loopback,
+    # even when the file lost the key.
+    export SWANK_INTERFACE="${SWANK_INTERFACE:-127.0.0.1}"
+    mkdir -p "$DOCUMENT_ROOT" "$FS_TEMP_DIRECTORY"
+    # Mode 700, host user — never let docker create the bind source as
+    # root (D16).
+    mkdir -m 700 -p "$PGDATA_DIR"
+    chmod 700 "$PGDATA_DIR" 2>/dev/null || true
+    compose up -d \
+        || die "compose up failed (is port ${DB_PORT} held by a stranger?)."
+    item_wait_pg || die "PostgreSQL did not become ready in 120s."
+    item_apply_init_sql
+    item_build_frontend
+    build_load_contract_evals
+    DATA_UI_EXPECTED_CHECKOUT="$LOAD_CONTRACT_CHECKOUT" \
+        exec ros run -- "${SBCL_HEAP_ARGS[@]+"${SBCL_HEAP_ARGS[@]}"}" --disable-debugger \
+        "${LOAD_CONTRACT_EVALS[@]}" \
+        --eval '(in-package :data-ui)' \
+        --eval '(main)'
+}
+
+function item_restore {
+    # The --from half of item start: the app database up, the snapshot
+    # restored through the itm: address with the app down (the unit is
+    # not active — the caller refused otherwise), so the unit then starts
+    # a fresh process, which self-heals. Never a restore into a live
+    # image. The e-demo start --from shape: the caller has checked that
+    # the snapshot is there, and fails hard otherwise; it also runs this
+    # in a subshell, to take the database back down when the restore is
+    # refused or fails.
+    local folder="$1" from="$2" name
+    name="$(item_name "$folder")"
+    load_item_env "$folder"
+    mkdir -m 700 -p "$PGDATA_DIR"
+    compose up -d \
+        || die "compose up failed (is port ${DB_PORT} held by a stranger?)."
+    item_wait_pg || die "PostgreSQL did not become ready in 120s."
+    echo "restoring ${from} into itm:${name}"
+    snapshot_restore "$from" "itm:${name}"
+}
+
+function item_start {
+    # item start [--from <snapshot>] [item] — the app up for good: the
+    # environment made first when the folder has none (a folder that
+    # never got one gets it at the next wake), a failed unit cleared,
+    # then the unit enabled and started; nothing when the unit is already
+    # active. systemd keeps the app up from then (Restart=always) until
+    # item stop, including at 50 Code Complete while Donnie reviews.
+    # The last line is the marker a driver wake reads: ITEM-APP started
+    # (this call started it) or ITEM-APP running (it was already up).
+    local given="" from="" folder name unit state
+    while (( $# > 0 )); do
+        case "$1" in
+            --from)
+                (( $# >= 2 )) || die "--from requires a value: '$SCRIPT_NAME item start --from <snapshot>'."
+                [[ -z "$from" ]] || die "Duplicate --from."
+                from="$2"
+                shift 2
+                ;;
+            --from=*)
+                die "Use '--from <snapshot>' (space form); '${1}' is not accepted."
+                ;;
+            --*)
+                die "Unknown option '${1}' for item start."
+                ;;
+            *)
+                [[ -z "$given" ]] || die "item start names one item at most."
+                given="$1"
+                shift
+                ;;
+        esac
+    done
+    folder="$(resolve_item_folder "$given")"
+    name="$(item_name "$folder")"
+    unit="dataui-item@${name}"
+    if [[ ! -f "${folder}/run/profile.env" ]]; then
+        item_create "$folder"
+    fi
+    state="$(item_systemctl is-active "$unit" 2>/dev/null)"
+    if [[ "$state" == active ]]; then
+        if [[ -n "$from" ]]; then
+            die "Item '${name}' is running (unit ${unit} is active), and --from restores into the item's database with the app down. Run '$SCRIPT_NAME item stop ${name}' first."
+        fi
+        echo "ITEM-APP running"
+        return 0
+    fi
+    if [[ -n "$from" ]]; then
+        [[ -f "${SNAPSHOT_DIR}/${from}.dump" ]] \
+            || die "Snapshot '${from}' not found (--from fails hard)."
+        # In a subshell: a restore that is refused or fails ends there,
+        # and this shell takes the database the attempt brought up back
+        # down. The item is left as it was — stopped, nothing up — and
+        # nothing is started. A snapshot that is not there is refused
+        # above, before anything is brought up.
+        load_item_env "$folder"
+        if ! ( item_restore "$folder" "$from" ); then
+            compose down --remove-orphans &>/dev/null || true
+            exit 1
+        fi
+    fi
+    if [[ "$state" == failed ]]; then
+        item_systemctl reset-failed "$unit" &>/dev/null || true
+    fi
+    item_systemctl enable --now "$unit" \
+        || die "Could not start ${unit}. Is the template installed? ~/r/backlog-driver/ops/install.sh links dataui-item@.service into ~/.config/systemd/user/."
+    echo "ITEM-APP started"
+}
+
+function item_containers_left {
+    # The item's two database containers that docker ps still lists.
+    docker ps --format '{{.Names}}' 2>/dev/null \
+        | grep -Ex "pg-data-ui-item-${1}|pg-data-ui-item-test-${1}" || true
+}
+
+function item_stop {
+    # item stop [item] — the app down for good and both database projects
+    # removed (the app's data stays in pgdata/): the unit disabled, so
+    # nothing restarts it and a deleted folder leaves no enablement
+    # behind. Then a wait, because a bind mount still held by Postgres is
+    # how a folder delete fails or races. Exits non-zero when the unit is
+    # still active or a container remains. Idempotent.
+    local folder name unit waited problem=""
+    folder="$(resolve_item_folder "${1:-}")"
+    name="$(item_name "$folder")"
+    unit="dataui-item@${name}"
+    item_systemctl disable --now "$unit" &>/dev/null || true
+    if [[ -f "${folder}/run/profile.env" ]]; then
+        load_item_env "$folder"
+        # The app project: containers and network only — its data is the
+        # bind mount under pgdata/.
+        compose down --remove-orphans &>/dev/null || true
+        DB_CONTAINER="$TEST_DB_CONTAINER"
+        # The test project: its database is fresh each run, so its
+        # volume goes too.
+        compose down --remove-orphans --volumes &>/dev/null || true
+    else
+        # No environment was ever made: nothing of this item should be
+        # up, but a folder of this name may have had one, by hand.
+        docker rm -f "pg-data-ui-item-${name}" "pg-data-ui-item-test-${name}" &>/dev/null || true
+    fi
+    waited=0
+    until [[ -z "$(item_containers_left "$name")" ]]; do
+        (( waited >= ITEM_STOP_WAIT )) && break
+        sleep 1; waited=$(( waited + 1 ))
+    done
+    if item_systemctl is-active "$unit" &>/dev/null; then
+        problem="unit ${unit} is still active"
+    elif [[ -n "$(item_containers_left "$name")" ]]; then
+        problem="a database container is still up after ${ITEM_STOP_WAIT}s: $(item_containers_left "$name" | tr '\n' ' ')"
+    fi
+    if [[ -n "$problem" ]]; then
+        die "Item '${name}' is not stopped: ${problem}. By hand: systemctl --user disable --now ${unit}; docker rm -f pg-data-ui-item-${name} pg-data-ui-item-test-${name}."
+    fi
+    echo "ITEM-APP stopped"
+}
+
+function item_restart {
+    # item restart [item] — the unit restarted: the clone's code and
+    # MODEL_NAME as they stand now. No new ports, no rebuild: cheaper
+    # than stop + start, which also downs the database.
+    local folder name
+    folder="$(resolve_item_folder "${1:-}")"
+    name="$(item_name "$folder")"
+    load_item_env "$folder"
+    item_systemctl restart "dataui-item@${name}" \
+        || die "Could not restart dataui-item@${name}."
+    echo "ITEM-APP restarted"
+}
+
+function item_status {
+    # item status [item] — KEY=value lines and no secret. STATE is
+    # running, starting (the unit is up and the app not yet answering: a
+    # cold first start compiles and builds), or the unit's own state.
+    # Exit 0 only when the app's HTTP port listens — the condition a run
+    # waits on.
+    local folder name unit state
+    folder="$(resolve_item_folder "${1:-}")"
+    name="$(item_name "$folder")"
+    unit="dataui-item@${name}"
+    load_item_env "$folder"
+    state="$(item_systemctl is-active "$unit" 2>/dev/null)"
+    if verb_app_port_listening; then
+        [[ "$state" == active ]] && state=running
+    elif [[ "$state" == active || "$state" == activating || "$state" == reloading ]]; then
+        state=starting
+    fi
+    echo "UNIT=${unit}"
+    echo "STATE=${state}"
+    echo "HTTP_PORT=${HTTP_PORT}"
+    echo "SWANK_PORT=${SWANK_PORT}"
+    echo "DB_PORT=${DB_PORT}"
+    echo "TEST_DB_PORT=${TEST_DB_PORT}"
+    echo "URL=${PUBLIC_ORIGIN}"
+    echo "MODEL=${MODEL_NAME}"
+    echo "LOG=journalctl --user -u ${unit} -f"
+    verb_app_port_listening
+}
+
+function item_model {
+    # item model <model> [item] — the model the app loads at its next
+    # start: MODEL_NAME rewritten in place (same inode, so the mode stays
+    # 600). A live (set-model ...) in the image does not rewrite the
+    # file, so a restart reloads the file's model: this is the
+    # persistent path. Refuses a model the item's clone lacks, before
+    # the file is touched. A running app is restarted; an idle one picks
+    # the model up at its next start.
+    local model="${1:-}" given="${2:-}" folder name env staged resolved unit
+    if [[ -z "$model" ]]; then
+        die "Usage: $SCRIPT_NAME item model <model> [item]"
+    fi
+    folder="$(resolve_item_folder "$given")"
+    name="$(item_name "$folder")"
+    unit="dataui-item@${name}"
+    env="${folder}/run/profile.env"
+    if [[ ! -f "$env" ]]; then
+        die "No settings file at ${env}. Run '$SCRIPT_NAME item start' first."
+    fi
+    if [[ ! -d "${folder}/repo" ]]; then
+        die "No clone at ${folder}/repo: the model is read from the item's own checkout."
+    fi
+    resolved="$(cd "${folder}/repo" && resolve_model_file "$model")"
+    if [[ -z "$resolved" ]]; then
+        die "No model '${model}' in ${folder}/repo (looked for models/${model}.lisp, models/local/${model}.lisp)."
+    fi
+    if [[ "$(grep -oP '^MODEL_NAME=\K.*' "$env")" == "$model" ]]; then
+        echo "Item '${name}' already loads '${model}'."
+    else
+        staged=$(mktemp)
+        awk -v model="$model" '/^MODEL_NAME=/ { print "MODEL_NAME=" model; next } { print }' \
+            "$env" > "$staged"
+        cat "$staged" > "$env"   # same inode: the mode stays 600
+        rm -f "$staged"
+        echo "Item '${name}' loads '${model}' at its next start."
+    fi
+    if item_systemctl is-active "$unit" &>/dev/null; then
+        item_systemctl restart "$unit" \
+            || die "Could not restart dataui-item@${name} on '${model}'."
+        echo "ITEM-APP restarted"
+    fi
+}
+
+#
+# The dev verbs inside an item's clone
+#
+
+function item_test_identity {
+    # The item's test identity, assigned unconditionally — never with :=
+    # — so a stray inherited DB_PORT, HTTP_PORT or SWANK_PORT cannot aim
+    # the suite at another environment. Its own database on
+    # ops/pg-profile.yaml (loopback, running as the unit user on a
+    # mode-700 bind, so the wipe needs no sudo); its own Swank and HTTP
+    # ports ((init) starts Swank and the suite makes live requests); the
+    # init SQL and the log under run/ — nothing a run leaves inside the
+    # clone. The two load directories are the app's own, as in
+    # development: the suite's deletes follow rows of its own database.
+    # ADMIN_PASSWORD stays the file's, which is the suite's expected
+    # value.
+    DB_CONTAINER="$TEST_DB_CONTAINER"
+    DB_SERVICE=pg-data-ui
+    DB_PORT="$TEST_DB_PORT"
+    SWANK_PORT="$TEST_SWANK_PORT"
+    HTTP_PORT="$TEST_HTTP_PORT"
+    PGDATA_DIR="$TEST_PGDATA_DIR"
+    DB_INIT_TEMPLATE=tests/init-template.sql
+    DB_INIT_SQL="$ITEM_DIR/run/init.sql"
+    LOG_FILE="$ITEM_DIR/run/test.log"
+    export DB_CONTAINER DB_SERVICE DB_PORT SWANK_PORT HTTP_PORT PGDATA_DIR \
+           DB_INIT_TEMPLATE DB_INIT_SQL LOG_FILE
+    export PGPASSWORD="$DB_PASSWORD"
+}
+
+function item_fresh_test_database {
+    # Every run starts from nothing: the test project down, its
+    # pgdata-test/ removed and remade (mode 700, the host user). A kept
+    # database would carry an old base schema into new code —
+    # reset-database drops rt_% tables and only truncates the base ones.
+    # The directory is validated before rm -rf touches it: the item's
+    # own pgdata-test, and no symlink.
+    local want="${ITEM_DIR%/}/pgdata-test"
+    if [[ "$(readlink -m "${TEST_PGDATA_DIR%/}")" != "$(readlink -m "$want")" \
+              || -L "${TEST_PGDATA_DIR%/}" ]]; then
+        die "Refusing to wipe TEST_PGDATA_DIR='${TEST_PGDATA_DIR}': it must be ${want}, and no symlink."
+    fi
+    compose down --remove-orphans --volumes &>/dev/null || true
+    rm -rf "$TEST_PGDATA_DIR"
+    mkdir -m 700 -p "$TEST_PGDATA_DIR"
+}
+
+function item_test_environment {
+    # In an item's clone (the caller checked): the item's test identity
+    # in place of the shared database on 5445. Without the settings file
+    # it refuses, naming item start; it never falls back to 5445.
+    local folder
+    folder="$(resolve_item_folder)"
+    load_item_env "$folder"
+    item_test_identity
+}
+
+function item_tests {
+    # item_tests quiet|verbose — the suite in an item's clone, on the
+    # item's own test database: a fresh one each run, left up afterwards
+    # for inspection (psql --test). It goes at the next run, at
+    # `stop`, or at item stop.
+    local mode="$1"
+    item_test_environment
+    # The image opens LOG_FILE in append mode, and nothing else bounds
+    # it: emptied here, so one run's log stays for inspection — not
+    # every run's.
+    : > "$LOG_FILE"
+    render_init_sql
+    item_fresh_test_database
+    if [[ "$mode" == quiet ]]; then
+        compose up -d &>/dev/null \
+            || die "Failed to start the item's test database with docker compose."
+    else
+        echo
+        echo "Starting PostgreSQL (the item's test database)"
+        compose up -d \
+            || die "Failed to start the item's test database with docker compose."
+    fi
+    item_wait_pg || die "PostgreSQL did not become ready in 120s."
+    if [[ "$mode" == quiet ]]; then
+        initialize_database_quietly || die "Test database initialization failed."
+    else
+        initialize_database
+    fi
+    run_tests
+    echo "The item's test database is left up on port ${DB_PORT}: $SCRIPT_NAME psql --test"
+    echo "It goes at the next run, at '$SCRIPT_NAME stop', or at '$SCRIPT_NAME item stop'."
+    echo $REPORT
+    [[ "$REPORT" == "PASS" ]] || exit 1
+}
+
+function item_psql {
+    # psql in an item's clone: [--test] [psql options...]. The item's app
+    # database, or its test database after --test (up from a test run to
+    # the next run, stop, or item stop). The remaining arguments go to
+    # host psql, so -c and -f run without a terminal.
+    local use_test=0 folder
+    if [[ "${1:-}" == "--test" ]]; then
+        use_test=1
+        shift
+    fi
+    folder="$(resolve_item_folder)"
+    load_item_env "$folder"
+    if (( use_test )); then
+        item_test_identity
+        if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${DB_PORT}\$"; then
+            die "Nothing listening on port ${DB_PORT}: the item's test database is not up. It exists from '$SCRIPT_NAME tests' (which leaves it up) until the next run, '$SCRIPT_NAME stop' or '$SCRIPT_NAME item stop'."
+        fi
+    fi
+    start_psql "$@"
+}
+
+function item_refuse_image {
+    # repl and db in an item's clone: the image is the unit's. A second
+    # image on the dev defaults would take 5444, 4010 and 8081 with this
+    # clone's code whenever the dev REPL is down. Refused with a
+    # non-zero exit, so no caller mistakes it for a started REPL.
+    local folder name
+    folder="$(item_clone_folder)" || return 0
+    [[ -n "$folder" ]] || return 0
+    folder="$(resolve_item_folder "$folder")"
+    name="$(item_name "$folder")"
+    if [[ ! -f "${folder}/run/profile.env" ]]; then
+        die "This checkout is an item's clone (${folder}): its image belongs to its unit, dataui-item@${name}, and no second image is started here. Run '$SCRIPT_NAME item start' first — it makes the item's environment and starts the app."
+    fi
+    load_item_env "$folder"
+    die "This checkout is an item's clone (${folder}): its image is the unit's, dataui-item@${name}, and no second image is started here (it would take 5444, 4010 and 8081 with this clone's code). The app: ${PUBLIC_ORIGIN}; Swank: 127.0.0.1:${SWANK_PORT} (a Slime client attaches as a passenger). SQL: '$SCRIPT_NAME psql'. Restart it or switch its model: '$SCRIPT_NAME item restart', '$SCRIPT_NAME item model <model>'."
+}
+
+function item_refuse_stop_repl_db {
+    # stop-repl-db in an item's clone: it names the development database.
+    local folder
+    folder="$(item_clone_folder)" || return 0
+    [[ -n "$folder" ]] || return 0
+    die "This checkout is an item's clone ($(resolve_item_folder "$folder")): stop-repl-db names the development database, the throwaway 5444 container of 'repl', which an item's clone never touches. This item's test database goes with '$SCRIPT_NAME stop'; its app and both databases with '$SCRIPT_NAME item stop'."
+}
+
+function item_refuse_dev_address {
+    # A dev: address names the development database (the throwaway 5444
+    # REPL), which an item's clone never touches — as it never touches
+    # the dev ports. An item's own database is itm:<name>.
+    local folder
+    folder="$(item_clone_folder)" || return 0
+    [[ -n "$folder" ]] || return 0
+    die "A dev: address names the development database (the throwaway 5444 REPL), and this checkout is an item's clone ($(resolve_item_folder "$folder")): it never touches that one. An item's own database is itm:<agent-config>_<item-slug>; '$SCRIPT_NAME item start --from <snapshot>' restores one with the app down."
+}
+
+function item_verb {
+    # The item arm's dispatch: item <verb> [item] [--from <snapshot>].
+    # Every verb takes the item as a folder path or its short name, or
+    # nothing inside the item's clone.
+    local verb="${1:-}"
+    shift || true
+    case "$verb" in
+        create)
+            [[ $# -le 1 ]] || die "item create takes the item alone (a folder path or <agent-config>_<item-slug>)."
+            item_create "${1:-}"
+            ;;
+        start)
+            item_start "$@"
+            ;;
+        stop)
+            [[ $# -le 1 ]] || die "item stop takes the item alone (a folder path or <agent-config>_<item-slug>)."
+            item_stop "${1:-}"
+            ;;
+        restart)
+            [[ $# -le 1 ]] || die "item restart takes the item alone (a folder path or <agent-config>_<item-slug>)."
+            item_restart "${1:-}"
+            ;;
+        status)
+            [[ $# -le 1 ]] || die "item status takes the item alone (a folder path or <agent-config>_<item-slug>)."
+            item_status "${1:-}"
+            ;;
+        model)
+            [[ $# -ge 1 && $# -le 2 ]] || die "Usage: $SCRIPT_NAME item model <model> [item]"
+            item_model "$@"
+            ;;
+        serve)
+            [[ $# -le 1 ]] || die "item serve is the unit's own process: it takes the item alone."
+            item_serve "${1:-}"
+            ;;
+        *)
+            usage
+            exit 1
+            ;;
+    esac
+}
+
+#
 # Staging environment: dispatcher verbs, the update supervisor/child,
 # Model Bank quiescence + activation, and the orphan scanner.
 #
@@ -7000,6 +7843,11 @@ function production_only_refuses {
         demo|e-demo)
             return 0
             ;;
+        item)
+            # Item apps are an evo-x2 concern: they live under the
+            # planning driver's root, beside staging.
+            return 0
+            ;;
         repl|db|psql)
             [[ -n "${2:-}" ]] && return 0
             return 1
@@ -7028,7 +7876,7 @@ function production_only_refuses {
 # Routing without fetching: routine staging commands run the staging
 # checkout's script from any non-staging cwd. Routing compares
 # canonical script roots, never cwd. Unnamed development invocations
-# stay local. tests/debug/compile/docs/field never route; dev: and
+# stay local. tests/debug/field never route; dev: and
 # prd: snapshot addresses stay on the invoking script; only stg:
 # addresses route.
 #
@@ -7048,6 +7896,13 @@ function route_for_staging {
             ;;
         repl|db|psql)
             [[ -n "${2:-}" ]] || return 1
+            # An item's clone passes psql's own options through
+            # (psql -c ..., psql --test): there they are not a profile
+            # name, so the verb stays on the invoking clone. Everywhere
+            # else routing is unchanged.
+            if [[ "$action" == psql && "${2:-}" == -* ]] && in_item_clone; then
+                return 1
+            fi
             ;;
         staging)
             case "${2:-}" in
@@ -7169,6 +8024,8 @@ route_for_staging "$@"
 case "$ACTION" in
     repl)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
+        # Refuses in an item's clone: that image is the item's unit's.
+        item_refuse_image
         setup_repl_env "$2"
         start_postgres_quietly || { stop_database_quietly; die "Could not start the database."; }
         initialize_database_quietly || { stop_database_quietly; die "Database initialization failed."; }
@@ -7177,6 +8034,7 @@ case "$ACTION" in
         ;;
     db)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
+        item_refuse_image
         setup_repl_env "$2"
         start_postgres
         initialize_database
@@ -7185,13 +8043,19 @@ case "$ACTION" in
         ;;
     psql)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
-        if [[ -n "${2:-}" ]]; then
+        if in_item_clone && [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+            # The item's own database (--test: its test database), with
+            # psql's options passed through.
+            shift
+            item_psql "$@"
+        elif [[ -n "${2:-}" ]]; then
             load_profile "$2"
+            start_psql
         else
             export_repl_environment
             render_init_sql
+            start_psql
         fi
-        start_psql
         ;;
     e-demo)
         demo_verb e-demo "${@:2}"
@@ -7238,46 +8102,55 @@ case "$ACTION" in
                 ;;
         esac
         ;;
+    item)
+        # An item's own app, launched by the clone's own script: the
+        # arm runs from the invoking script's canonical root, so the
+        # clone's models, ops/ and tests/ resolve there.
+        cd "$(canonical_checkout_root)" 2>/dev/null || true
+        item_verb "${@:2}"
+        ;;
     tests)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
         export_test_environment
-        render_init_sql
-        start_postgres_quietly || { stop_database_quietly; die "Could not start the test database."; }
-        initialize_database_quietly || { stop_database_quietly; die "Test database initialization failed."; }
-        run_tests
-        stop_database_quietly
-        echo $REPORT
-        [[ "$REPORT" == "PASS" ]] || exit 1
+        if in_item_clone; then
+            # The item's own test database: fresh each run, left up.
+            item_tests quiet
+        else
+            render_init_sql
+            start_postgres_quietly || { stop_database_quietly; die "Could not start the test database."; }
+            initialize_database_quietly || { stop_database_quietly; die "Test database initialization failed."; }
+            run_tests
+            stop_database_quietly
+            echo $REPORT
+            [[ "$REPORT" == "PASS" ]] || exit 1
+        fi
         ;;
     debug)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
         export_test_environment
-        render_init_sql
-        start_postgres
-        initialize_database
-        run_tests
-        stop_database
-        echo $REPORT
-        ;;
-    compile)
-        cd "$(canonical_checkout_root)" 2>/dev/null || true
-        export_docs_environment
-        compile
-        ;;
-    docs)
-        cd "$(canonical_checkout_root)" 2>/dev/null || true
-        export_docs_environment
-        generate_readme
+        if in_item_clone; then
+            item_tests verbose
+        else
+            render_init_sql
+            start_postgres
+            initialize_database
+            run_tests
+            stop_database
+            echo $REPORT
+        fi
         ;;
     stop)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
         export_test_environment
+        # In an item's clone this is the item's test database, not 5445.
+        in_item_clone && item_test_environment
         stop_database
         ;;
     stop-repl-db)
         [[ -z "${2:-}" ]] || die "stop-repl-db takes no arguments (the dev" \
             "REPL database only; a named REPL's database belongs" \
             "to its profile)."
+        item_refuse_stop_repl_db
         stop_repl_db
         ;;
     field)
@@ -7454,9 +8327,10 @@ Save or restore a snapshot between explicit environments.
 Addresses are <qualifier>:<name>, both tokens mandatory on save /
 restore — no defaults, no unqualified fallback. Qualifiers: dev
 (built-in 5444 REPL, asserting the loaded model: dev:books), stg
-(host profile: stg:books), prd (k3d production deploy:
-prd:todos; must run on the deploy host from a checkout — the
-verb scales the app to 0 for a restore, see docs/snapshots.md).
+(host profile: stg:books), itm (a backlog item's own app database,
+by its short name: itm:simple-plan-sg_fix-eq), prd (k3d production
+deploy: prd:todos; must run on the deploy host from a checkout —
+the verb scales the app to 0 for a restore, see docs/snapshots.md).
 The one-arg muscle-memory forms are hard errors; the message
 names the legal shapes.
 

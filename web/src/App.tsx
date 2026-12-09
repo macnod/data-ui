@@ -728,15 +728,12 @@ function Region({ spec, parentId, onShowAll }: {
           formData.append(file.pathField,
             typeof path === 'string' ? path : '')
         }
-        // The roles part is present-as-a-string on purpose.
-        // rest-upload reads the first value only and treats a
-        // string as "inherit the parent directory's roles",
-        // while an absent part reads as (NIL) and fails the
-        // parent-roles check (valid-file-meta). The parser is
-        // backend behavior and is not second-guessed here; the
-        // requested roles are still not what that check
-        // compares — create on the parent directory and on the
-        // child's type resource is what gates the upload.
+        // One string part per role. rest-upload collects every
+        // roles part, and valid-file-meta checks that list against
+        // the parent directory and the uploader. An absent part
+        // arrives as (NIL) and fails the parent check, so a
+        // nonempty type-roles list is sent; an empty one is
+        // omitted. The same list rides the insert that follows.
         if (roles.length > 0) {
           roles.forEach(r => formData.append('roles', r))
         }

@@ -19,7 +19,10 @@ Every address is `<qualifier>:<name>`, both tokens mandatory — no defaults, no
 
 - `dev:<model>` — the built-in dev environment (the 5444 REPL), asserting the loaded model. `dev:books` requires `models/books.lisp` or `models/local/books.lisp` (set-model's order) to exist and confirms the live model.
 - `stg:<profile>` — a host profile. `stg:books` resolves through `/data/data-ui/profiles/books/profile.env`; the model is the profile's `MODEL_NAME` (the tail is a profile name, not a model name).
+- `itm:<item>` — a backlog item's own app database ([an item environment](cli.md#item-environments)). `itm:simple-plan-sg_fix-eq` resolves through `/data/driver/simple-plan-sg/fix-eq/run/profile.env`; the model is the item's `MODEL_NAME` (the tail is the item's short name, `<agent-config>_<item-slug>`). Stays on the invoking script, like `dev:`; the supported restore is `scripts/data-ui item start --from <snapshot>`, with the app down.
 - `prd:<instance>` — a k3d production deploy. `prd:todos` resolves from the live cluster (namespace `dataui-<name>`); the tail IS the model name. Runs on the deploy host only, from a checkout (the verb `cd`s to it). See [Production](#production).
+
+Inside an item's clone a `dev:` address is refused: it names the development database, which an item's clone never touches.
 
 The second token is the SOURCE on `save` and the DESTINATION on `restore` — same position, same vocabulary, role fixed by the verb. The one-arg forms (`snapshot save books-1`, `snapshot restore books`) are hard errors that name both legal shapes. Snapshot names share the profile charset `^[A-Za-z0-9][A-Za-z0-9_-]*$` (colon illegal), so a name can never masquerade as an address.
 
@@ -248,7 +251,7 @@ The address-keyed slots are managed by the machinery:
 
 - `stg-<p>-golden` — the nightly reset source for e-demos (manual re-take, as in the examples above);
 - `stg-<p>-last` — refreshed automatically by the stop verbs (the state at the last deliberate pause);
-- `stg-<p>-prerestore` / `dev-<model>-prerestore` — rotated by restore (dev has no golden/last: nothing rewrites its history);
+- `stg-<p>-prerestore` / `dev-<model>-prerestore` / `itm-<item>-prerestore` — rotated by restore (dev and itm have no golden/last: nothing rewrites their history);
 - `prd-<name>-last` — the delete verb's farewell snapshot, saved before the instance's volumes are destroyed (the prd twin of the stop verb's p-last; rotates if the same name is redeployed and deleted again).
 
 Names are otherwise plain, and the pool is flat. A hand-run `save` naming a slot overwrites it; a hand-run `drop` of a slot silently kills the nightly's golden (or the demo's last) — no confirmation exists. And `save books-1 stg:books` followed by `save books-1 dev:books` overwrites the first snapshot.
@@ -259,6 +262,7 @@ Names are otherwise plain, and the pool is flat. A hand-run `save` naming a slot
 
 - `save` + unreachable `dev:` refuses — "what am I dumping" cannot be checked — unless `FORCE=1`;
 - `save` + unreachable `stg:` skips the confirm quietly (identity is `profile.env`, already checked);
+- `save` + unreachable `itm:` proceeds with no note (identity is the item's `run/profile.env`, already checked);
 - `save` + unreachable `prd:` skips the confirm quietly (identity is the namespace + Secret, already checked);
 - `restore` + unreachable (either qualifier) skips the confirm — the app-down restore is the natural shape, and the nightly reset depends on this branch. Under `prd:` the confirm is skipped outright (see [Production](#production)).
 

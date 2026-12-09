@@ -682,6 +682,29 @@ covered by the file suites."
             (fail "~a upload should have been denied" token))
         (atr-aborted (e) (is (= 401 (atr-aborted-code e))))))))
 
+(test atr-upload-requested-roles
+  "upload-requested-roles collects every string roles part.
+h:post-parameter returns the first hit, and a text part is a string,
+so the old (if (listp r) (list r)) dropped every tick and the upload
+inherited the folder. Absent is (NIL), not inherit. A file part keeps
+the old wrap."
+  (is (equal '("public")
+        (upload-requested-roles '(("roles" . "public")))))
+  (is (equal '("backlog-agents" "contributors" "public")
+        (upload-requested-roles
+          '(("type" . "files")
+            ("roles" . "backlog-agents")
+            ("name" . "/attachments/a.png")
+            ("roles" . "contributors")
+            ("roles" . "public")))))
+  (is (equal '(nil)
+        (upload-requested-roles
+          '(("type" . "files") ("name" . "/attachments/a.png")))))
+  (is (equal '(nil) (upload-requested-roles nil)))
+  (is (equal '(("/tmp/x" "x.png" "image/png"))
+        (upload-requested-roles
+          '(("roles" . ("/tmp/x" "x.png" "image/png")))))))
+
 (test atr-builtin-list-gates-unchanged
   "Built-in types keep their type-level list gates: :users
 (admin-only on this fixture) and :usage deny a non-admin list.

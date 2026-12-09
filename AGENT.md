@@ -97,7 +97,7 @@ then check the file (grep `RUN-TESTS-DONE`). Short suites (`run-m2m-tests`, `run
 
 Use the helpers in `tests/helpers.lisp` — never call `fiveam:run!` directly. They handle model loading, database reset, and suite selection.
 
-**Full suite runs go through the Bash tool:** `scripts/data-ui tests`. After implementing any plan — or finishing any nontrivial change — run the full suite this way as the final gate before calling the work done. It uses a dedicated test database (port 5445, isolated from the REPL's 5444), runs against the code on disk rather than the live image, and fits the Bash tool's 600s timeout (~2–4 min cold load + suite). In-image `(run-tests)` below is the fallback.
+**Full suite runs go through the Bash tool:** `scripts/data-ui tests`. After implementing any plan — or finishing any nontrivial change — run the full suite this way as the final gate before calling the work done. It uses a dedicated test database (port 5445, isolated from the REPL's 5444), runs against the code on disk rather than the live image, and fits the Bash tool's 600s timeout (~2–4 min cold load + suite). In-image `(run-tests)` below is the fallback. From an item's clone (a backlog item's checkout under `/data/driver/`) the same command runs on that item's own test database instead — fresh each run, left up afterwards for `scripts/data-ui psql --test` — and never on 5445.
 
 - `(run-tests)` — all suite groups (backend, predicates, scoping, hook registry, lifecycle, actions, secrets, widgets, M2M, rollups, compose, sortable/searchable, guest, API-roles, generator, and more). Each group runs `with-model` on its **own fixture** (`test-model`, `m2m-test`, `modelbank-test`, `spawn-test`, `measure-rollup-test`, ...) — see `run-tests` in `helpers.lisp` for the full list. Resets the database and loads the fixture per group. Takes several minutes — use the background-thread pattern above.
 - `(run-action-tests)` — action hook suite (buttons, `be-action`, status transitions, in-progress guard, permissions, form exclusions)
@@ -122,6 +122,8 @@ Rules:
 ## Feature and Issue Tracking
 
 The production Data UI Backlog app (`backlog.demo.data-ui.com`, model `models/backlog.lisp` — the project dogfooding itself) is the canonical backlog: items with status, tags, contributors, plans, and a dated journal of notes. The old org files (`docs/todo.org`, `docs/done.org`) were deleted at the November 2026 cutover; git history keeps them.
+
+**Existence checks: filter, never pull-and-scan.** When you need to know whether a row exists — a tag by name, an item by title, a note by identity — search for it rather than downloading all rows of the type and looking through them: `list` with `filters=`, or the `id` verb, which resolves a filter straight to a record uuid. Full pulls cap at 200 rows and truncate silently, so a scan is both wasteful and unreliable; a targeted query answers the question in one call.
 
 **"Let's talk about X" means: look in the backlog first.** When Donnie opens with "Let's talk about X" (or "tell me about X"), X is almost always a backlog item title — look it up before searching the repo or workbench: `list type=items` with a title filter (backlog-api skill), then read the item's description and journal notes. The item's recorded state is the context of the discussion; an empty code search does not make the topic new.
 

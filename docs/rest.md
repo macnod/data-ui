@@ -129,7 +129,7 @@ Returns sync result (`complete` / `failed`) or async acceptance.
 
 ### `POST /api/upload`
 
-File upload via `multipart/form-data`. Returns a `file-token` used in the subsequent `/api/insert` call. Rejects rollup and page types (400) right after the `type` parameter is parsed, before any file or path work. The parts are named by the type's fields: the file goes under the name of its `:type :file` field and the stored path (a non-blank string) under the name of its `:path t` field, beside `type` and the optional `roles`. A type with no file field or no path field, a request with no file part, and a request with no path (a blank one is none) are each a 400 naming what is missing, answered after authentication and before the file is stored.
+File upload via `multipart/form-data`. Returns a `file-token` used in the subsequent `/api/insert` call. Rejects rollup and page types (400) right after the `type` parameter is parsed, before any file or path work. The parts are named by the type's fields: the file goes under the name of its `:type :file` field and the stored path (a non-blank string) under the name of its `:path t` field, beside `type` and the optional `roles`. Repeat `roles` once per role name. Those names are what the upload checks against the parent directory and the uploader; this endpoint does not assign them (the following insert does). An omitted `roles` part fails that check and does not inherit the directory's roles. A type with no file field or no path field, a request with no file part, and a request with no path (a blank one is none) are each a 400 naming what is missing, answered after authentication and before the file is stored.
 
 ### `GET /api/file`
 

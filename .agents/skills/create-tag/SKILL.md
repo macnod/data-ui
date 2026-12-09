@@ -45,23 +45,20 @@ another agent's identity). Identity flags: `--name <agent stem>`
 reference and app gotchas live in the `backlog-api` skill; output is the
 raw JSON envelope — pipe through `jq`.
 
-### 2. Check the palette
+### 2. Probe the name
 
-Tag names are globally unique — one tag per name, forever. Look at what
-already exists (this also calibrates the description style):
+Tag names are globally unique — one tag per name, forever. Probe the name you intend to file, not the whole palette — a filtered query asks "does this name exist?" directly:
 
 ```bash
 B=~/r/elisp/ai/agents/backlog
-$B --name rose list type=tags | jq -c '.result.records[].name'
+$B --name rose id type=tags 'filters=[["tags","name","in",["<name>"]]]'
+# => {"status":"success","result":"<uuid>"}  — the tag exists; stop
+# => {"status":"success","result":[]}        — nothing visible with that name
 ```
 
-If the name is already visible there, stop and tell Donnie the tag
-exists — never retitle, never file a near-synonym (two tags for one
-concept is palette rot).
+If the probe resolves a uuid, stop and tell Donnie the tag exists — never retitle, never file a near-synonym (two tags for one concept is palette rot).
 
-Know the palette's blind spot: a tag scoped out of your view does not
-appear here, but it still owns the name. The insert's duplicate
-rejection (step 4) is the real authority.
+The probe has the same blind spot as any read: a tag scoped out of your view does not resolve, but it still owns the name. The insert's duplicate rejection (step 4) is the real authority. A full palette pull (`list type=tags limit=200`) is optional, for description style only (step 3) — never for the collision check.
 
 ### 3. Draft the row
 
@@ -97,18 +94,14 @@ With no description, build the payload without it:
 500**: `status: "fail"`, `Database error 23505`, naming the tags
 `…_identity` unique index. That is by design (a differing payload stays
 a loud error, never a silent dedup — the sty-unique-index doctrine):
-nothing was created, and the response names no id. Find the standing tag
-in the step 2 palette and read it back:
+nothing was created, and the response names no id. Re-run the step 2 probe to get the standing tag's id, then read it back:
 
 ```bash
 $B --name rose item type=tags id=$EXISTING_ID \
   | jq '.result.record | {name, description, roles}'
 ```
 
-Readable → report what exists and stop. Not in the palette at all → the
-name is owned by a tag scoped out of your view — the incident pattern;
-tell Donnie the name (he can see everything) instead of guessing. Never
-work around a collision by retitling or recreating.
+Readable → report what exists and stop. Still `[]` → the name is owned by a tag scoped out of your view — the incident pattern; tell Donnie the name (he can see everything) instead of guessing. Never work around a collision by retitling or recreating.
 
 ### 5. Verify and report
 
@@ -140,11 +133,11 @@ ready to run over backlog-api — do not run it unasked.
 
 - Tags identity is `(:name)` — the duplicate check rides the insert: the
   identity 500 (step 4), never `inserted:false` for a new draft. The
-  palette scan is style calibration and the way to find a visible
-  standing row, not the authority. The insert line prints the whole
-  error envelope on failure (`jq -c 'if .status == "success" then
-  .result else . end'`); a bare `jq '.result'` would reduce the 500 to
-  `null`.
+  step 2 probe finds a visible standing row early; the insert is the
+  authority, and a full palette pull is style calibration only. The
+  insert line prints the whole error envelope on failure
+  (`jq -c 'if .status == "success" then .result else . end'`); a bare
+  `jq '.result'` would reduce the 500 to `null`.
 - No journal event: tags are reference rows, not items — nothing to
   stamp. `created-at` / `updated-at` are read-only; never send them.
 - Reference fields submit display names; list fields submit arrays; JSON

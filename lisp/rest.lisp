@@ -977,6 +977,24 @@ POST /api/insert"
           :ip (h:real-remote-addr)))
       (render-output (list :id id :inserted (if inserted :true :false))))))
 
+(defun upload-requested-roles (parameters)
+  ":private: The roles an /api/upload request asked for, from the
+multipart alist parse-rfc2388-form-data builds. Same-name parts are
+separate entries. h:post-parameter returns only the first, and a text
+part is a string, so (if (listp r) (list r)) dropped every tick and
+valid-file-meta inherited the folder's roles — including the creator's
+exclusive, and never the tick of public. String parts are the ticks,
+in part order. No roles part is (NIL): (listp nil) is true, and the
+parent check fails on that element. An omitted part does not inherit.
+A non-string part (a file part) keeps the old single-value wrap."
+  (let ((values (loop for (name . value) in parameters
+                  when (and (stringp name) (string= name "roles"))
+                  collect value)))
+    (cond
+      ((null values) (list nil))
+      ((every #'stringp values) values)
+      (t (list (first values))))))
+
 (h:define-easy-handler (rest-upload :uri "/api/upload")
   ()
   ":public: Accepts a file upload and returns a path to the temporary location
@@ -1004,11 +1022,12 @@ include the same fields, in that format, as the later POST to /api/insert:
 
 'roles' (optional)
 
-    If this field is not provided, the system will assign the same roles to the
-    file as currently exist for the parent directory. Otherwise, these roles
-    will be assigned to the file. However, you cannot assign roles to the file
-    that the parent directory doesn't already have. And, you cannot assign
-    roles that you yourself don't have.
+    Repeat this field once per role name, as its own multipart string part.
+    Those names are what the upload checks: each must already be on the parent
+    directory, and each must be a role the uploader holds (admin and
+    admin:exclusive excepted). This endpoint does not assign roles. The
+    following /api/insert does, from its own JSON roles list. An omitted roles
+    part fails the parent check; it does not inherit the directory's roles.
 
 {file} (required)
 
@@ -1071,8 +1090,10 @@ POST /api/upload"
            (target-field (format nil "~(~a~)" (path-field type-key)))
            (logical-path (h:post-parameter target-field h:*request*))
            (fs-path (fs-path type-key logical-path))
-           (roles (let ((r (h:post-parameter "roles" h:*request*)))
-                    (if (listp r) (list r))))
+           ;; Every roles part, not post-parameter's first hit. A
+           ;; string tick used to become NIL and inherit the folder.
+           (roles (upload-requested-roles
+                    (h:post-parameters h:*request*)))
            (type-roles (get-type-roles type-key))
            (user (require-auth type-roles))
            (file-token (u:safe-encode fs-path)))

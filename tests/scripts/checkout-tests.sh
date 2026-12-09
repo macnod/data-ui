@@ -266,6 +266,11 @@ export DATA_UI_CHECKOUT="$H/repos/staging"
 export STAGING_HEALTH_TIMEOUT="${CLI_HEALTH_TIMEOUT:-8}"
 export DEPLOY_HEALTH_TIMEOUT="${CLI_HEALTH_TIMEOUT:-8}"
 export MODELBANK_DRAIN_TIMEOUT="${CLI_DRAIN_TIMEOUT:-5}"
+# Item environments: a scratch driver root, so no test reads a real
+# item's ports under /data/driver; and item stop's container wait,
+# shrunk the way the other wait limits are.
+export DATA_UI_DRIVER_ROOT="$H/driver"
+export ITEM_STOP_WAIT=1
 export TMPDIR="$H/work"
 ENVE
     # DATA_UI_STATE can carry arbitrary metacharacters (the remote
@@ -293,6 +298,23 @@ run_staging_cli() {
     ( eval "$(cli_env_statements)"
       cd "${CLI_CWD:-$H/work}" || exit 1
       exec "$H/repos/staging/scripts/data-ui" "$@" )
+}
+
+run_clone_cli() {
+    # Run any checkout's own script, from inside the checkout (where a
+    # run, a hand or a unit's shim stands).
+    local clone="$1"; shift
+    ( eval "$(cli_env_statements)"
+      cd "$clone" || exit 1
+      exec "$clone/scripts/data-ui" "$@" )
+}
+
+run_item_cli() {
+    # Run an item clone's OWN script, from inside the clone (ITEM is the
+    # short name <agent-config>_<item-slug>): the launcher every clone
+    # carries.
+    local item="$1"; shift
+    run_clone_cli "$(item_folder "${item%%_*}" "${item#*_}")/repo" "$@"
 }
 
 prod_sha() { git -C "$H/repos/production" rev-parse HEAD 2>/dev/null; }
@@ -341,6 +363,70 @@ RUN_TESTS=false
 DEMO_CLASS=$class
 ENV
     chmod 600 "$H/state/profiles/$name/profile.env"
+}
+
+item_folder() { # item_folder CONFIG SLUG — where the driver puts an item
+    echo "$H/driver/$1/$2"
+}
+
+item_env_value() { # item_env_value ENV KEY — one line's value, parsed never sourced
+    grep -oP "^$2=\K.*" "$1" 2>/dev/null
+}
+
+make_item_folder() { # make_item_folder CONFIG SLUG — the folder as the driver makes it
+    # before its app: the clone in repo/ (this working tree, so the
+    # clone's own script is the launcher under test) and run/; no
+    # settings file and no marker.
+    local folder
+    folder="$(item_folder "$1" "$2")"
+    mkdir -p "$folder/run"
+    [[ -d "$folder/repo/.git" ]] || git -C "$H" clone -q "$H/public.git" "$folder/repo"
+}
+
+make_item() { # make_item NAME [HTTP_PORT [SWANK_PORT [DB_PORT]]]
+    # An item with its settings file, in the shape item create writes
+    # one (ports default to the item bases; each test port is the next
+    # one), and its two pgdata directories and load directories.
+    local name="$1" http="${2:-8183}" swank="${3:-4112}" db="${4:-5547}"
+    local config="${name%%_*}" slug="${name#*_}" folder
+    make_item_folder "$config" "$slug"
+    folder="$(item_folder "$config" "$slug")"
+    mkdir -m 700 -p "$folder/pgdata" "$folder/pgdata-test"
+    mkdir -p "$folder/run/files" "$folder/run/temp"
+    cat > "$folder/run/profile.env" <<ENV
+HTTP_PORT=$http
+SWANK_PORT=$swank
+SWANK_INTERFACE=127.0.0.1
+DB_PORT=$db
+DB_NAME=dataui
+DB_USER=dataui
+DB_PASSWORD=pw-$name
+DB_HOST=127.0.0.1
+HTTP_HOST=127.0.0.1
+DB_CONTAINER=pg-data-ui-item-$name
+DB_SERVICE=pg-data-ui
+DB_DOCKER_COMPOSE=$folder/repo/ops/pg-profile.yaml
+PGDATA_DIR=$folder/pgdata
+PG_UID=$(id -u)
+PG_GID=$(id -g)
+TEST_HTTP_PORT=$((http + 1))
+TEST_SWANK_PORT=$((swank + 1))
+TEST_DB_PORT=$((db + 1))
+TEST_DB_CONTAINER=pg-data-ui-item-test-$name
+TEST_PGDATA_DIR=$folder/pgdata-test
+ADMIN_PASSWORD=admin-password-1
+JWT_SECRET=jwt-$name
+DOCUMENT_ROOT=$folder/run/files
+FS_TEMP_DIRECTORY=$folder/run/temp
+MODEL_NAME=todos
+WEB_DIRECTORY=web/dist
+LOG_SEVERITY=INFO
+RUN_TESTS=false
+PUBLIC_ORIGIN=http://127.0.0.1:$http
+ITEM_NAME=$name
+ITEM_DIR=$folder
+ENV
+    chmod 600 "$folder/run/profile.env"
 }
 
 make_vip_model_file() {
@@ -551,7 +637,12 @@ if [[ "${1:-}" == "push" ]]; then
     echo "$ref" >> "$STUB/ecr-images"
     exit 0
 fi
-if [[ "${1:-}" == "ps" ]]; then exit 0; fi
+if [[ "${1:-}" == "ps" ]]; then
+    # The lines of $STUB/docker-ps (container names) when a test holds
+    # containers up; nothing otherwise.
+    [[ -f "$STUB/docker-ps" ]] && cat "$STUB/docker-ps"
+    exit 0
+fi
 if [[ "${1:-}" == "compose" ]]; then
     case "$*" in
         *" pg_isready "*|*"pg_isready"*) exit 0 ;;
@@ -835,7 +926,19 @@ EOF
 # Stateful systemd fake. Unit state lives in $STUB/systemd-units/<unit>
 # as "<enabled|disabled> <active|inactive|activating|reloading|failed|masked|unknown> <invocation-id>".
 echo "systemctl $*" >> "$STUB/systemctl.log"
+# What the caller did for the user manager's runtime directory (the
+# item verbs set it when nothing did).
+echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}" >> "$STUB/systemctl-xdg.log"
+# The verb is the first word that is not a leading global flag
+# (--user, --quiet): `systemctl --user enable --now UNIT` enables. The
+# item verbs talk to the user manager, so without this every call of
+# theirs read as the verb `--user` and fell through to the silent arm.
+while [[ "${1:-}" == -* ]]; do shift; done
 cmd="${1:-}"; shift || true
+# --now rides enable (which then starts the unit too) and disable
+# (which then stops it), as the real systemctl does.
+now=0
+for a in "$@"; do [[ "$a" == "--now" ]] && now=1; done
 # strip global flags, keep positional words
 pos=()
 for a in "$@"; do
@@ -869,10 +972,18 @@ case "$cmd" in
         exit 0 ;;
     enable)
         [[ -f "$STUB/systemctl-fails" ]] && exit 1
+        (( now )) && ac=active
         echo "enabled $ac $inv" > "$sf"; exit 0 ;;
     disable)
         [[ -f "$STUB/systemctl-fails" ]] && exit 1
+        (( now )) && ac=inactive
         echo "disabled $ac $inv" > "$sf"; exit 0 ;;
+    reset-failed)
+        # A failed unit is inactive again afterwards; any other state
+        # is left as it is.
+        [[ -f "$STUB/systemctl-fails" ]] && exit 1
+        [[ "$ac" == failed ]] && ac=inactive
+        echo "$en $ac $inv" > "$sf"; exit 0 ;;
     start)
         [[ -f "$STUB/systemctl-fails" ]] && exit 1
         if [[ "$u" == "dataui-reset.service" ]]; then
@@ -1050,6 +1161,14 @@ EOF
 # that run a REAL postgres create $STUB/psql-pass-through to exec the
 # real binary instead.
 echo "psql $*" >> "$STUB/psql.log"
+# What the item tests read back: the password the script exported for
+# host psql (one line a call), and the file of the last -f call.
+echo "PGPASSWORD=$PGPASSWORD" >> "$STUB/psql.env"
+prev=""
+for a in "$@"; do
+    if [[ "$prev" == "-f" && -f "$a" ]]; then cp "$a" "$STUB/psql-last-file"; fi
+    prev="$a"
+done
 if [[ -f "$STUB/psql-pass-through" ]]; then
     exec /usr/bin/psql "$@"
 fi
@@ -2355,6 +2474,607 @@ test_routing_wrong_hosts_fail_before_mutation() {
 }
 
 # ---------------------------------------------------------------------------
+# Item environments: an app of its own for each backlog item's clone under
+# DATA_UI_DRIVER_ROOT (the planning driver's folders). The clone's own
+# script is the launcher; run/item_cli runs it from inside the clone.
+# ---------------------------------------------------------------------------
+
+item_fixture() { # the standard item for a test: an item with its settings file
+    make_item simple-plan-sg_fix-eq
+    ITEM_NAME="simple-plan-sg_fix-eq"
+    ITEM_UNIT="dataui-item@${ITEM_NAME}"
+    ITEM_FOLDER="$(item_folder simple-plan-sg fix-eq)"
+    ITEM_REPO="$ITEM_FOLDER/repo"
+    ITEM_ENV="$ITEM_FOLDER/run/profile.env"
+}
+
+unfinished() { # the first statement of a test body
+    # A test subshell that dies (set -u on an unbound variable, a
+    # signal) records nothing, and the framework counts it as passed.
+    # The line goes into the failure file first and `finished` takes it
+    # out again, so a body that does not reach its end fails.
+    echo "FAIL: the test body died before its last statement" >> "$H/fails.current"
+}
+
+finished() { # the last statement of a test body
+    grep -v 'the test body died before its last statement' "$H/fails.current" > "$H/fails.guard"
+    mv "$H/fails.guard" "$H/fails.current"
+}
+
+test_item_ports_profile_create_skips_item_ports() {
+    unfinished
+    make_staging_clone
+    # An item's settings file holding the six ports the profile
+    # allocator would otherwise take first, and a profile holding the
+    # next three: a new profile must land past both. The item's app is
+    # down (nothing listens), so only its file speaks for it.
+    make_item simple-plan-sg_fix-eq 8083 4012 5447
+    local env="$H/driver/simple-plan-sg/fix-eq/run/profile.env"
+    assert_eq "$(item_env_value "$env" TEST_HTTP_PORT)" "8084"
+    assert_eq "$(item_env_value "$env" TEST_SWANK_PORT)" "4013"
+    assert_eq "$(item_env_value "$env" TEST_DB_PORT)" "5448"
+    mkdir -p "$H/state/profiles/books"
+    printf 'HTTP_PORT=8085\nSWANK_PORT=4014\nDB_PORT=5449\nMODEL_NAME=todos\n' \
+        > "$H/state/profiles/books/profile.env"
+    expect_ok run_cli profile create todos proof-probe
+    assert_contains "$LAST_OK_OUTPUT" "Routing to the staging checkout" \
+        "the allocator that must see the item's claim is staging's script"
+    local probe="$H/state/profiles/proof-probe/profile.env"
+    assert_eq "$(item_env_value "$probe" HTTP_PORT)" "8086" "past the item's two HTTP ports and the profile's"
+    assert_eq "$(item_env_value "$probe" SWANK_PORT)" "4015" "past the item's two Swank ports and the profile's"
+    assert_eq "$(item_env_value "$probe" DB_PORT)" "5450" "past the item's two DB ports and the profile's"
+    finished
+}
+
+test_item_create_allocates_and_writes_once() {
+    unfinished
+    # (One local a statement: bash expands every word of a `local`
+    # before any of its assignments, so a later word cannot read an
+    # earlier one.)
+    local config="simple-plan-sg" slug="fix-eq"
+    local name="${config}_${slug}"
+    local folder env out st key v before
+    make_item_folder "$config" "$slug"
+    folder="$(item_folder "$config" "$slug")"
+    env="${folder}/run/profile.env"
+    # a listener on the first item HTTP base, and a profile's claim on
+    # the first Swank base
+    touch "$STUB/ss/8183"
+    mkdir -p "$H/state/profiles/hog"
+    printf 'HTTP_PORT=8083\nSWANK_PORT=4112\nDB_PORT=8100\nMODEL_NAME=todos\n' \
+        > "$H/state/profiles/hog/profile.env"
+    : > "$STUB/systemctl.log"; : > "$STUB/docker.log"
+    out=$(run_cli item create "$folder" 2>&1); st=$?
+    (( st == 0 )) || fail "item create failed: $out"
+    assert_file "$env"
+    assert_eq "$(stat -c %a "$env")" "600" "the settings file is mode 600"
+    assert_eq "$(stat -c %a "$folder/pgdata")" "700"
+    assert_eq "$(stat -c %a "$folder/pgdata-test")" "700"
+    assert_dir "$folder/run/files"; assert_dir "$folder/run/temp"
+    # the item bases, past the listener and the profile's claim; the
+    # test identity's port the next free one after the app's
+    assert_eq "$(item_env_value "$env" HTTP_PORT)" "8184"
+    assert_eq "$(item_env_value "$env" TEST_HTTP_PORT)" "8185"
+    assert_eq "$(item_env_value "$env" SWANK_PORT)" "4113"
+    assert_eq "$(item_env_value "$env" TEST_SWANK_PORT)" "4114"
+    assert_eq "$(item_env_value "$env" DB_PORT)" "5547"
+    assert_eq "$(item_env_value "$env" TEST_DB_PORT)" "5548"
+    for v in 8184 8185 4113 4114 5547 5548; do
+        assert_contains "$out" "$v" "the six ports are printed"
+    done
+    # every key written, and no other
+    local keys="HTTP_PORT SWANK_PORT SWANK_INTERFACE DB_PORT DB_NAME DB_USER DB_PASSWORD DB_HOST HTTP_HOST DB_CONTAINER DB_SERVICE DB_DOCKER_COMPOSE PGDATA_DIR PG_UID PG_GID TEST_HTTP_PORT TEST_SWANK_PORT TEST_DB_PORT TEST_DB_CONTAINER TEST_PGDATA_DIR ADMIN_PASSWORD JWT_SECRET DOCUMENT_ROOT FS_TEMP_DIRECTORY MODEL_NAME WEB_DIRECTORY LOG_SEVERITY RUN_TESTS PUBLIC_ORIGIN ITEM_NAME ITEM_DIR"
+    for key in $keys; do
+        [[ -n "$(item_env_value "$env" "$key")" ]] || fail "item create left key ${key} unwritten"
+    done
+    assert_eq "$(grep -c '=' "$env")" "31" "no key beyond the item's"
+    assert_eq "$(item_env_value "$env" DB_NAME)" "dataui"
+    assert_eq "$(item_env_value "$env" DB_USER)" "dataui"
+    assert_eq "$(item_env_value "$env" DB_CONTAINER)" "pg-data-ui-item-$name"
+    assert_eq "$(item_env_value "$env" TEST_DB_CONTAINER)" "pg-data-ui-item-test-$name"
+    assert_eq "$(item_env_value "$env" DB_DOCKER_COMPOSE)" "$folder/repo/ops/pg-profile.yaml" \
+        "absolute: any checkout's script can act on it"
+    assert_eq "$(item_env_value "$env" DB_SERVICE)" "pg-data-ui"
+    assert_eq "$(item_env_value "$env" PGDATA_DIR)" "$folder/pgdata"
+    assert_eq "$(item_env_value "$env" TEST_PGDATA_DIR)" "$folder/pgdata-test"
+    assert_eq "$(item_env_value "$env" PG_UID)" "$(id -u macnod)" "the unit user's ids, never the caller's"
+    assert_eq "$(item_env_value "$env" PG_GID)" "$(id -g macnod)"
+    assert_eq "$(item_env_value "$env" ADMIN_PASSWORD)" "admin-password-1" "development's, for every item"
+    assert_eq "$(item_env_value "$env" DOCUMENT_ROOT)" "$folder/run/files"
+    assert_eq "$(item_env_value "$env" FS_TEMP_DIRECTORY)" "$folder/run/temp"
+    assert_eq "$(item_env_value "$env" MODEL_NAME)" "todos"
+    assert_eq "$(item_env_value "$env" WEB_DIRECTORY)" "web/dist"
+    assert_eq "$(item_env_value "$env" LOG_SEVERITY)" "INFO"
+    assert_eq "$(item_env_value "$env" RUN_TESTS)" "false"
+    assert_eq "$(item_env_value "$env" PUBLIC_ORIGIN)" "http://127.0.0.1:8184"
+    assert_eq "$(item_env_value "$env" ITEM_NAME)" "$name"
+    assert_eq "$(item_env_value "$env" ITEM_DIR)" "$folder"
+    assert_eq "$(item_env_value "$env" SWANK_INTERFACE)" "127.0.0.1"
+    assert_eq "$(item_env_value "$env" DB_HOST)" "127.0.0.1"
+    assert_eq "$(item_env_value "$env" HTTP_HOST)" "127.0.0.1"
+    [[ "$(item_env_value "$env" DB_PASSWORD)" =~ ^[0-9a-f]{32}$ ]] \
+        || fail "DB_PASSWORD is not generated: $(item_env_value "$env" DB_PASSWORD)"
+    [[ "$(item_env_value "$env" JWT_SECRET)" =~ ^[0-9a-f]{32}$ ]] \
+        || fail "JWT_SECRET is not generated"
+    # a stale unit and stale containers of this name are cleared first;
+    # nothing is started
+    local slog; slog="$(cat "$STUB/systemctl.log")"
+    assert_contains "$slog" "systemctl --user disable --now dataui-item@$name"
+    assert_not_contains "$slog" "enable" "item create starts nothing"
+    assert_contains "$(cat "$STUB/docker.log")" \
+        "docker rm -f pg-data-ui-item-$name pg-data-ui-item-test-$name"
+    # refuses a second time, the file untouched
+    before=$(sha256sum "$env")
+    expect_die "has its settings file already" run_item_cli "$name" item create
+    assert_eq "$(sha256sum "$env")" "$before"
+    # inside the clone the item is not named
+    rm "$env"
+    expect_ok run_item_cli "$name" item create
+    assert_file "$env"
+    # what is not an item folder, or not a legal name, is refused before
+    # anything is made
+    expect_die "Not an item folder under" run_cli item create "$H/work/not-an-item"
+    expect_die "Invalid item 'nounderscore'" run_cli item create "nounderscore"
+    expect_die "'Bad' is not a legal agent-config name" run_cli item create "Bad_Name"
+    expect_die "'Bad' is not a legal item slug" run_cli item create "cfg_Bad"
+    expect_die "No item folder at" run_cli item create "simple-plan-sg_never-made"
+    assert_no_file "$H/driver/nounderscore/run/profile.env"
+    assert_no_dir "$H/driver/cfg"
+    # a symlink where the item folder should be
+    ln -s "$folder" "$H/driver/simple-plan-sg/linked"
+    expect_die "is a symlink; refused" run_cli item create "simple-plan-sg_linked"
+    finished
+}
+
+test_item_start_creates_then_enables_once() {
+    unfinished
+    make_item_folder simple-plan-sg fix-eq
+    local name="simple-plan-sg_fix-eq"
+    local unit="dataui-item@${name}"
+    local folder out st
+    folder="$(item_folder simple-plan-sg fix-eq)"
+    : > "$STUB/systemctl.log"
+    out=$(run_item_cli "$name" item start 2>&1); st=$?
+    (( st == 0 )) || fail "item start failed: $out"
+    # the environment is made first when the folder has none
+    assert_file "$folder/run/profile.env"
+    assert_contains "$out" "Created the environment of item '${name}'"
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user enable --now $unit"
+    assert_eq "$(tail -1 <<<"$out")" "ITEM-APP started" "the marker a driver wake reads is the last line"
+    # the stub's enable --now started the unit: again, there is nothing to do
+    : > "$STUB/systemctl.log"
+    expect_ok run_item_cli "$name" item start
+    assert_eq "$(tail -1 <<<"$LAST_OK_OUTPUT")" "ITEM-APP running"
+    assert_not_contains "$LAST_OK_OUTPUT" "Created the environment"
+    assert_not_contains "$(cat "$STUB/systemctl.log")" "enable" "an active unit is left alone"
+    # a failed unit is cleared before it is started
+    sd_set_unit "$unit" disabled failed
+    : > "$STUB/systemctl.log"
+    expect_ok run_item_cli "$name" item start
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user reset-failed $unit"
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user enable --now $unit"
+    assert_eq "$(tail -1 <<<"$LAST_OK_OUTPUT")" "ITEM-APP started"
+    # no reset-failed on a unit that is merely inactive
+    sd_set_unit "$unit" disabled inactive
+    : > "$STUB/systemctl.log"
+    expect_ok run_item_cli "$name" item start
+    assert_not_contains "$(cat "$STUB/systemctl.log")" "reset-failed"
+    # the item by short name and by folder path, from another checkout
+    out=$(run_cli item status "$name" 2>&1)
+    assert_contains "$out" "UNIT=$unit"
+    out=$(run_cli item status "$folder" 2>&1)
+    assert_contains "$out" "UNIT=$unit"
+    # the runtime directory a user manager needs, set when nothing set
+    # it (a driver run, a unit), kept when something did
+    rm -f "$STUB/systemctl-xdg.log"
+    out=$(run_cmdline env XDG_RUNTIME_DIR= run_item_cli "$name" item status 2>&1) || true
+    assert_contains "$(tail -1 "$STUB/systemctl-xdg.log")" "XDG_RUNTIME_DIR=/run/user/$(id -u)"
+    rm -f "$STUB/systemctl-xdg.log"
+    out=$(run_cmdline env XDG_RUNTIME_DIR=/run/user/999 run_item_cli "$name" item status 2>&1) || true
+    assert_contains "$(tail -1 "$STUB/systemctl-xdg.log")" "XDG_RUNTIME_DIR=/run/user/999" "what is set is kept"
+    # usage on a miss
+    out=$(run_item_cli "$name" item frobnicate 2>&1); st=$?
+    (( st != 0 )) || fail "an unknown item verb must fail"
+    assert_contains "$out" "item create"
+    out=$(run_item_cli "$name" item start --from 2>&1); st=$?
+    (( st != 0 )) || fail "--from without a value must fail"
+    assert_contains "$out" "--from requires a value"
+    finished
+}
+
+test_item_stop_disables_and_downs_both_projects() {
+    unfinished
+    item_fixture
+    local out st
+    sd_set_unit "$ITEM_UNIT" enabled active
+    : > "$STUB/systemctl.log"; : > "$STUB/docker.log"
+    expect_ok run_item_cli "$ITEM_NAME" item stop
+    assert_eq "$(tail -1 <<<"$LAST_OK_OUTPUT")" "ITEM-APP stopped"
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user disable --now $ITEM_UNIT"
+    assert_eq "$(sd_unit_state "$ITEM_UNIT")" "disabled inactive dead0000beef" \
+        "disabled: nothing restarts it, and a deleted folder leaves no enablement"
+    local dlog; dlog="$(cat "$STUB/docker.log")"
+    assert_contains "$dlog" "docker compose -p pg-data-ui-item-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml down --remove-orphans" \
+        "the app project"
+    assert_contains "$dlog" "docker compose -p pg-data-ui-item-test-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml down --remove-orphans --volumes" \
+        "the test project, with its volume"
+    assert_not_contains "$dlog" "docker compose -p pg-data-ui-item-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml down --remove-orphans --volumes" \
+        "the app's data stays in pgdata/"
+    assert_dir "$ITEM_FOLDER/pgdata"
+    # idempotent
+    expect_ok run_item_cli "$ITEM_NAME" item stop
+    assert_eq "$(tail -1 <<<"$LAST_OK_OUTPUT")" "ITEM-APP stopped"
+    # non-zero when the unit stays active
+    sd_set_unit "$ITEM_UNIT" enabled active
+    touch "$STUB/systemctl-fails"
+    expect_die "is still active" run_item_cli "$ITEM_NAME" item stop
+    rm -f "$STUB/systemctl-fails"
+    # non-zero when a container outlives the wait (one second here)
+    sd_set_unit "$ITEM_UNIT" disabled inactive
+    echo "pg-data-ui-item-$ITEM_NAME" > "$STUB/docker-ps"
+    expect_die "a database container is still up" run_item_cli "$ITEM_NAME" item stop
+    rm -f "$STUB/docker-ps"
+    # a folder that never got its environment: the unit is stopped and
+    # the two names cleared, and no compose project is touched
+    rm "$ITEM_ENV"
+    : > "$STUB/docker.log"; : > "$STUB/systemctl.log"
+    expect_ok run_item_cli "$ITEM_NAME" item stop
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user disable --now $ITEM_UNIT"
+    assert_contains "$(cat "$STUB/docker.log")" "docker rm -f pg-data-ui-item-$ITEM_NAME pg-data-ui-item-test-$ITEM_NAME"
+    assert_not_contains "$(cat "$STUB/docker.log")" "compose"
+    finished
+}
+
+test_item_serve_hands_ros_the_contract() {
+    unfinished
+    item_fixture
+    local call out envfile
+    : > "$STUB/ros.log"; : > "$STUB/npm.log"; : > "$STUB/docker.log"; : > "$STUB/psql.log"
+    rm -f "$STUB"/ros-env-* "$STUB/psql.env" "$STUB/psql-last-file"
+    # An inherited LOG_FILE never reaches the image (journald owns the
+    # log), and Swank stays on loopback whatever was inherited.
+    expect_ok env LOG_FILE=/elsewhere/repl.log SWANK_INTERFACE=0.0.0.0 \
+        run_item_cli "$ITEM_NAME" item serve
+    assert_eq "$(grep -c 'ros-call:' "$STUB/ros.log")" "1" "the unit's process becomes the image"
+    # (the call spans physical lines: the contract's evals are formatted
+    # across them)
+    call="$(cat "$STUB/ros.log")"
+    assert_contains "$call" "DATA-UI-ASDF-SOURCE=" "the load contract's evals"
+    assert_contains "$call" "(require :data-ui)"
+    assert_contains "$call" "--disable-debugger"
+    assert_contains "$call" "(in-package :data-ui)"
+    assert_contains "$(tail -1 "$STUB/ros.log")" "--eval (in-package :data-ui) --eval (main)" \
+        "(main) is the last eval"
+    assert_not_contains "$(tail -1 "$STUB/ros.log")" "(init)"
+    assert_file "$STUB/ros-env-0"
+    envfile="$(cat "$STUB/ros-env-0")"
+    # (whole lines, as in the suite's environment below)
+    for pair in "DATA_UI_EXPECTED_CHECKOUT=$ITEM_REPO" "SWANK_INTERFACE=127.0.0.1" \
+        "MODEL_NAME=todos" "HTTP_PORT=8183" "SWANK_PORT=4112" "DB_PORT=5547" \
+        "PGPASSWORD=pw-$ITEM_NAME" "LOG_SEVERITY=INFO"; do
+        grep -qxF "$pair" "$STUB/ros-env-0" || fail "the image's environment lacks the line [$pair]"
+    done
+    assert_contains "$envfile" "DATA_UI_EXPECTED_CHECKOUT=$ITEM_REPO" "the contract pins the image to the clone"
+    assert_not_contains "$envfile" "LOG_FILE="
+    # the app database: up, then the readiness wait in the profile shape
+    local dlog; dlog="$(cat "$STUB/docker.log")"
+    assert_contains "$dlog" "docker compose -p pg-data-ui-item-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml up -d"
+    assert_contains "$dlog" "docker compose -p pg-data-ui-item-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml exec -T pg-data-ui pg_isready -U dataui"
+    assert_not_contains "$dlog" "exec -it" "never the dev shape"
+    assert_dir "$ITEM_FOLDER/pgdata"
+    assert_dir "$ITEM_FOLDER/run/files"; assert_dir "$ITEM_FOLDER/run/temp"
+    # init SQL: the clone's template, rendered to a temp file and applied
+    # with the file's password — never tests/init.sql in the clone
+    assert_contains "$(cat "$STUB/psql.log")" "psql -h 127.0.0.1 -p 5547 -d dataui -U dataui -f $H/work/tmp."
+    assert_not_contains "$(cat "$STUB/psql.log")" "tests/init.sql"
+    assert_no_file "$ITEM_REPO/tests/init.sql"
+    assert_eq "$(cat "$STUB/psql.env")" "PGPASSWORD=pw-$ITEM_NAME" "host psql authenticates with the file's password"
+    assert_file "$STUB/psql-last-file"
+    assert_eq "$(cat "$STUB/psql-last-file")" "$(sed "s/:database_name:/dataui/" "$REPO_ROOT/tests/init-template.sql")"
+    # the frontend: built once, with npm ci, while web/dist is missing
+    assert_eq "$(grep -c '^npm ci (cwd=' "$STUB/npm.log")" "1"
+    assert_eq "$(grep -c '^npm run build (cwd=' "$STUB/npm.log")" "1"
+    assert_contains "$(cat "$STUB/npm.log")" "cwd=$ITEM_REPO/web)"
+    assert_not_contains "$(cat "$STUB/npm.log")" "npm install"
+    assert_eq "$(git -C "$ITEM_REPO" status --porcelain --untracked-files=all)" "" "nothing is left in the clone"
+    # never when web/dist is present
+    mkdir -p "$ITEM_REPO/web/dist"; : > "$ITEM_REPO/web/dist/index.html"
+    rm -f "$STUB"/ros-env-*
+    expect_ok run_item_cli "$ITEM_NAME" item serve
+    assert_eq "$(grep -c '^npm ' "$STUB/npm.log")" "2" "no build"
+    # a failed build is a warning: the image still starts
+    rm -rf "$ITEM_REPO/web/dist"
+    touch "$STUB/npm-fails"
+    rm -f "$STUB"/ros-env-*
+    expect_ok run_item_cli "$ITEM_NAME" item serve
+    assert_contains "$LAST_OK_OUTPUT" "frontend build failed"
+    assert_eq "$(grep -c 'ros-call:' "$STUB/ros.log")" "3"
+    assert_eq "$(grep -c '^npm ci ' "$STUB/npm.log")" "2" "tried again on the next start"
+    rm -f "$STUB/npm-fails"
+    # without a settings file the unit's process dies naming item start
+    rm "$ITEM_ENV"
+    expect_die "item start" run_item_cli "$ITEM_NAME" item serve
+    finished
+}
+
+test_item_status_model_and_restart() {
+    unfinished
+    item_fixture
+    local out st before
+    # not yet answering: non-zero, and the state says so
+    sd_set_unit "$ITEM_UNIT" enabled active
+    out=$(run_item_cli "$ITEM_NAME" item status 2>&1); st=$?
+    (( st != 0 )) || fail "item status must fail while the app is not listening"
+    assert_contains "$out" "UNIT=$ITEM_UNIT"
+    assert_contains "$out" "STATE=starting"
+    assert_contains "$out" "HTTP_PORT=8183"
+    assert_contains "$out" "SWANK_PORT=4112"
+    assert_contains "$out" "DB_PORT=5547"
+    assert_contains "$out" "TEST_DB_PORT=5548"
+    assert_contains "$out" "URL=http://127.0.0.1:8183"
+    assert_contains "$out" "MODEL=todos"
+    assert_contains "$out" "LOG=journalctl --user -u $ITEM_UNIT -f"
+    assert_not_contains "$out" "PASSWORD" "no secret"
+    assert_not_contains "$out" "pw-$ITEM_NAME"
+    assert_not_contains "$out" "jwt-"
+    # once the HTTP port listens: exit 0, running
+    touch "$STUB/ss/8183"
+    expect_ok run_item_cli "$ITEM_NAME" item status
+    assert_contains "$LAST_OK_OUTPUT" "STATE=running"
+    rm "$STUB/ss/8183"
+    sd_set_unit "$ITEM_UNIT" disabled inactive
+    out=$(run_item_cli "$ITEM_NAME" item status 2>&1); st=$?
+    (( st != 0 )) || fail "not listening: non-zero"
+    assert_contains "$out" "STATE=inactive"
+    sd_set_unit "$ITEM_UNIT" disabled failed
+    out=$(run_item_cli "$ITEM_NAME" item status 2>&1)
+    assert_contains "$out" "STATE=failed"
+    # item model
+    sd_set_unit "$ITEM_UNIT" disabled inactive
+    before=$(sha256sum "$ITEM_ENV")
+    expect_die "No model 'nosuchmodel'" run_item_cli "$ITEM_NAME" item model nosuchmodel
+    assert_eq "$(sha256sum "$ITEM_ENV")" "$before" "refused before the file is touched"
+    expect_die "item model <model> [item]" run_item_cli "$ITEM_NAME" item model
+    : > "$STUB/systemctl.log"
+    expect_ok run_item_cli "$ITEM_NAME" item model books
+    assert_eq "$(grep -c '^MODEL_NAME=' "$ITEM_ENV")" "1" "the line is rewritten, not added"
+    assert_eq "$(item_env_value "$ITEM_ENV" MODEL_NAME)" "books"
+    assert_eq "$(stat -c %a "$ITEM_ENV")" "600" "the mode stays"
+    assert_eq "$(grep -c '=' "$ITEM_ENV")" "31" "no other line is touched"
+    assert_not_contains "$(cat "$STUB/systemctl.log")" "restart" "an idle app is not started"
+    # the same model again: nothing to do
+    before=$(sha256sum "$ITEM_ENV")
+    expect_ok run_item_cli "$ITEM_NAME" item model books
+    assert_contains "$LAST_OK_OUTPUT" "already loads 'books'"
+    assert_eq "$(sha256sum "$ITEM_ENV")" "$before"
+    # a running app is restarted, onto the new model
+    sd_set_unit "$ITEM_UNIT" enabled active
+    : > "$STUB/systemctl.log"
+    expect_ok run_item_cli "$ITEM_NAME" item model todos
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user restart $ITEM_UNIT"
+    assert_eq "$(tail -1 <<<"$LAST_OK_OUTPUT")" "ITEM-APP restarted"
+    # from another checkout, the item named
+    expect_ok run_cli item model books "$ITEM_NAME"
+    assert_eq "$(item_env_value "$ITEM_ENV" MODEL_NAME)" "books"
+    # item restart
+    : > "$STUB/systemctl.log"
+    expect_ok run_item_cli "$ITEM_NAME" item restart
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user restart $ITEM_UNIT"
+    assert_not_contains "$(cat "$STUB/systemctl.log")" "enable"
+    assert_not_contains "$(cat "$STUB/systemctl.log")" "disable"
+    # a settings file missing a key is refused, never made up
+    sed -i '/^TEST_DB_PORT=/d' "$ITEM_ENV"
+    expect_die "missing required key: TEST_DB_PORT" run_item_cli "$ITEM_NAME" item status
+    finished
+}
+
+test_item_clone_is_detected_by_three_signals() {
+    unfinished
+    local clone="$H/work/simple-plan-sg/fix-eq/repo" beside="$H/work/simple-plan-sg/fix-eq/run"
+    # 1. the path: <DATA_UI_DRIVER_ROOT>/<config>/<slug>/repo, with
+    # neither file beside it
+    make_item_folder simple-plan-sg fix-eq
+    expect_die "item's clone" run_item_cli simple-plan-sg_fix-eq repl
+    assert_no_file "$H/driver/simple-plan-sg/fix-eq/run/profile.env"
+    assert_no_file "$H/driver/simple-plan-sg/fix-eq/run/item.json"
+    # a clone outside the root with neither file is not an item's: the
+    # dev path runs
+    git -C "$H" clone -q "$H/public.git" "$clone"
+    expect_ok run_clone_cli "$clone" repl
+    assert_contains "$LAST_OK_OUTPUT" "Building frontend"
+    # 2. the settings file beside it, alone
+    mkdir -p "$beside"; : > "$beside/profile.env"
+    expect_die "Not an item folder under" run_clone_cli "$clone" repl
+    rm "$beside/profile.env"
+    # 3. the driver's marker beside it, alone
+    echo '{}' > "$beside/item.json"
+    expect_die "Not an item folder under" run_clone_cli "$clone" repl
+    rm "$beside/item.json"
+    # neither again: the dev path
+    : > "$STUB/npm.log"
+    expect_ok run_clone_cli "$clone" repl
+    assert_contains "$LAST_OK_OUTPUT" "Building frontend"
+    # a name outside an item's clone names no item
+    expect_die "Invalid item" run_cli item status nounderscore
+    finished
+}
+
+test_item_clone_dev_verbs_use_the_item() {
+    unfinished
+    make_staging_clone
+    item_fixture
+    local out st envfile dlog pair
+    # --- tests: the item's test identity, a fresh database, left up
+    mkdir -p "$ITEM_FOLDER/pgdata-test/stale"; : > "$ITEM_FOLDER/pgdata-test/stale/old"
+    echo "an earlier run's log" > "$ITEM_FOLDER/run/test.log"
+    : > "$STUB/docker.log"; : > "$STUB/psql.log"; : > "$STUB/psql.env"
+    rm -f "$STUB"/ros-env-*
+    # a stray inherited identity must not aim the suite elsewhere
+    out=$(run_cmdline env DB_PORT=5445 HTTP_PORT=8082 SWANK_PORT=4011 DB_CONTAINER=pg-data-ui-test \
+        DOCUMENT_ROOT=/elsewhere FS_TEMP_DIRECTORY=/elsewhere \
+        run_item_cli "$ITEM_NAME" tests 2>&1); st=$?
+    (( st == 1 )) || fail "a stubbed suite reports FAIL, exit 1 (got ${st}): $out"
+    assert_eq "$(tail -1 <<<"$out")" "FAIL"
+    dlog="$(cat "$STUB/docker.log")"
+    assert_contains "$dlog" "docker compose -p pg-data-ui-item-test-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml down --remove-orphans --volumes" \
+        "the wipe comes first"
+    assert_contains "$dlog" "docker compose -p pg-data-ui-item-test-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml up -d"
+    assert_eq "$(grep -c ' down ' <<<"$dlog")" "1" "the database is left up: no teardown"
+    assert_not_contains "$dlog" "pg-data-ui-test " "never the shared database on 5445"
+    assert_no_dir "$ITEM_FOLDER/pgdata-test/stale" "a fresh database each run"
+    assert_eq "$(stat -c %a "$ITEM_FOLDER/pgdata-test")" "700"
+    assert_file "$STUB/ros-env-0"
+    envfile="$(cat "$STUB/ros-env-0")"
+    # (whole lines: HTTP_PORT=8184 is also inside TEST_HTTP_PORT=8184)
+    for pair in "DB_PORT=5548" "SWANK_PORT=4113" "HTTP_PORT=8184" \
+        "DB_CONTAINER=pg-data-ui-item-test-$ITEM_NAME" "DB_SERVICE=pg-data-ui" \
+        "DB_DOCKER_COMPOSE=$ITEM_REPO/ops/pg-profile.yaml" \
+        "PGDATA_DIR=$ITEM_FOLDER/pgdata-test" "DB_INIT_SQL=$ITEM_FOLDER/run/init.sql" \
+        "LOG_FILE=$ITEM_FOLDER/run/test.log" "DOCUMENT_ROOT=$ITEM_FOLDER/run/files" \
+        "FS_TEMP_DIRECTORY=$ITEM_FOLDER/run/temp" "DB_NAME=dataui" "DB_USER=dataui" \
+        "DB_PASSWORD=pw-$ITEM_NAME" "PGPASSWORD=pw-$ITEM_NAME" "ADMIN_PASSWORD=admin-password-1" \
+        "DB_HOST=127.0.0.1"; do
+        grep -qxF "$pair" "$STUB/ros-env-0" || fail "the suite's environment lacks the line [$pair]"
+    done
+    assert_not_contains "$envfile" "tests/shared-files" "the load directories are the app's own"
+    assert_not_contains "$envfile" "tests/temp-uploads"
+    assert_eq "$(stat -c %s "$ITEM_FOLDER/run/test.log")" "0" "the log is emptied before the run"
+    assert_file "$ITEM_FOLDER/run/init.sql"
+    assert_no_file "$ITEM_REPO/tests/init.sql"
+    assert_no_dir "$ITEM_REPO/tests/shared-files"
+    assert_no_dir "$ITEM_REPO/tests/temp-uploads"
+    assert_eq "$(git -C "$ITEM_REPO" status --porcelain --untracked-files=all)" "" "the clone stays clean"
+    assert_contains "$(cat "$STUB/psql.log")" "psql -h 127.0.0.1 -p 5548 -d dataui -U dataui -f $ITEM_FOLDER/run/init.sql"
+    assert_eq "$(cat "$STUB/psql.env")" "PGPASSWORD=pw-$ITEM_NAME"
+    # --- without a settings file the suite refuses, even with 5445 inherited
+    rm "$ITEM_ENV"
+    : > "$STUB/docker.log"
+    out=$(run_cmdline env DB_PORT=5445 DB_CONTAINER=pg-data-ui-test run_item_cli "$ITEM_NAME" tests 2>&1); st=$?
+    (( st != 0 )) || fail "the suite must refuse without a settings file"
+    assert_contains "$out" "item start"
+    assert_eq "$(cat "$STUB/docker.log")" "" "no database is started: never a fallback to 5445"
+    make_item simple-plan-sg_fix-eq
+    # --- stop: the item's test project, whatever was inherited
+    : > "$STUB/docker.log"
+    expect_ok env DB_CONTAINER=pg-data-ui-test DB_PORT=5445 run_item_cli "$ITEM_NAME" stop
+    assert_contains "$(cat "$STUB/docker.log")" "docker compose -p pg-data-ui-item-test-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml down --remove-orphans --volumes"
+    assert_not_contains "$(cat "$STUB/docker.log")" "pg-data-ui-test "
+    # --- psql: both databases, psql's options passed through, never routed
+    touch "$STUB/ss/5547" "$STUB/ss/5548"
+    : > "$STUB/psql.log"; : > "$STUB/psql.env"
+    out=$(run_item_cli "$ITEM_NAME" psql 2>&1); st=$?
+    (( st == 0 )) || fail "psql failed: $out"
+    assert_not_contains "$out" "Routing to the staging checkout"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "psql -P pager=off -h 127.0.0.1 -p 5547 -d dataui -U dataui"
+    out=$(run_item_cli "$ITEM_NAME" psql --test 2>&1); st=$?
+    (( st == 0 )) || fail "psql --test failed: $out"
+    assert_not_contains "$out" "Routing to the staging checkout"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "psql -P pager=off -h 127.0.0.1 -p 5548 -d dataui -U dataui"
+    out=$(run_item_cli "$ITEM_NAME" psql -c 'select 1' 2>&1); st=$?
+    (( st == 0 )) || fail "psql -c failed: $out"
+    assert_not_contains "$out" "Routing to the staging checkout" "psql's options are not a profile name here"
+    assert_not_contains "$out" "Invalid profile"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "psql -P pager=off -h 127.0.0.1 -p 5547 -d dataui -U dataui -c select 1"
+    out=$(run_item_cli "$ITEM_NAME" psql --test -f "$H/work/x.sql" 2>&1); st=$?
+    (( st == 0 )) || fail "psql --test -f failed: $out"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "psql -P pager=off -h 127.0.0.1 -p 5548 -d dataui -U dataui -f $H/work/x.sql"
+    assert_eq "$(grep -c "^PGPASSWORD=pw-$ITEM_NAME\$" "$STUB/psql.env")" "4" "each with the file's DB_PASSWORD"
+    # SQL on stdin
+    out=$(run_item_cli "$ITEM_NAME" psql <<< 'select 1' 2>&1); st=$?
+    (( st == 0 )) || fail "psql on stdin failed: $out"
+    # --test with nothing listening names tests, and does not route
+    rm "$STUB/ss/5548"
+    expect_die "data-ui tests" run_item_cli "$ITEM_NAME" psql --test
+    assert_not_contains "$LAST_DIE_OUTPUT" "Routing to the staging checkout"
+    # everywhere else psql's options are still what they were: routed
+    out=$(run_cli psql -c 'select 1' 2>&1); st=$?
+    assert_contains "$out" "Routing to the staging checkout" "outside an item's clone, routing is unchanged"
+    # a profile name still routes, from an item's clone too
+    : > "$STUB/docker.log"
+    out=$(run_item_cli "$ITEM_NAME" psql books 2>&1); st=$?
+    assert_contains "$out" "Routing to the staging checkout"
+    out=$(run_item_cli "$ITEM_NAME" repl books 2>&1); st=$?
+    assert_contains "$out" "Routing to the staging checkout"
+    assert_eq "$(cat "$STUB/docker.log")" ""
+    # --- repl, db, stop-repl-db and dev: addresses refuse; nothing starts
+    expect_die "its image is the unit's, $ITEM_UNIT" run_item_cli "$ITEM_NAME" repl
+    assert_contains "$LAST_DIE_OUTPUT" "http://127.0.0.1:8183"
+    assert_contains "$LAST_DIE_OUTPUT" "Swank: 127.0.0.1:4112"
+    assert_contains "$LAST_DIE_OUTPUT" "SQL: 'data-ui psql'"
+    expect_die "its image is the unit's, $ITEM_UNIT" run_item_cli "$ITEM_NAME" db
+    expect_die "stop-repl-db names the development database" run_item_cli "$ITEM_NAME" stop-repl-db
+    expect_die "dev: address names the development database" run_item_cli "$ITEM_NAME" snapshot save x dev:todos
+    assert_eq "$(cat "$STUB/docker.log")" "" "no database is started for any of them"
+    assert_eq "$(git -C "$ITEM_REPO" status --porcelain --untracked-files=all)" "" "the clone stays clean"
+    finished
+}
+
+test_item_snapshot_itm_address() {
+    unfinished
+    item_fixture
+    local P="$H/state/snapshots" out st
+    mkdir -p "$P"
+    # the arm loads the item's settings file: the .meta carries the
+    # item's MODEL_NAME and its address, and the dump runs in the item's
+    # own database project
+    : > "$STUB/docker.log"
+    expect_ok run_item_cli "$ITEM_NAME" snapshot save probe-1 "itm:$ITEM_NAME"
+    assert_eq "$(sed -n 's/^model=//p' "$P/probe-1.meta")" "todos"
+    assert_eq "$(sed -n 's/^source-address=//p' "$P/probe-1.meta")" "itm:$ITEM_NAME"
+    assert_contains "$(cat "$STUB/docker.log")" \
+        "docker compose -p pg-data-ui-item-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml exec -T pg-data-ui pg_dump"
+    # an unknown item, and a name that is no short name, die
+    expect_die "Unknown item 'no-such_item'" run_item_cli "$ITEM_NAME" snapshot save probe-2 itm:no-such_item
+    expect_die "Invalid item 'nounderscore'" run_item_cli "$ITEM_NAME" snapshot save probe-2 itm:nounderscore
+    expect_die "Known qualifiers: dev, stg, itm, prd" run_item_cli "$ITEM_NAME" snapshot save probe-2 foo:bar
+    assert_no_file "$P/probe-2.dump"
+    # item start --from: refused while the unit is active, nothing restored
+    sd_set_unit "$ITEM_UNIT" enabled active
+    : > "$STUB/docker.log"; : > "$STUB/systemctl.log"
+    expect_die "item stop" run_item_cli "$ITEM_NAME" item start --from probe-1
+    assert_eq "$(cat "$STUB/docker.log")" "" "nothing was restored over a running app"
+    assert_not_contains "$(cat "$STUB/systemctl.log")" "enable"
+    # a missing snapshot fails hard, before the unit starts
+    sd_set_unit "$ITEM_UNIT" disabled inactive
+    expect_die "Snapshot 'nope' not found" run_item_cli "$ITEM_NAME" item start --from nope
+    assert_not_contains "$(cat "$STUB/systemctl.log")" "enable"
+    assert_eq "$(cat "$STUB/docker.log")" "" "a snapshot that is not there brings nothing up"
+    # a snapshot of another model is refused, and the app is not started:
+    # the database the attempt brought up goes back down, and the item is
+    # left as it was
+    echo dump > "$P/probe-books.dump"
+    printf 'model=books\nsource-address=stg:books\n' > "$P/probe-books.meta"
+    : > "$STUB/systemctl.log"; : > "$STUB/docker.log"
+    expect_die "Refusing restore: snapshot 'probe-books' holds model 'books'" \
+        run_item_cli "$ITEM_NAME" item start --from probe-books
+    assert_not_contains "$(cat "$STUB/systemctl.log")" "enable" "the start waits on the restore"
+    assert_eq "$(grep -c ' down ' "$STUB/docker.log")" "1" "the refused attempt takes its database back down"
+    assert_contains "$(cat "$STUB/docker.log")" \
+        "docker compose -p pg-data-ui-item-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml down --remove-orphans" \
+        "the app project, without --volumes"
+    assert_no_file "$P/itm-$ITEM_NAME-prerestore.dump"
+    # the restore comes first, then the unit starts
+    echo dump > "$P/probe-1.dump"
+    : > "$STUB/docker.log"; : > "$STUB/systemctl.log"
+    out=$(run_item_cli "$ITEM_NAME" item start --from probe-1 2>&1); st=$?
+    (( st == 0 )) || fail "item start --from failed: $out"
+    assert_contains "$out" "restoring probe-1 into itm:$ITEM_NAME"
+    assert_contains "$out" "Restored snapshot 'probe-1'"
+    assert_contains "$(cat "$STUB/docker.log")" \
+        "docker compose -p pg-data-ui-item-$ITEM_NAME -f $ITEM_REPO/ops/pg-profile.yaml up -d"
+    assert_contains "$(cat "$STUB/docker.log")" "pg_restore --no-owner"
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user enable --now $ITEM_UNIT"
+    assert_eq "$(tail -1 <<<"$out")" "ITEM-APP started"
+    assert_file "$P/itm-$ITEM_NAME-prerestore.dump"
+    assert_file "$P/itm-$ITEM_NAME-prerestore.meta"
+    assert_eq "$(sed -n 's/^source-address=//p' "$P/itm-$ITEM_NAME-prerestore.meta")" "itm:$ITEM_NAME"
+    # the slot's name is a legal snapshot name
+    expect_ok run_item_cli "$ITEM_NAME" snapshot drop "itm-$ITEM_NAME-prerestore"
+    assert_no_file "$P/itm-$ITEM_NAME-prerestore.dump"
+    finished
+}
+
+# ---------------------------------------------------------------------------
 # Quiescence (via staging update's barrier)
 # ---------------------------------------------------------------------------
 
@@ -3286,6 +4006,7 @@ test_site_production_only_boundary() {
                  "snapshot sweep-orphans stg:books" \
                  "repl books" \
                  "db books" "psql books" "demo start x" "e-demo start x" \
+                 "item start x" \
                  "profile list" "profile expose books"; do
         : > "$STUB/kubectl.log"; : > "$STUB/sudo.log"; : > "$STUB/npm.log"
         out=$(run_prod2 $shape 2>&1); st=$?
@@ -5011,6 +5732,16 @@ main() {
     t routing_named_repl_db_psql_run_no_npm
     t routing_active_profile_repl_refusal_mutates_nothing
     t routing_wrong_hosts_fail_before_mutation
+
+    t item_ports_profile_create_skips_item_ports
+    t item_create_allocates_and_writes_once
+    t item_start_creates_then_enables_once
+    t item_stop_disables_and_downs_both_projects
+    t item_serve_hands_ros_the_contract
+    t item_status_model_and_restart
+    t item_clone_is_detected_by_three_signals
+    t item_clone_dev_verbs_use_the_item
+    t item_snapshot_itm_address
 
     t quiesce_failed_reload_aborts
     t quiesce_absent_profile_and_stopped_unit

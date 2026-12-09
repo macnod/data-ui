@@ -8,7 +8,7 @@ For the surrounding machinery — environments, HAProxy, TLS — see [deployment
 
 ## `data-ui`
 
-Commands may be run from any directory. Each verb runs from the invoking script's own canonical checkout (the parent of `scripts/`), so caller cwd never selects another checkout's SQL, models, or ASDF system; the routine staging verbs (`profile`, `e-demo`, `demo`, named `repl`/`db`/`psql`, `staging activate-modelbank` / `modelbank-orphans` / `modelbank-running`, and snapshot verbs with a `stg:` address) route to the staging checkout at `$STAGING_CHECKOUT` automatically and never fetch — if no staging clone exists yet they tell you to run `scripts/data-ui staging update` first. `tests`, `debug`, `compile`, `docs`, and `field` never route; snapshot `dev:` and `prd:` addresses stay on the invoking script.
+Commands may be run from any directory. Each verb runs from the invoking script's own canonical checkout (the parent of `scripts/`), so caller cwd never selects another checkout's SQL, models, or ASDF system; the routine staging verbs (`profile`, `e-demo`, `demo`, named `repl`/`db`/`psql`, `staging activate-modelbank` / `modelbank-orphans` / `modelbank-running`, and snapshot verbs with a `stg:` address) route to the staging checkout at `$STAGING_CHECKOUT` automatically and never fetch — if no staging clone exists yet they tell you to run `scripts/data-ui staging update` first. `tests`, `debug`, and `field` never route; snapshot `dev:` and `prd:` addresses stay on the invoking script. The `item` verbs never route either: they are the launcher of the clone they run from, and the same six dev verbs behave differently inside an item's clone (see [Item environments](#item-environments)).
 
 ### Synopsis
 
@@ -18,13 +18,15 @@ Commands may be run from any directory. Each verb runs from the invoking script'
 
 #### `repl`
 
-Starts a Common Lisp REPL (via Roswell) with the Data UI system loaded and initialized. Starts a PostgreSQL container, initializes the database, builds the frontend, and starts a Swank server.
+Starts a Common Lisp REPL (via Roswell) with the Data UI system loaded and initialized. Starts a PostgreSQL container, initializes the database, builds the frontend (unnamed `repl` only), and starts a Swank server.
 
 Without `[profile]`, uses built-in dev defaults (HTTP 8081, Swank 4010, DB 5444) and does not create a profile.
 
 With `[profile]`, loads `/data/data-ui/profiles/<profile>/profile.env` (complete partition) and auto `set-model` when `MODEL_NAME` is set.
 
 Connect to the REPL from Emacs using `M-x slime-connect` (or your preferred Slime client) on the reported Swank port. When you exit the REPL, the database container **and its volume** are removed automatically: the next `repl` starts from an empty database, so the schema always matches the code just loaded. Development data survives only in snapshots. A session that is killed instead of exiting leaves the container running; `stop-repl-db` removes it.
+
+In an item's clone (see [Item environments](#item-environments)) `repl` refuses: that image belongs to the item's unit, and a second image on the dev defaults would take 5444, 4010 and 8081 with the clone's code whenever the dev REPL is down. The message names the unit, the app's URL, its Swank port and `psql`; the exit is non-zero, so no caller mistakes it for a started REPL.
 
 **Examples:**
 
@@ -37,6 +39,8 @@ Starts the PostgreSQL database container, initializes it, and opens an interacti
 
 Without `[profile]`, uses the same built-in dev defaults as `repl` and does not create a profile. With `[profile]`, uses that profile's database settings. On exit the container is removed with `--volumes`: the dev database is throwaway (wiped), while a profile's `pgdata/` is bind-mounted and never touched by `--volumes`.
 
+In an item's clone `db` refuses, like `repl`: the item's databases are its unit's, and SQL reaches them through `psql`.
+
 **Examples:**
 
     scripts/data-ui db
@@ -48,10 +52,13 @@ Connects to the REPL database via `psql` without starting or stopping the contai
 
 Without `[profile]`, uses built-in dev defaults. With `[profile]`, loads that profile and connects to its database.
 
+In an item's clone, with no profile, `psql` connects to the item's app database, and `psql --test` to the item's test database (up from a test run to the next run, `stop` or `item stop`). Arguments that begin with `-` go to `psql` itself, so `scripts/data-ui psql -c 'select 1'` and `scripts/data-ui psql -f file.sql` run without a terminal, and SQL piped on stdin works too; none of these route to the staging checkout.
+
 **Examples:**
 
     scripts/data-ui psql
     scripts/data-ui psql modelbank
+    scripts/data-ui psql --test -c 'select count(*) from users'
 
 #### `profile`
 
@@ -73,7 +80,7 @@ Subcommands:
 Behavior:
 
 - Fails if the profile already exists (no `--force`; use `profile delete` first)
-- Allocates free HTTP / Swank / DB ports, skipping reserved ports (unnamed repl, tests, deploy compile), ports claimed by other profiles' `profile.env` files, and live listeners
+- Allocates free HTTP / Swank / DB ports, skipping reserved ports (unnamed repl, tests, deploy compile), ports claimed by other profiles' `profile.env` files, ports claimed by item environments' `run/profile.env` files under `DATA_UI_DRIVER_ROOT`, and live listeners
 - Generates fresh secrets and prints the admin password on stdout
 - Writes `profile.env` (mode 600) with absolute paths; hyphens in the profile name become underscores in `DB_NAME` / `DB_USER` (the container name stays hyphenated)
 - Does not start Postgres or the REPL
@@ -144,11 +151,44 @@ The Mel's-app workflow shape: `install-model` (dev checkout) → `profile create
 
     scripts/data-ui profile install-model mel-01
 
+#### `item`
+
+    scripts/data-ui item create [item]
+    scripts/data-ui item start [item] [--from <snapshot>]
+    scripts/data-ui item stop [item]
+    scripts/data-ui item restart [item]
+    scripts/data-ui item status [item]
+    scripts/data-ui item model <model> [item]
+    scripts/data-ui item serve
+
+The running app of a backlog item's own (see [Item environments](#item-environments)). Each item's clone under `/data/driver/` gets an SBCL image with Swank, an app database in the folder's `pgdata/`, and a test database of its own, so planning and implementing runs never touch the development ports (database 5444, Swank 4010, HTTP 8081, test database 5445). The item is a folder path (`/data/driver/<agent-config>/<item-slug>`) or its short name `<agent-config>_<item-slug>`; inside the item's clone it is omitted. `item` never routes to the staging checkout, and a production-only site (prod-2) refuses it.
+
+Behavior:
+
+- `create` gives an existing item folder its environment and starts nothing: six ports (the app's HTTP, Swank and database ports from 8183, 4112 and 5547 — a hundred above the profiles' bases — and the test identity's, the next free port of each), generated database and JWT secrets, `run/profile.env` (mode 600), and the `pgdata/`, `pgdata-test/`, `run/files` and `run/temp` directories (the two `pgdata*` mode 700). It refuses when the settings file stands: the ports and the secrets are the item's until the folder goes. A unit and two containers left behind by a hand-deleted folder of the same name are cleared first. The admin password is development's, `admin-password-1`, for every item: one login, loopback only.
+- `start` enables and starts the user unit `dataui-item@<name>`, making the environment first when the folder has none (so a folder that never got one receives it at the planning driver's next wake) and clearing a failed unit first. Nothing happens when the app already runs. Its last line is `ITEM-APP started` or `ITEM-APP running`, the marker the planning driver reads. The app then stays up — systemd restarts it — until `item stop`, including while an implementation waits for review.
+- `start --from <snapshot>` restores a snapshot into the item's database first, with the app down (`itm:<name>` is the address), then starts the unit: a fresh process, which self-heals. It is refused while the app runs (`item stop` first), and the restore refuses a model mismatch like any other. A restore that is refused or fails leaves the item as it was: the database the attempt brought up goes back down, and nothing starts.
+- `stop` disables the unit — nothing restarts it, and a deleted folder leaves no enablement behind — and removes both database projects: the test one with its volume, the app's without, its data staying in `pgdata/`. It waits up to `ITEM_STOP_WAIT` seconds (default 120) for the two containers to go, and exits non-zero when the unit is still active or a container remains. Idempotent.
+- `restart` restarts the unit on the clone's code and `MODEL_NAME` as they stand now: no new ports, no rebuild.
+- `status` prints `KEY=value` lines — `UNIT`, `STATE` (`running`, `starting` while the unit is up and the app not yet answering, or the unit's own state), `HTTP_PORT`, `SWANK_PORT`, `DB_PORT`, `TEST_DB_PORT`, `URL`, `MODEL`, `LOG` — and no secret. It exits 0 only once the app's HTTP port listens, which is what a run waits on: a cold first start compiles the system and builds the frontend before it answers.
+- `model <model>` sets the model the app loads at its next start, rewriting `MODEL_NAME` in place (the file keeps its mode). The model must exist in the item's clone (`models/<model>.lisp` or `models/local/<model>.lisp`). A running app is restarted. A live `(set-model …)` in the image does not touch the file, so a restart reloads the file's model: `item model` is the path that persists.
+- `serve` is the unit's own process (`ops/item-run`, in the driver repository, runs it): it loads the settings, brings the app database up, applies the init SQL, builds the frontend when `web/dist` is missing (`npm ci && npm run build`; a failed build is a warning, retried at the next start), and execs the Lisp image on `(main)`.
+
+The app answers at `http://127.0.0.1:<HTTP_PORT>` — loopback only: no HAProxy, no hostname, no TLS — with the frontend at `/`. Its log is journald's: `journalctl --user -u dataui-item@<name> -f`. Swank listens on the item's `SWANK_PORT`, so a Slime client attaches to the app as a passenger, as it does to a profile's.
+
+**Examples:**
+
+    scripts/data-ui item status
+    scripts/data-ui item start simple-plan-sg_fix-eq
+    scripts/data-ui item model books
+
 #### `tests`
 
 Runs the full FiveAM test suite against a dedicated test database. Output is suppressed except for test results. The database container is started and stopped automatically.
 
 - **Database port:** 5445 (separate from the REPL database)
+
+In an item's clone the same command runs on the item's own test database instead: a fresh one each run (its `pgdata-test/` is wiped first), left up afterwards for `psql --test`. Nothing it writes lands in the clone — the init SQL and the log go under `run/`. Without the item's settings file it refuses and names `item start`; it never falls back to 5445.
 
 **Example:**
 
@@ -156,31 +196,15 @@ Runs the full FiveAM test suite against a dedicated test database. Output is sup
 
 #### `debug`
 
-Same as `tests` but with full output from PostgreSQL and Docker Compose visible. Useful for diagnosing failures.
+Same as `tests` but with full output from PostgreSQL and Docker Compose visible. Useful for diagnosing failures. In an item's clone it too runs on the item's own test database.
 
 **Example:**
 
     scripts/data-ui debug
 
-#### `compile`
-
-Compiles the system (loads `:rbac` and the Data UI test file) without starting a database or running tests. Verifies that the code loads cleanly.
-
-**Example:**
-
-    scripts/data-ui compile
-
-#### `docs`
-
-Generates `README.md` from the RBAC source using `rbac:generate-readme`. Does not require a database.
-
-**Example:**
-
-    scripts/data-ui docs
-
 #### `stop`
 
-Stops and removes the test database container (including volumes). Normally not necessary — the `repl` and `tests` commands clean up after themselves.
+Stops and removes the test database container (including volumes). Normally not necessary — the `repl` and `tests` commands clean up after themselves. In an item's clone, where `tests` leaves the database up on purpose, `stop` is what removes the item's test database.
 
 **Example:**
 
@@ -190,7 +214,7 @@ Stops and removes the test database container (including volumes). Normally not 
 
 Stops and removes the dev REPL database container **and its volume** — the throwaway 5444 database that `repl` uses without a profile. Use it when a `repl` session died without cleaning up and the next `repl` fails with "port 5444 is already in use": `repl` removes its database only after its Lisp process exits, so a session killed together with its Emacs never gets there and the container keeps running. Deliberately manual — an orphaned database keeps its data until this verb runs, so snapshot it first if you want it. The REPL is down, so the save needs `FORCE=1`: `FORCE=1 scripts/data-ui snapshot save <name> dev:<model>`.
 
-Takes no argument: a named REPL shares its profile's database with the app's systemd unit and is never touched. Exits 0 when there is nothing to remove.
+Takes no argument: a named REPL shares its profile's database with the app's systemd unit and is never touched. Exits 0 when there is nothing to remove. In an item's clone it refuses: it names the development database, which an item's clone never touches (`stop` there removes the item's test database).
 
 **Example:**
 
@@ -294,20 +318,22 @@ Subcommands:
 
 - `dev:<model>` — the built-in dev environment (the 5444 REPL), asserting the loaded model: `dev:books` requires `models/books.lisp` or `models/local/books.lisp` (set-model's order) and confirms the live model via `/api/info` when reachable
 - `stg:<profile>` — a host profile: `stg:books` resolves `/data/data-ui/profiles/books/profile.env`; model identity is its `MODEL_NAME` (the colon-tail is a PROFILE name, not a model name: `stg:mybooks` may run `MODEL_NAME=todos`)
+- `itm:<item>` — a backlog item's own app database, an [item environment](#item-environments): `itm:simple-plan-sg_fix-eq` resolves `/data/driver/simple-plan-sg/fix-eq/run/profile.env` (the tail is the item's short name, `<agent-config>_<item-slug>`); model identity is its `MODEL_NAME`. Stays on the invoking script like `dev:`, and since the item's compose file is recorded absolutely, any checkout's script can address it. The supported restore is `item start --from <snapshot>`, with the app down
 - `prd:<instance>` — a k3d production deploy: `prd:todos` resolves from the live cluster (namespace `dataui-<name>`, its Secret, the files PV). The tail IS the model name. Must run on the deploy host (`$DEPLOY_HOST`), from a checkout (the verb `cd`s there like the demo verbs — it shells out to `lisp/deployment.lisp` for best-effort model-version reads). There is no ssh re-exec: snapshots read cluster truth and host files that only exist on the deploy host.
 
-Qualifiers are case-sensitive and resolved through a three-arm registry (`dev`, `stg`, `prd`). Snapshot names share the profile charset (`^[A-Za-z0-9][A-Za-z0-9_-]*$`, colon illegal) — an address-shaped name (`snapshot save stg:books stg:books`) is a parse error, not a minted file.
+Qualifiers are case-sensitive and resolved through a four-arm registry (`dev`, `stg`, `itm`, `prd`). Snapshot names share the profile charset (`^[A-Za-z0-9][A-Za-z0-9_-]*$`, colon illegal) — an address-shaped name (`snapshot save stg:books stg:books`) is a parse error, not a minted file. Inside an item's clone a `dev:` address is refused: it names the development database, which an item's clone never touches.
 
-Snapshots live in the shared pool `/data/data-ui/snapshots/` (the `DATA_UI_STATE` root; see [Host profiles](#host-profiles)). Dump and restore run inside the PostgreSQL server container (`compose exec` for `dev:` / `stg:`, `kubectl exec -i` into the postgres Deployment for `prd:`), so the client tools always match the server version.
+Snapshots live in the shared pool `/data/data-ui/snapshots/` (the `DATA_UI_STATE` root; see [Host profiles](#host-profiles)). Dump and restore run inside the PostgreSQL server container (`compose exec` for `dev:` / `stg:` / `itm:`, `kubectl exec -i` into the postgres Deployment for `prd:`), so the client tools always match the server version.
 
 **The .meta manifest:** `save` writes `<name>.meta` beside the pair — key=value lines (model, source-address, timestamp; model-version best-effort via the model file). Nothing in `.meta` comes from `/api/info`. `restore` refuses a model mismatch (`.meta.model` vs the destination address's model — never FORCE-able) and warns when both sides carry a model version and they differ. A missing `.meta` (old snapshots) warns — provenance unknown — then proceeds.
 
-**Password re-stamping:** auth rows travel with the dump; the destination's `ADMIN_PASSWORD` does not. After a successful `pg_restore`, restore unconditionally re-stamps the destination's own admin password hash (`UPDATE users SET password_hash = ... WHERE user_name = 'admin'`, the hash computed exactly as rbac's `a:password-hash` does it). The working admin password after any restore is therefore the destination's own: the static `admin-password-1` for `dev:`, the `ADMIN_PASSWORD` line in `profile.env` for `stg:`, the cluster Secret's `admin-password` key for `prd:`. Cross-environment restores still print a NOTICE (auth rows otherwise traveled; log in again — sessions break because the user table was swapped, and the dest `JWT_SECRET` is unchanged). A snapshot carrying a foreign admin hash — the historical residue of cross-env auditions — is neutralized by the next restore into any environment.
+**Password re-stamping:** auth rows travel with the dump; the destination's `ADMIN_PASSWORD` does not. After a successful `pg_restore`, restore unconditionally re-stamps the destination's own admin password hash (`UPDATE users SET password_hash = ... WHERE user_name = 'admin'`, the hash computed exactly as rbac's `a:password-hash` does it). The working admin password after any restore is therefore the destination's own: the static `admin-password-1` for `dev:`, the `ADMIN_PASSWORD` line in `profile.env` for `stg:` and for `itm:` (an item's is development's value), the cluster Secret's `admin-password` key for `prd:`. Cross-environment restores still print a NOTICE (auth rows otherwise traveled; log in again — sessions break because the user table was swapped, and the dest `JWT_SECRET` is unchanged). A snapshot carrying a foreign admin hash — the historical residue of cross-env auditions — is neutralized by the next restore into any environment.
 
 **Unreachable `/api/info`:** a login 401 is never "app down" (it is the expected residue of a cross-env restore) and can never be the source of identity. Policy splits by verb:
 
 - `save` + unreachable `dev:` refuses (start the dev REPL first) unless `FORCE=1`
 - `save` + unreachable `stg:` skips the confirm quietly (identity is `profile.env`, already checked)
+- `save` + unreachable `itm:` proceeds with no note (identity is the item's `run/profile.env`, already checked)
 - `save` + unreachable `prd:` skips the confirm quietly (identity is the namespace + Secret, already checked)
 - `restore` + unreachable (either qualifier) skips the confirm — the app down is the natural restore shape (the nightly reset and the stop verb's p-last refresh both depend on this branch); under `prd:` the confirm is skipped outright — before the scale-to-0 it could only refuse on stale live-app state (the one thing the restore replaces), after it the app is down by design
 
@@ -317,13 +343,13 @@ Snapshots live in the shared pool `/data/data-ui/snapshots/` (the `DATA_UI_STATE
 
 Restore swaps, never deletes-then-untars: extract to staging, move the old tree aside as `files.pre-restore-<timestamp>`, move the fresh one in, and delete the old copy only after the swap succeeds. An unreadable or wrong-layout tar dies with the database restored and the files left untouched. If the swap itself is interrupted between the two `mv`s, the `.pre-restore-` copy (timestamped, beside `DOCUMENT_ROOT`) recovers the previous tree by a manual `mv`. `FS_TEMP_DIRECTORY` (two-phase upload staging) is a sibling of `files/`, so staging garbage is deliberately not captured.
 
-**How restore works:** before touching anything, the restore checks the `.meta` model against the destination address, validates the snapshot as a readable archive (`pg_restore -l`), and stages a safety dump (plus the current files tree) to temp names. It then drops the entire `public` schema (tables, functions, triggers, sequences), recreates it, and loads the dump with `--single-transaction`, so a mid-restore failure leaves the schema as it was. If the restore fails, the script rolls back from the staged dump. On success the staged triple rotates onto the `<dest>-prerestore` slot (keyed on the destination address, colon → dash: `stg-books-prerestore`, `dev-books-prerestore`, `prd-books-prerestore`) — the pre-restore state is kept findable, the slot carries its own `.meta`, and it is overwritten by the next restore. On modelbank, that slot may be the only copy of the grungy state being destroyed, so copy it aside first when it matters. `save` stages the triple and moves it onto the slot names only when dump + `.meta` succeeded (a new dump beside a stale tar is a mixed state). Both commands require the destination's PostgreSQL to be running (`scripts/data-ui db` or `repl` for `dev:`, `e-demo start` / `demo start` for `stg:`, the postgres Deployment being Ready for `prd:`).
+**How restore works:** before touching anything, the restore checks the `.meta` model against the destination address, validates the snapshot as a readable archive (`pg_restore -l`), and stages a safety dump (plus the current files tree) to temp names. It then drops the entire `public` schema (tables, functions, triggers, sequences), recreates it, and loads the dump with `--single-transaction`, so a mid-restore failure leaves the schema as it was. If the restore fails, the script rolls back from the staged dump. On success the staged triple rotates onto the `<dest>-prerestore` slot (keyed on the destination address, colon → dash: `stg-books-prerestore`, `dev-books-prerestore`, `prd-books-prerestore`) — the pre-restore state is kept findable, the slot carries its own `.meta`, and it is overwritten by the next restore. On modelbank, that slot may be the only copy of the grungy state being destroyed, so copy it aside first when it matters. `save` stages the triple and moves it onto the slot names only when dump + `.meta` succeeded (a new dump beside a stale tar is a mixed state). Both commands require the destination's PostgreSQL to be running (`scripts/data-ui db` or `repl` for `dev:`, `e-demo start` / `demo start` for `stg:`, `item start` for `itm:`, the postgres Deployment being Ready for `prd:`).
 
 **The post-restore orphan sweep:** after the success line (on `prd:`, after the revive — the app is serving), every restore automatically sweeps orphaned `resources` rows: the row-resourced table set derives from the database's FK graph (filtered to id-column FKs, so `resource_roles` never counts; never hardcoded — every model derives its own set), a report prints per table (res / rows / orphans / roleless-by-id / rows-without-resource, plus prefixes of dropped types as inert, unswept), and the sweep proceeds only when the by-id set is complete and roled everywhere (the manual recipe's SAFE TO SWEEP verdict, enforced in code). SAFE + orphans → one prefix-scoped DELETE (role links cascade), post-verify, exit 0. NOT SAFE → nothing deleted, the restore itself completed (the database is the dump, the app is up), exit 1 with a healing pointer: re-stamp or mint by id, never through the name-based rbac API; then re-run `snapshot sweep-orphans <dst-address>`. A source slot that will be restored again (a golden) must be healed and re-taken, or every later restore of it refuses again. No backup artifacts: the rollback is the snapshot itself (re-restore re-imports the orphans and the sweep converges — idempotent). Unsafe is never FORCE-able, like a model mismatch. The verdict rides the restore's exit status only — it never changes the restore's outcome or the app's availability. The one non-fatal caller is a `rebirth --fresh-data` recovery sequence: every restore but the last of the printed set warns instead of exiting 1 (an earlier verdict must not stop the sequence before fresher data lands); the last one is fatal exactly as a standalone restore's is. Hand-run runbook sequences are always fatal — never generalize "earlier restores only warn" beyond the rebirth loop.
 
 **`prd:` restore downtime (ratified):** a `prd:` destination is deliberately stricter. Every check that can fail (model match, archive TOC, postgres reachable) runs *before* any scale, so a typo or corrupt archive dies with prod still up. Only then does the restore scale the app Deployment to 0 and wait until the pod is actually gone (the files PVC is RWO; a Terminating pod still holds the mount). The safety dump, schema drop, restore, files swap, and admin re-stamp all happen with the app down; the coda scales back to 1, waits for Ready, and requires HTTP 200 on `/health` via the loopback hop (any other answer is failure and names the prerestore slot). Never a live-app restore — prod downtime beats it while there are no transactions. An EXIT trap bounds the availability window: if the process is killed between the scale-to-0 and the revive, it restores any mid-swap files tree, scales the app back to 1, and prints an honest statement — which of the prerestore-slot-needed / drop-not-started / database-restored states holds. `kill -9` is the exception no trap covers: the app stays at 0 and the manual revive is `kubectl -n dataui-<name> scale deploy/dataui-<name> --replicas=1`.
 
-**Named slots:** slots key on the destination address — `stg-<p>-golden` (deliberate: nightly reset source for e-demos, manual grungy-day restore on modelbank), `stg-<p>-last` (automatic, refreshed by the stop verb: the state at the last deliberate pause), `stg-<p>-prerestore` / `dev-<model>-prerestore` / `prd-<name>-prerestore` (automatic, rotated by restore; dev and prd have no golden/last — no nightly reset, no stop verb rewrites their history). Nothing accumulates; the dated `pre-restore-*` branch is retired. Hand-named snapshots are deliberate history. Reserved names (runbook note): a hand-run `save` naming a slot overwrites it; a hand-run `drop` of a slot silently kills the nightly's golden (or the demo class's last) — no confirmation exists; and the pool is flat, not per-address — `save books-1 stg:books` then `save books-1 dev:books` overwrites the first.
+**Named slots:** slots key on the destination address — `stg-<p>-golden` (deliberate: nightly reset source for e-demos, manual grungy-day restore on modelbank), `stg-<p>-last` (automatic, refreshed by the stop verb: the state at the last deliberate pause), `stg-<p>-prerestore` / `dev-<model>-prerestore` / `itm-<item>-prerestore` / `prd-<name>-prerestore` (automatic, rotated by restore; dev, itm and prd have no golden/last — no nightly reset, no stop verb rewrites their history). Nothing accumulates; the dated `pre-restore-*` branch is retired. Hand-named snapshots are deliberate history. Reserved names (runbook note): a hand-run `save` naming a slot overwrites it; a hand-run `drop` of a slot silently kills the nightly's golden (or the demo class's last) — no confirmation exists; and the pool is flat, not per-address — `save books-1 stg:books` then `save books-1 dev:books` overwrites the first.
 
 **Typical workflows:**
 
@@ -418,6 +444,50 @@ Postgres data for a named profile lives in the bind-mounted `<profile>/pgdata/` 
 
 Demo profiles run as systemd units (`ops/dataui@.service` + `/usr/local/lib/data-ui/profile-run.sh`), started with the lifecycle verbs — `e-demo start/stop/reset <p>` (nightly-reset class) and `demo start/stop/reset <p>` (no-reset class). `reset` is the nightly golden reset on demand: no args (e-demo only) runs the enabled set through `dataui-reset.service`; explicit profiles (either verb) run the grungy-day restore, any class. Ops installation belongs to `staging update` alone: `reset` never reinstalls `ops/petting-zoo-reset.sh`, and explicit-name resets keep running the installed `/usr/local/lib/data-ui/` copy unchanged — the 04:10 timer runs the installed copy, not the checkout's. `repl` is a development verb for the throwaway 5444 database; there is no REPL path into a demo profile — Slime attaches as a passenger to the unit's swank port.
 
+### Item environments
+
+A host profile runs a *model* from the staging checkout. An **item environment** runs a *checkout*: each backlog item the planning driver works on has a clone of its own, and that clone gets a running app of its own. Item clones are the fourth kind of source checkout ([deployment.md](deployment.md#source-environments-four-checkouts)); the driver (`~/r/backlog-driver`) makes and deletes them, never a hand.
+
+```
+/data/driver/{agent-config}/{item-slug}/
+  repo/          the item's clone of private/master, on master
+  run/           profile.env, files/, temp/, test.log, init.sql, and the driver's item.json
+  pgdata/        the app database (a bind mount, mode 700)
+  pgdata-test/   the test database (a bind mount, mode 700; wiped at the start of every test run)
+```
+
+This layout stands under `DATA_UI_DRIVER_ROOT` (default `/data/driver`). An item's short name is `<agent-config>_<item-slug>`, taken from its folder path.
+
+`run/profile.env` is written once, by `item create`. It borrows a profile's vocabulary and its file name — the snapshot code's messages name `profile.env` — but it is not a profile: nothing under `/data/data-ui/profiles/` is read or written on its behalf, and `profile list` does not show it. Keys:
+
+- `HTTP_PORT`, `SWANK_PORT`, `SWANK_INTERFACE`, `DB_PORT`; `TEST_HTTP_PORT`, `TEST_SWANK_PORT`, `TEST_DB_PORT`
+- `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `HTTP_HOST`
+- `DB_CONTAINER`, `DB_SERVICE`, `DB_DOCKER_COMPOSE` (absolute — the clone's `ops/pg-profile.yaml` — so any checkout's script can act on it), `PGDATA_DIR`, `PG_UID`, `PG_GID`
+- `TEST_DB_CONTAINER`, `TEST_PGDATA_DIR`
+- `ADMIN_PASSWORD`, `JWT_SECRET`
+- `DOCUMENT_ROOT`, `FS_TEMP_DIRECTORY` (under `run/`, outside the clone, so nothing a run writes lands in the working tree)
+- `MODEL_NAME`, `WEB_DIRECTORY`, `LOG_SEVERITY` (`INFO`), `RUN_TESTS`, `PUBLIC_ORIGIN`
+- `ITEM_NAME`, `ITEM_DIR`
+
+There is no `LOG_FILE` (journald owns the log), no `PROTECTED_USERS` and no `DEMO_CLASS`. A file missing a required key is refused loudly, never made up. It holds secrets and is mode 600; no log line and no launched run's environment carries one. `LOG_SEVERITY=INFO` is written as a profile's is, but it filters nothing today: the image reads it at load into `*log-severity-threshold*` and the log sink `init` makes takes no threshold (`lisp/startup.lisp`), so an item's journal carries debug lines, as a profile's does.
+
+Six ports per item, claimed from `item create` until the folder goes, running or not. The allocator is one union: `collect_taken_ports` reads every item's `run/profile.env`, so `profile create` can never take a stopped item's port, and `item create` reads the profiles' files and the live listeners in return. The app draws from 8183 (HTTP), 4112 (Swank) and 5547 (database) — a hundred above the profiles' bases — and the test identity takes the next free port of each sequence.
+
+The unit is `dataui-item@.service`, a systemd *user* unit. Its template and its `ExecStart` shim (`ops/item-run`: it enters the item's clone and execs the clone's own `scripts/data-ui item serve`) live in the driver repository, linked into `~/.config/systemd/user/` by that repository's `ops/install.sh`. Nothing is installed by `staging update`, and no sudo is involved. Both databases — the app's and the test identity's — run on `ops/pg-profile.yaml`: loopback only, as the unit user, on a mode-700 bind mount. The test database's container and compose project are `pg-data-ui-item-test-<name>`.
+
+What you type, in the item's clone:
+
+    scripts/data-ui item status                     # ports, state, URL; exit 0 once the app answers
+    scripts/data-ui psql -c 'select 1'              # the app database
+    scripts/data-ui tests                           # the suite, on the item's own test database
+    scripts/data-ui psql --test -c 'select 1'       # the test database the run left up
+    scripts/data-ui item model books                # another model at the next start
+    scripts/data-ui item restart
+
+In an item's clone, `repl`, `db`, `stop-repl-db` and `dev:` snapshot addresses refuse: each names the development environment, which an item's clone never touches. A profile named as an argument (`psql books`, `repl books`) still routes to the staging checkout, as from any other checkout.
+
+The driver starts an item's app before each run and stops it before it deletes the folder. By hand, `driver env ensure "<title>"` makes the folder, starts the app and prints its URL, and `driver status` lists each folder's URL.
+
 ### Environment Variables
 
 The script reads several environment variables with hardcoded defaults. Override them by exporting before invocation. The deploy subset is also tabulated in [deployment.md](deployment.md#deploying-from-another-machine).
@@ -442,6 +512,8 @@ The script reads several environment variables with hardcoded defaults. Override
 - `DEPLOY_CHECKOUT` (default: `/data/data-ui/repos/production`)
 - `DEPLOY_STATE_DIR` (default: `/data/data-ui/deploy/`)
 - `DATA_UI_STATE` (default: `/data/data-ui`; the root for profiles, snapshots, deploy state, and the site marker)
+- `DATA_UI_DRIVER_ROOT` (default: `/data/driver`; the root of the item environments' folders, `/data/driver/{agent-config}/{item-slug}/`. The profile port allocator reads every item's `run/profile.env` under it, so the two never take each other's ports)
+- `ITEM_STOP_WAIT` (default: `120`; how many seconds `item stop` waits for the item's two database containers to go before it exits non-zero)
 - `K3D_CLUSTER` (default: `evo-x2`; site default on prod-2: `prod-2`)
 - `IMAGE_REGISTRY` (unset on evo-x2; prod-2's site default is the ECR registry — arms the registry cache path)
 - `REBUILD` (set to `1` to skip the registry probe, build, and push over the same content tag)

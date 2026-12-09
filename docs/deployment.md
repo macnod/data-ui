@@ -7,7 +7,7 @@ This document explains everything about how Data UI deployment works: the big pi
 ## Table of Contents
 
 - [The Big Picture](#the-big-picture)
-- [Source Environments: Three Checkouts](#source-environments-three-checkouts)
+- [Source Environments: Four Checkouts](#source-environments-four-checkouts)
 - [Quick Start](#quick-start)
 - [What `deploy` Actually Does, Step by Step](#what-deploy-actually-does-step-by-step)
 - [Selection, Locks, and Rollback](#selection-locks-and-rollback)
@@ -46,13 +46,14 @@ The deploy pipeline reads those five keys and derives *everything* from them: th
 
 The target environment is deliberately modest: a single machine (the "deploy host") running a [k3d](https://k3d.io) cluster (k3s in Docker), with HAProxy in front terminating TLS. No cloud bill, no managed Kubernetes, no Helm charts. One box, one command. There are now **two production sites** on that shape — evo-x2 at home and prod-2 on EC2 (see [Two Production Sites](#two-production-sites)) — but each site is still one box, and staging, demos, and Model Bank live only on evo-x2.
 
-## Source Environments: Three Checkouts
+## Source Environments: Four Checkouts
 
-There are exactly three source checkouts, and only the first is ever dirty:
+There are four kinds of source checkout. The development checkout may be dirty at any time, and an item clone holds an implementer's uncommitted work until Donnie reviews and commits it; the two deployment clones are never dirty when a build reads them:
 
 - **Development** — `~/common-lisp/data-ui`, wherever you are hacking. It may be dirty, detached, or on a feature branch; none of that ever reaches production, because no production build reads it.
 - **Staging** — an independent clone at `/data/data-ui/repos/staging`. Host profiles (`dataui@*` units) load their Lisp, models, and `scripts/data-ui` from here. It is updated only by `scripts/data-ui staging update` (default `private/master`), which also builds its frontend and installs the host ops files.
 - **Production** — an independent clone at `/data/data-ui/repos/production`. Every `deploy` and `delete` runs *this* checkout's script, after fetching and fast-forwarding it to `public/master` (or to `--from REMOTE/BRANCH`). Canonical remotes: `public` = `git@github.com:macnod/data-ui.git`, `private` = `git@github.com:macnod/data-ui-private.git`.
+- **Item clones** — one per backlog item the planning driver works on, at `/data/driver/{agent-config}/{item-slug}/repo`. Each is a clone of `private/master` on `master`, made by the driver (`~/r/backlog-driver`) and never pulled by it. Each runs an app of its own — the item's image, database and ports, under a user unit — so planning and implementing runs leave the development environment alone ([cli.md](cli.md#item-environments)). Not a deploy source: no `deploy`, no `staging update` and no `dataui@` unit reads it. It sits outside `~/common-lisp` like the deployment clones (the ASDF load contract pins each item's image to its own clone), with its state beside it rather than under `/data/data-ui`: `pgdata/`, `pgdata-test/` and `run/`. The driver deletes it at `60 Done`, behind its git guards.
 
 Neither deployment clone lives beneath `~/common-lisp` (ASDF's default source-registry search tree), and neither is a worktree, a copy of a `.git`, or a second `.asd` — each is a real clone. `/data/data-ui` otherwise holds *runtime state* (profiles, databases, uploaded files, snapshots, credentials, exposure configuration, deploy state); the only source code under it is these two clones. Selection keeps one local branch per upstream (`deploy/REMOTE/BRANCH`), so switching sources switches branches and never resets one branch across unrelated histories.
 
@@ -100,7 +101,7 @@ The one command above assumes the code is already at `public/master` and an empt
 
     DEPLOY_CHECKOUT=/some/other/clone scripts/data-ui deploy todos
 
-The deploy fetches that clone, fast-forwards it to `public/master` (or exactly `--from REMOTE/BRANCH`), refuses a dirty tree, and re-executes the clone's own `scripts/data-ui` there for the actual build. Full story: [Source Environments](#source-environments-three-checkouts).
+The deploy fetches that clone, fast-forwards it to `public/master` (or exactly `--from REMOTE/BRANCH`), refuses a dirty tree, and re-executes the clone's own `scripts/data-ui` there for the actual build. Full story: [Source Environments](#source-environments-four-checkouts).
 
 The Model Bank **Deploy button** is the same pipeline with one difference: the model. The button's action hook (`:deploy-model`) shells out to `scripts/data-ui deploy` — the production clone is selected, fast-forwarded, and built exactly as above — but the model the user typed into the form is handed over as `MODEL_FILE` (a unique file under `models/local/deploy-incoming/`). The engine still comes entirely from the selected revision; the typed model rides into the build context as `models/local/<name>.lisp` and is never committed — it is promoted to a stable copy in the production clone only after the deploy's health gates (see [VIP Deploys](#vip-deploys-handoff-promotion-recovery)).
 
@@ -140,7 +141,7 @@ Same verbs with `demo` in place of `e-demo`, same machinery — the only differe
 
 ## What `deploy` Actually Does, Step by Step
 
-`scripts/data-ui deploy` runs the following phases, in order. Each phase is a shell function in `scripts/data-ui`, so the script is the authoritative reference; this is the guided tour. (Phase 0, before all of these: the outer arm selects the production checkout and re-executes its script — see [Source Environments](#source-environments-three-checkouts); what follows is the inner, production-side body.)
+`scripts/data-ui deploy` runs the following phases, in order. Each phase is a shell function in `scripts/data-ui`, so the script is the authoritative reference; this is the guided tour. (Phase 0, before all of these: the outer arm selects the production checkout and re-executes its script — see [Source Environments](#source-environments-four-checkouts); what follows is the inner, production-side body.)
 
 Immediately before the compile gate (and only when the compile runs — a registry hit or a recorded release skips this along with the compile), the deploy fast-forwards the Roswell local-projects clones under `~/.roswell/local-projects/macnod/` — the second source stratum, which the host-side compile resolves `:rbac`, `:p-log`, and the other macnod libraries through on a host without a `~/common-lisp` dev tree (prod-2; on evo-x2 the dev tree masks the clones, and the refresh is hygiene). The repo list is parsed from the checkout Dockerfile's `ros install` lines, in file order. Per repo:
 
@@ -249,12 +250,14 @@ The environment is a property of the *launch path*, never stored in the model:
 - `scripts/data-ui repl` (no profile) → development (throwaway 5444 database: the container and its volume are removed when the REPL exits, so the schema always matches the code just loaded)
 - `scripts/data-ui repl <profile>` / `e-demo start <profile>` / `demo start <profile>` → staging (profiles run under systemd units via the e-demo / demo verbs); `profile expose` is a visibility toggle, not part of the definition
 - `scripts/data-ui deploy <model>` → production (also the Deploy button, once production supports it — post-MVP)
+- `scripts/data-ui item start` → an item's app, under the user unit `dataui-item@<name>`: development's shape (a REPL-able image on loopback, the static development admin password, an empty database that keeps its rows) on the item's own clone, database and ports, but always running until `item stop`. A fourth launch path that belongs to none of the three environments — it exists so planning and implementing runs leave development's ports (5444, 4010, 8081, 5445) alone ([cli.md](cli.md#item-environments))
 
 One model may run in all three environments simultaneously, and each instance has its own database by construction:
 
 - development: `dataui` in `pg-data-ui-repl` (port 5444)
 - staging profile: `pg_ident(<profile>)` in `pg-data-ui-<profile>` (its own compose project)
 - production: namespace `dataui-<name>` with its own postgres
+- item: `dataui` in `pg-data-ui-item-<name>` (the item folder's `pgdata/`, its own compose project and port), with a test database of its own beside it in `pg-data-ui-item-test-<name>`
 
 Convention: one instance per model per environment; a second copy in the same environment is a new model. Data: development is volatile (snapshots only); staging and production are persistent — staging is *not* disposable. The admin password is static in development (`admin / admin-password-1`, by convention — see [docs/snapshots.md](snapshots.md)) and generated per instance in staging (`profile.env`) and production (cluster secrets). Snapshot restore re-stamps the destination's own admin password hash, so a restored database always answers to its environment's password (see [docs/snapshots.md](snapshots.md) → Password re-stamping). During the MVP, staging is the flagship environment: it hosts Model Bank and has the Deploy button, which production lacks. Staging does not mirror production's substrate (host process vs k8s); passing staging is not a substrate guarantee. An environment is not a "tier": tiers are product offerings; environments are where an instance runs.
 

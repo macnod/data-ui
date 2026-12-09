@@ -1170,7 +1170,7 @@ Full contract and registered actions: `docs/hook-registry.md`.
 :directories
 (:table t :create :auto :update :auto :delete :auto :display t
   :tree t :is-leaf nil :parent-type :directories :fs-backed t
-  :type-roles ("directories-user")
+  :type-roles ("directories-user" "public")
   :fields
   (:name
     (:type :text :identity t :path t
@@ -1199,7 +1199,8 @@ Constraints (`validate-tree`):
 
 Behavior:
 
-- `add-root-fs-resources` inserts logical `"/"` for non-leaf tree types
+- `add-root-fs-resources` inserts logical `"/"` for non-leaf tree types, with that type's `:type-roles` (plus `admin` and `admin:exclusive`)
+- **Root is public; a private root is rare.** For the general case, put `"public"` in the directory type's `:type-roles`. Root is then born carrying it, the Add form pre-ticks it on every new folder, and the insert can name it because the parent already has it (`valid-new-directory` refuses a role the parent lacks). A logo, a public page's image, and a guest-readable file all need a folder that carries `public`: the upload check refuses a tick of `public` on a file whose parent folder lacks it (`upload-requested-roles`, `docs/rest.md` → `POST /api/upload`). The folder does not grant the role — the file row is guest-readable only when its own insert names `public` — but without `public` on the folder that tick cannot land. A child folder that should be private is the opt-out under a public root: uncheck `public` before creating it, or edit it off. A file stored there cannot be made guest-readable. Omit `"public"` only for the rare files-like type whose root itself must stay private. Parts, the file server, and SceneBook are that shape; Books and Model Bank are the general one (`("directories-user" "public")`).
 - insert validates/stores directories; delete is recursive (FS + resources)
 - path values: directories end with `/`; leaves must not
 - path fields are immutable after create — `be-update` rejects any change to a `:path` field's value with a validation error (directory moves are not supported; rename desynchronizes row / RBAC resource / filesystem)
@@ -1553,6 +1554,8 @@ One click closes the record (close fields written to the old row, which becomes 
   :update-form (:fields t)
   :add-form (:fields t))
 ```
+
+The directory type this leaf hangs from should carry `"public"` in `:type-roles` in the general case, so root `/` is born public and a private folder is a child that unchecked it. Omit `"public"` only when that type's root itself must stay private. See [Tree and filesystem-backed types](#tree-and-filesystem-backed-types).
 
 ---
 
