@@ -86,7 +86,7 @@ Fetch all values for a column across a type. Unpaged / full-set: this endpoint i
 
 Create a new record. Validation runs before the SQL insert. Lifecycle hooks (`:pre-create` / `:post-create`) run around the write.
 
-**Body:** JSON with `type`, field values, and an optional `roles` array.
+**Body:** JSON with `type`, `data`, and an optional `roles` array. `data` is an object keyed by the type's field names; `roles` is a key of the body, beside `data`. Every key of `data` must be a field of the type: any other key is rejected with 400 and nothing is inserted — `roles` inside `data` included, on every type but `users` and `resources`, where `roles` is a real field.
 
 **Roles and row visibility.** Every row is an RBAC resource: other users can read or write it only through a role the row carries. Two roles are always attached and can never be removed: the creator's exclusive role (`<user>:exclusive`) and `admin`.
 
@@ -100,7 +100,7 @@ Create a new record. Validation runs before the SQL insert. Lifecycle hooks (`:p
 
 Update an existing record. Validation runs before the SQL update. Lifecycle hooks (`:pre-update` / `:post-update`) run around the write. The caller needs `update` on the target row's own resource, not on the type (base types degenerate to the type resource; `tokens` is gated on the type resource).
 
-**Body:** JSON with `type`, `id`, field values, and an optional `roles` array. Roles on the row may be grown or trimmed through this field. A newly added role must be one the caller holds (an admin-role holder may add any), with three exemptions — a role declared in the type's `:type-roles`, `public`, and another user's shareable exclusive role. Roles the row already carries may be retained or removed freely, held or not. The current actor's exclusive role and `admin` are force re-added server-side and cannot be stripped.
+**Body:** JSON with `type`, `id`, field values, and an optional `roles` array. Roles on the row may be grown or trimmed through this field. A newly added role must be one the caller holds (an admin-role holder may add any), with three exemptions — a role declared in the type's `:type-roles`, `public`, and another user's shareable exclusive role. Roles the row already carries may be retained or removed freely, held or not. The current actor's exclusive role and `admin` are force re-added server-side and cannot be stripped. A key of `data` that is not a field of the type is rejected with 400.
 
 ### `POST /api/delete`
 

@@ -906,21 +906,25 @@ similar to the following example:
 
 The 'type' field is required and will be used to look up the type in the model.
 
-The 'data' field is an object containing the field names and values for the new
-record. The field names must match the field names defined in the model for the
-specified type.
+The 'data' field is an object whose keys are field names of the type. Any other
+key is rejected with 400 and nothing is inserted. 'roles' is a key of the body,
+beside 'data', never inside it: on every type but 'users' and 'resources', where
+roles is a real field, 'roles' inside 'data' is one of those rejected keys, with
+a message that says where it goes.
 
 The 'roles' field is optional and can be used to specify a list of roles that
 the new record will be associated with. You can only specify roles that you
-have yourself. If you don't specify any roles, the new record will be given
-the same roles as the user who is creating it. No matter what roles you specify,
-the system always assigns the 'admin' role to every record. Except that in the
-case of the 'users' type, the system assigns the 'logged-in' and 'public' roles
-instead of 'admin'. The system also assigns the user's exclusive role to the
-record, but that exclusive role is never listed. The exclusive role of the user
-is always '{username}:exclusive', for example 'alice:exclusive'. A user's
-exclusive role is unique to the user and can never be assigned to another user.
-It allows users to make resources available to themselves only.
+have yourself. On every type but 'users', 'roles' and 'permissions', if you
+don't specify any roles, the new record carries only the 'admin' role and your
+exclusive role: it is private, and visible only to you and to admin. No matter
+what roles you specify, the system always assigns the 'admin' role to every
+record. Except that in the case of the 'users' type, the system assigns the
+'logged-in' and 'public' roles instead of 'admin'. The system also assigns the
+user's exclusive role to the record, but that exclusive role is never listed.
+The exclusive role of the user is always '{username}:exclusive', for example
+'alice:exclusive'. A user's exclusive role is unique to the user and can never
+be assigned to another user. It allows users to make resources available to
+themselves only.
 
 This endpoint returns a JSON object with the following structure:
 

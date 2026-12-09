@@ -31,7 +31,7 @@ The registry holds entries of three kinds. The kind discriminant determines whic
   - plist → keys are **merged** into `data` (hook-supplied keys overwrite existing ones). Only pre-create and pre-update hooks may affect the write; post-hook merges are accepted but have no downstream write target.
   - any other non-nil value → `report-e` (system error).
 - **`run-lifecycle-hooks`** returns the (possibly updated) data plist so the caller can use the post-hook data for validation and SQL value extraction.
-- **`be-insert`**, **`be-insert-internal`**, and **`be-update`** run pre-create / pre-update hooks **before** validation and use the post-hook data for both validation and the SQL write.
+- **`be-insert`**, **`be-insert-internal`**, and **`be-update`** first validate the caller's data as received (`valid-data` on the raw plist: a key that is not a field of the type is rejected before any hook runs), then run pre-create / pre-update hooks **before** the rest of validation and use the post-hook data for both validation and the SQL write.
 - **`full-data`** distinguishes "key absent from data" from "key is nil in data" (sentinel pattern), so explicit nil values returned by hooks are respected rather than overwritten by record fallbacks.
 - **Invoked** per-record, not per-field. Receives the full write-data plist, not a single value.
 - **Keyword args** carry call-site context:
@@ -185,9 +185,9 @@ Call sites:
 
 | Function | Slots invoked |
 |----------|--------------|
-| `be-insert` | `:pre-create` (before validation & write), `:post-create` (after write, with `:id new-id`) |
-| `be-insert-internal` | `:pre-create` (before validation & write), `:post-create` (after write, with `:id new-id`) |
-| `be-update` | `:pre-update` (before validation & write), `:post-update` (after write-through) |
+| `be-insert` | `:pre-create` (after the caller's data is validated as received; before the rest of validation and the write), `:post-create` (after write, with `:id new-id`) |
+| `be-insert-internal` | `:pre-create` (after the caller's data is validated as received; before the rest of validation and the write), `:post-create` (after write, with `:id new-id`) |
+| `be-update` | `:pre-update` (after the caller's data is validated as received; before the rest of validation and the write), `:post-update` (after write-through) |
 | `be-delete` | `:pre-delete` (before write), `:post-delete` (after write) |
 
 ### Surface forms on lifecycle slots
@@ -242,7 +242,7 @@ Composes a string from field values and stores it into a destination field — t
 - Every placeholder in `:format` must name an existing field on the type.
 - `:into` must name an existing field on the type.
 
-**Runtime:** the hook returns a plist `(:<into> "composed string")`, which `run-lifecycle-hooks` merges into `data`. Because pre-create and pre-update hooks run **before** validation and SQL extraction, the composed value is validated and written like any author-supplied value.
+**Runtime:** the hook returns a plist `(:<into> "composed string")`, which `run-lifecycle-hooks` merges into `data`. Because pre-create and pre-update hooks run **before** the rest of validation and SQL extraction, the composed value is validated and written like any author-supplied value.
 
 **Field-level `:compose` sugar:** the `:compose` field attribute is syntactic sugar that expands into `:compose-string` forms on both `:pre-create` and `:pre-update`. See `docs/model-reference.md` → Identity fields.
 

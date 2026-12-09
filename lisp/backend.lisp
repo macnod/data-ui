@@ -2717,7 +2717,9 @@ model."
   ":private: Checks that DATA is valid for TYPE-KEY. DATA is a plist where the
 keys are field keys and the values are the values to be inserted or updated.
 This function checks that each field key is valid for TYPE-KEY and that each
-value is of the correct type for its field key."
+value is of the correct type for its field key. A key that is not a field of
+TYPE-KEY signals a validation error; `roles` does so with a wording of its
+own."
   (valid-type-key type-key)
   (loop
     for field-key in data by #'cddr
@@ -2725,9 +2727,22 @@ value is of the correct type for its field key."
     for field-def = (u:tree-get *compiled-model* type-key :fields field-key)
     do
     (cond
+      ;; roles is the one key a caller is likely to put inside data by
+      ;; mistake: it is a parameter of the request, and dropped it left
+      ;; the row private (2026-12-09). The branch runs only where roles
+      ;; is not a field; it is one on :users and :resources.
       ((null field-def)
-        (report-ve "valid-data"
-          "Unknown field key ~s for type ~s." ~field-key ~type-key))
+        (if (eq field-key :roles)
+          (report-ve "valid-data"
+            "`roles` is not a field of type ~s. It is a parameter of the ~
+             request and goes beside `data`, not inside it: at the top ~
+             level of the JSON body ({\"type\": ..., \"data\": {...}, ~
+             \"roles\": [...]}), or as the :roles argument of ~
+             be-insert or be-update. A new row with no roles is ~
+             private: only its creator and admin can see it."
+            ~type-key)
+          (report-ve "valid-data"
+            "Unknown field key ~s for type ~s." ~field-key ~type-key)))
       ((getf field-def :join-table)
         (valid-values-list value))
       ((and
@@ -4141,7 +4156,9 @@ USER has `create` permissions in TYPE-KEY. DATA is a plist where the keys are
 field keys and the values are the values to be inserted. ROLES is a list of
 roles that you want to associate with the new resource. FILE-TOKEN is a token
 that the /api/upload endpoint returns when you upload a file. It represents the
-temporary uploaded file.
+temporary uploaded file. A key of DATA that is not a field of TYPE-KEY signals
+a validation error; ROLES is an argument of the call, not a field, outside
+`:users` and `:resources`.
 
 This function returns two values: The ID of the record and T if the record this
 function inserted the record or NIL if the error already exists.  This function
@@ -4160,6 +4177,12 @@ kitchen\":
   (valid-user-roles user roles)
   (valid-user-permissions user type-key "create")
   (valid-file-token file-token)
+  ;; The caller's keys are checked as received. full-data below
+  ;; rebuilds DATA from the type's own fields, so a key that is not
+  ;; a field would be dropped without a word (roles inside data
+  ;; filed a private row, 2026-12-09). The post-hook valid-data
+  ;; stays: hooks write values that still need checking.
+  (valid-data type-key data)
   (let* ((m *compiled-model*)
           (data (full-data type-key data user))
           (pre-create (u:tree-get m type-key :pre-create))
@@ -4214,7 +4237,9 @@ kitchen\":
 (defun be-insert-internal (type-key data user &key roles)
   ":private: Inserts a record of type TYPE-KEY with the given DATA, provided
 USER has `create` permissions in TYPE-KEY. DATA is a plist where the keys are
-field keys and the values are the values to be inserted. This function returns
+field keys and the values are the values to be inserted. A key of DATA that is
+not a field of TYPE-KEY signals a validation error; ROLES is an argument of the
+call, not a field, outside `:users` and `:resources`. This function returns
 two values: The ID of the record and T if the record this function inserted the
 record or NIL if the error already exists.  This function does not perform an
 update if a record with the same unique fields already exists. The following
@@ -4236,6 +4261,9 @@ not.
     :type-key type-key :data data :roles roles)
   (valid-user-roles user roles)
   (valid-user-permissions user type-key "create")
+  ;; The caller's keys before full-data drops the ones that are not
+  ;; fields; the reason sits at the same call in be-insert.
+  (valid-data type-key data)
   (let* ((m *compiled-model*)
           (pre-create (u:tree-get m type-key :pre-create))
           (data (full-data type-key data user))

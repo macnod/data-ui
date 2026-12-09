@@ -102,4 +102,5 @@
                 (:file "request-serialization-tests")
                 (:file "saved-views-tests")
                 (:file "id-array-tests")
-                (:file "caption-tests")))))
+                (:file "caption-tests")
+                (:file "insert-unknown-key-tests")))))
