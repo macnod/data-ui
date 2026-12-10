@@ -431,6 +431,17 @@
      :update-form (:fields t)
      :view-form (:fields t) :add-form (:fields t))
 
+   :driver
+   (:page t
+     :of :pages
+     :filter ((:pages :slug :eq "driver"))
+     :type-roles ("backlog-agents" "contributors")
+     :view-form (:fields (:title :body))
+     :fields (:title (:ui (:label "Title" :widget :heading
+                          :hide-label t))
+              :body (:ui (:widget :markdown :hide-label t))
+              :slug (:ui (:label "Slug"))))
+
    ;; The About tab, last in the Home strip.
 
    :about
