@@ -18,6 +18,7 @@
     "test:image-captions": "node src/imageCaptions.test.mjs",
     "test:file-kind": "node src/fileKind.test.mjs",
     "test:form-focus": "node src/formFocus.test.mjs"
+    "test:favicon": "node src/favicon.test.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

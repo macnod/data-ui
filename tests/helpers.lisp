@@ -1274,6 +1274,22 @@ Seeded by pp-media-seed, defined in tests/public-pages-tests.lisp."
     (explain! results)
     (when collect results)))
 
+(defun run-public-metadata-tests (&optional collect)
+  "Author, publisher, favicon (G) tests: compile probes (pure
+top-level-settings / valid-publisher / compile-model, no DB) plus
+runtime rendering, JSON-LD, RSS, /favicon.ico, and wire checks on
+the seeded public-metadata-test fixture (pm-seed and pp-http live
+in tests/public-metadata-tests.lisp and tests/public-pages-tests.lisp)."
+  (load (u:join-paths *package-root* "tests" "public-pages-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "public-metadata-tests.lisp"))
+  (let ((results
+          (append
+            (run 'public-metadata-compile)
+            (with-model "public-metadata-test" #'pm-seed
+              (run 'public-metadata-suite)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-fk-eq-tests (&optional collect)
   ":fk-eq filter operator tests: SQL text, raw binding,
 storage-column matches, cross-type guard, and rejections on the
@@ -1581,6 +1597,7 @@ groups."
                    ("public-pages-empty"
                                      . run-public-pages-empty-tests)
                    ("public-pages-media" . run-public-pages-media-tests)
+                   ("public-metadata" . run-public-metadata-tests)
                    ("fk-eq"          . run-fk-eq-tests)
                    ("children"       . run-children-tests)
                    ("action-log"     . run-action-log-tests)

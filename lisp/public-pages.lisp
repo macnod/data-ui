@@ -505,11 +505,23 @@ it interpolates URLs unescaped)."
          (mdc:*code-blocks* t))
     (mdg:parse-doc (md-ext:expand-tabs (or source "") :add-newlines t))))
 
+(defun md-mailto-address (node-string)
+  ":private: The address in one 3bmd :mailto node's string. The
+parser builds that string as \"mailto:\" followed by the address
+(auto-link-email, 3bmd parser.lisp), so the address is the string
+without that prefix — the text of the anchor, and what the
+plain-text walker prints. A string without the prefix is returned
+as it is."
+  (let ((prefix "mailto:"))
+    (if (u:starts-with node-string prefix)
+      (subseq node-string (length prefix))
+      node-string)))
+
 (defun md-node-plain (node)
   ":private: The plain text of one Markdown AST node — strings as-is,
 code and verbatim included, images contributing their alt, links
-their label. The source of the no-identity title,
-public-description, and the feed <description>."
+their label, an email autolink its address. The source of the
+no-identity title, public-description, and the feed <description>."
   (cond
     ((stringp node) node)
     ((consp node)
@@ -518,6 +530,7 @@ public-description, and the feed <description>."
        (:explicit-link (md-nodes-plain (getf (cdr node) :label)))
        (:reference-link (md-nodes-plain (getf (cdr node) :label)))
        (:image (md-image-plain (cdr node)))
+       (:mailto (md-mailto-address (car (cdr node))))
        (:reference "")
        ((3bmd-code-blocks::code-block)
         (getf (cdr node) :content))
@@ -663,8 +676,11 @@ through public-url-policy. No regex post-processing anywhere."
                :external (external-link-p (public-url-policy url)))
              (html-escape url))))
        (:mailto
-         (let* ((addr (car (cdr node)))
-                 (url (public-url-policy (format nil "mailto:~a" addr))))
+         ;; The node's string is the URL, scheme included; the
+         ;; address is the text.
+         (let* ((raw (car (cdr node)))
+                (url (public-url-policy raw))
+                (addr (md-mailto-address raw)))
            (if url
              (html-link url addr)
              (html-escape addr))))
@@ -741,20 +757,38 @@ prints its <img> for it."
       (eq :image (public-file-kind (public-cut-query url)))
       url)))
 
-(defun md-first-image-url (node)
-  ":private: The first image the preview can use in NODE's subtree —
-depth-first, in document order — or nil when the subtree holds
-none. Walks every list generically and stops at an :image node,
-whose link plist it hands to md-preview-image-url; an image that
-one refuses is skipped, not stopped at."
+(defun md-preview-image (rest)
+  ":private: (:url url :alt alt) for one :image node's link plist when
+md-preview-image-url accepts it, or nil. :alt is the collapsed non-blank
+plain text of the inline label, or nil when blank."
+  (let ((url (md-preview-image-url rest)))
+    (when url
+      (let* ((label (getf rest :label))
+             (alt (when label
+                    (nonblank-string-p
+                      (collapse-whitespace (md-nodes-plain label))))))
+        (list :url url :alt alt)))))
+
+(defun md-first-preview-image (node)
+  ":private: (:url url :alt alt) for the first image the preview can use
+in NODE's subtree — depth-first, in document order — or nil when the
+subtree holds none. Walks every list generically and stops at an :image
+node, whose link plist it hands to md-preview-image; an image that one
+refuses is skipped, not stopped at."
   (cond
     ((null node) nil)
     ((and (consp node) (eq (car node) :image))
-      (md-preview-image-url (cdr (first (cdr node)))))
+      (md-preview-image (cdr (first (cdr node)))))
     ((consp node)
       (loop for child in node
-        thereis (md-first-image-url child)))
+        thereis (md-first-preview-image child)))
     (t nil)))
+
+(defun md-first-image-url (node)
+  ":private: The URL of the first image the preview can use in NODE's
+subtree — depth-first, in document order — or nil when the subtree holds
+none."
+  (getf (md-first-preview-image node) :url))
 
 (defun md-table-html (rest refs)
   ":private: A 3bmd::table node: :head holds one row of (th contents
@@ -1059,16 +1093,23 @@ string (logged)."
 
 (defun site-chrome ()
   ":private: The one extension point the publisher / styling items
-own. :title from *top-level-settings*; :banner-html / :footer-html
-from the styling slots when they are set (sanitized at write time
-and again in styling-slot — each key absent when the slot is not).
-Consumers: the header, the footer, og:site_name, the JSON-LD
-publisher, and the RSS channel — all read this plist and nothing
-else."
+own. :title from *top-level-settings*; :publisher-name / :publisher-url /
+:publisher-logo from the top-level :publisher model key when declared;
+:banner-html / :footer-html from the styling slots when they are set
+(sanitized at write time and again in styling-slot — each key absent when
+the slot is not). Consumers: the header, the footer, og:site_name, the
+favicon link, the JSON-LD publisher, and the RSS channel — all read this
+plist and nothing else."
   (let ((banner (styling-slot "banner"))
-        (footer (styling-slot "footer")))
+        (footer (styling-slot "footer"))
+        (publisher-name (model-publisher-name))
+        (publisher-url (model-publisher-url))
+        (publisher-logo (model-publisher-logo)))
     (append
       (list :title (or (getf *top-level-settings* :title) ""))
+      (when publisher-name (list :publisher-name publisher-name))
+      (when publisher-url (list :publisher-url publisher-url))
+      (when publisher-logo (list :publisher-logo publisher-logo))
       (when banner (list :banner-html banner))
       (when footer (list :footer-html footer)))))
 
@@ -1108,19 +1149,23 @@ visible \"Open in app\" link that leads to the SPA."
 (defun render-site-footer (chrome open-in-app-href type-keys)
   ":private: The site footer: the styling slot (when set) in its own
 div — block-level slot content cannot tangle with the inline link
-run — then the \"Open in app\" link and one link per public type
-index. The publisher name / url / logo and the tagline are chrome
-keys that are absent in v1, so they render nothing today. (Built
-as separate segments: a ~@[~] whose subclause consumes more than
-the test argument would misalign the ~{~} that follows.)"
+run — then the \"Open in app\" link, optional publisher (linked when
+:publisher-url is set, plain escaped text when only :publisher-name is
+set), and one link per public type index. (Built as separate segments: a
+~@[~] whose subclause consumes more than the test argument would misalign
+the ~{~} that follows.)"
   (let* ((footer (when (getf chrome :footer-html)
                    (format nil "<div class=\"slot\">~a</div>"
                      (getf chrome :footer-html))))
          (publisher-name (getf chrome :publisher-name))
          (publisher-url (html-attribute (getf chrome :publisher-url)))
-         (publisher (when (and publisher-name publisher-url)
-                      (format nil " &middot; <a href=\"~a\">~a</a>"
-                        publisher-url (html-escape publisher-name)))))
+         (publisher (cond
+                      ((and publisher-name publisher-url)
+                        (format nil " &middot; <a href=\"~a\">~a</a>"
+                          publisher-url (html-escape publisher-name)))
+                      (publisher-name
+                        (format nil " &middot; ~a"
+                          (html-escape publisher-name))))))
     (format nil
       "<footer class=\"site\">~a<a href=\"~a\">Open in app</a>~a~{ &middot; <a href=\"~a\">~a</a>~}</footer>"
       (or footer "")
@@ -1140,12 +1185,16 @@ the test argument would misalign the ~{~} that follows.)"
 
 (defun render-head (spec)
   ":private: The <head> contents from a plist (:title :description
-:canonical :og-type :image :published :modified :author :feed
-:feed-title :json-ld). Every attribute goes through html-attribute /
-html-escape; a tag whose value is absent is omitted; the JSON-LD
-block (already \\u003c-escaped by json-ld-string) is inserted verbatim
-inside the one script element and nowhere else."
+:canonical :favicon :og-type :image :image-alt :published :modified
+:author-url :tags :site-name :feed :feed-title :json-ld). Every attribute
+goes through html-attribute / html-escape; a tag whose value is absent is
+omitted; <meta name=\"keywords\"> is never emitted; the JSON-LD block
+(already \\u003c-escaped by json-ld-string) is inserted verbatim inside
+the one script element and nowhere else."
   (with-output-to-string (s)
+    (write-string
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+      s)
     (format s "<title>~a</title>" (html-escape (getf spec :title)))
     (let ((description (html-attribute (getf spec :description))))
       (when description
@@ -1153,6 +1202,13 @@ inside the one script element and nowhere else."
     (let ((canonical (html-attribute (getf spec :canonical))))
       (when canonical
         (format s "<link rel=\"canonical\" href=\"~a\">" canonical)))
+    (let* ((favicon-raw (getf spec :favicon))
+           (favicon (html-attribute favicon-raw)))
+      (when favicon
+        (let ((favicon-type
+                (html-attribute (public-file-content-type favicon-raw))))
+          (format s "<link rel=\"icon\"~@[ type=\"~a\"~] href=\"~a\">"
+            favicon-type favicon))))
     (let ((og-type (html-attribute (getf spec :og-type))))
       (when og-type
         (format s "<meta property=\"og:type\" content=\"~a\">" og-type)))
@@ -1166,24 +1222,39 @@ inside the one script element and nowhere else."
           og-description)))
     (let ((image (html-attribute (getf spec :image))))
       (when image
-        (format s "<meta property=\"og:image\" content=\"~a\">" image)))
-    (let ((url (html-attribute (getf spec :canonical))))
-      (when url
-        (format s "<meta property=\"og:url\" content=\"~a\">" url)))
-    (let ((site-name (html-attribute (getf spec :site-name))))
-      (when site-name
-        (format
-          s "<meta property=\"og:site_name\" content=\"~a\">" site-name)))
-    (let ((published (html-attribute (getf spec :published))))
-      (when published
-        (format
-          s "<meta property=\"article:published_time\" content=\"~a\">"
-          published)))
-    (let ((modified (html-attribute (getf spec :modified))))
-      (when modified
-        (format
-          s "<meta property=\"article:modified_time\" content=\"~a\">"
-          modified)))
+        (format s "<meta property=\"og:image\" content=\"~a\">" image)
+        (let ((image-alt (html-attribute (getf spec :image-alt))))
+          (when image-alt
+            (format s "<meta property=\"og:image:alt\" content=\"~a\">"
+              image-alt))))
+      (let ((url (html-attribute (getf spec :canonical))))
+        (when url
+          (format s "<meta property=\"og:url\" content=\"~a\">" url)))
+      (let ((site-name (html-attribute (getf spec :site-name))))
+        (when site-name
+          (format
+            s "<meta property=\"og:site_name\" content=\"~a\">" site-name)))
+      (let ((published (html-attribute (getf spec :published))))
+        (when published
+          (format
+            s "<meta property=\"article:published_time\" content=\"~a\">"
+            published)))
+      (let ((modified (html-attribute (getf spec :modified))))
+        (when modified
+          (format
+            s "<meta property=\"article:modified_time\" content=\"~a\">"
+            modified)))
+      (let ((author-url (html-attribute (getf spec :author-url))))
+        (when author-url
+          (format s "<meta property=\"article:author\" content=\"~a\">"
+            author-url)))
+      (dolist (tag (getf spec :tags))
+        (let ((tag-attr (html-attribute tag)))
+          (when tag-attr
+            (format s "<meta property=\"article:tag\" content=\"~a\">"
+              tag-attr))))
+      (format s "<meta name=\"twitter:card\" content=\"~a\">"
+        (if image "summary_large_image" "summary")))
     (let ((feed (html-attribute (getf spec :feed)))
            (feed-title (html-attribute (getf spec :feed-title))))
       (when feed
@@ -1228,27 +1299,94 @@ element. Do not HTML-escape the block."
   (or (u:tree-get *compiled-model* type-key :fields field-key :ui :label)
     (format nil "~:(~a~)" field-key)))
 
-(defun author-display-value (type-key fields)
-  ":private: The meta line's author: the display value of the first
-singular :target :users field on the projection (View-form order),
-else nothing. :users is base and never a link."
-  (loop for key in (public-view-field-keys type-key)
-    for def = (u:tree-get *compiled-model* type-key :fields key)
-    when (and (singular-target-field-p def)
-           (eq (getf def :target) :users))
-    do (return (getf fields key))))
+(defun author-field-key (type-key)
+  ":private: The field key supplying TYPE-KEY's author: the declared
+:author-field when present, else the first singular :target :users field
+on the projection (View-form order)."
+  (or (u:tree-get *compiled-model* type-key :author-field)
+    (loop for key in (public-view-field-keys type-key)
+      for def = (u:tree-get *compiled-model* type-key :fields key)
+      when (and (singular-target-field-p def)
+             (eq (getf def :target) :users))
+      do (return key))))
 
-(defun render-meta-line (type-key rec)
+(defun author-display-value (type-key fields)
+  ":private: The author's non-blank display value for TYPE-KEY's record
+FIELDS, or nil. Uses the declared :author-field when present (never
+falling back to an unrelated :users field), else the first singular
+:target :users field on the projection."
+  (let ((key (author-field-key type-key)))
+    (when key
+      (nonblank-string-p (getf fields key)))))
+
+(defun record-author (type-key rec)
+  ":private: (:name string :path path-or-nil) for REC's author, or nil.
+:path is populated only when the author field is a non-suppressed singular
+target to a non-:users public type and the referenced row is readable by
+guest (guest-record succeeds)."
+  (let* ((fields (getf rec :record))
+         (key (author-field-key type-key))
+         (name (when key (nonblank-string-p (getf fields key)))))
+    (when name
+      (let* ((def (u:tree-get *compiled-model* type-key :fields key))
+             (target (getf def :target))
+             (sibling (u:make-keyword (format nil "~a-id" key)))
+             (sibling-id (getf fields sibling))
+             (target-rec
+               (when (and (singular-target-field-p def)
+                       (not (getf def :suppress-sibling))
+                       target
+                       (not (eq target :users))
+                       (public-type-p target)
+                       sibling-id)
+                 (guest-record target sibling-id))))
+        (list :name name
+          :path (when target-rec
+                  (public-record-path target sibling-id)))))))
+
+(defun render-meta-line (type-key rec &optional (author nil author-p))
   ":private: The article meta line: the created date as <time>, and
-the author display value when the projection has one."
+the author span (linked when :path is present) when the record has one.
+Built as independent segments joined with \" &middot; \" so a nil
+timestamp never misaligns or drops the author."
   (let* ((created (getf rec :created-at))
          (iso (iso-utc created))
          (date (iso-utc-date created))
-         (author (author-display-value type-key (getf rec :record))))
-    (when (or iso author)
-      (format nil "<p class=\"meta\">~@[<time datetime=\"~a\">~a</time>~]~@[ &middot; <span class=\"author\">~a</span>~]</p>"
-        (html-attribute iso) (html-escape (or date ""))
-        (when author (html-escape author))))))
+         (resolved (if author-p author (record-author type-key rec)))
+         (iso-attr (html-attribute iso))
+         (time-html (when iso-attr
+                      (format nil "<time datetime=\"~a\">~a</time>"
+                        iso-attr (html-escape (or date "")))))
+         (author-name (getf resolved :name))
+         (author-path (getf resolved :path))
+         (author-html (when author-name
+                        (format nil "<span class=\"author\">~a</span>"
+                          (if author-path
+                            (html-link author-path author-name)
+                            (html-escape author-name)))))
+         (parts (remove nil (list time-html author-html))))
+    (when parts
+      (format nil "<p class=\"meta\">~{~a~^ &middot; ~}</p>" parts))))
+
+(defun record-keywords (type-key fields)
+  ":private: Distinct non-blank keyword strings from TYPE-KEY's declared
+:keywords-field, or nil when the type omits :keywords-field (never guesses
+from field names). List values normalize string elements; string values
+split on commas."
+  (let ((key (u:tree-get *compiled-model* type-key :keywords-field)))
+    (when key
+      (let* ((value (getf fields key))
+             (raw (cond
+                    ((listp value)
+                      (loop for item in value
+                        when (stringp item)
+                        collect (nonblank-string-p
+                                  (collapse-whitespace item))))
+                    ((stringp value)
+                      (loop for part in (re:split "," value)
+                        collect (nonblank-string-p
+                                  (collapse-whitespace part)))))))
+        (u:distinct-values (remove nil raw))))))
 
 (defun markdown-field-keys (type-key)
   ":private: The :widget :markdown field keys in View-form order —
@@ -1405,20 +1543,25 @@ image has one, is the <figcaption>."
   (let ((pos (position #\/ path :from-end t)))
     (if pos (subseq path (1+ pos)) path)))
 
-(defun preview-image-url (type-key fields)
-  ":private: The record's preview image as a site-absolute /p/files/
-URL, or nil. First the first image — never a file card — among the
-record's figures, in figure order. When the record has none, the
-first inline Markdown image that the walker's image URL rule
-accepts and the file route serves as an image
-(md-preview-image-url), in Markdown-field order and document
-order. The one value behind og:image and the JSON-LD image; the
-caller makes it absolute."
+(defun preview-image (type-key fields)
+  ":private: (:url path :alt alt) for the record's preview image, or nil.
+First the first image — never a file card — among the record's figures,
+in figure order (using media-caption-text, nil when blank). When the
+record has none, the first inline Markdown image that the walker's image
+URL rule accepts and the file route serves as an image
+(md-first-preview-image), in Markdown-field order and document order."
   (or (loop for entry in (media-entries type-key fields)
         when (eq (getf entry :kind) :image)
-        do (return (getf entry :url)))
+        do (return (list :url (getf entry :url)
+                     :alt (media-caption-text entry))))
     (loop for key in (markdown-field-keys type-key)
-      thereis (md-first-image-url (markdown-doc (getf fields key))))))
+      thereis (md-first-preview-image (markdown-doc (getf fields key))))))
+
+(defun preview-image-url (type-key fields)
+  ":private: The record's preview image as a site-absolute /p/files/
+URL, or nil. The one value behind og:image and the JSON-LD image; the
+caller makes it absolute."
+  (getf (preview-image type-key fields) :url))
 
 (defun scalar-field-row-p (type-key key fields)
   ":private: T when KEY contributes a <dl> row: a projected value
@@ -1453,14 +1596,17 @@ ISO string with Z; everything else escaped text."
 
 (defun render-scalar-dl (type-key fields)
   ":private: The compact <dl> of remaining scalar fields, View-form
-order. The identity field and the fields already shown (title,
-markdown, images) are not repeated: markdown and image fields never
-reach scalar-field-row-p, and the title's identity field appears only
-if it is itself a scalar that was not shown as the h1 — the h1 always
-shows it, so it is excluded by identity-keys membership."
-  (let ((identity (identity-keys type-key)))
+order. The identity field, a declared :author-field, and the fields
+already shown (title, markdown, images) are not repeated: markdown and
+image fields never reach scalar-field-row-p, and the title's identity
+field appears only if it is itself a scalar that was not shown as the
+h1 — the h1 always shows it, so it is excluded by identity-keys
+membership."
+  (let ((identity (identity-keys type-key))
+        (author-field (u:tree-get *compiled-model* type-key :author-field)))
     (let ((rows (loop for key in (public-view-field-keys type-key)
-                  unless (member key identity)
+                  unless (or (member key identity)
+                           (eq key author-field))
                   when (scalar-field-row-p type-key key fields)
                   collect (format nil "<dt>~a</dt><dd>~a</dd>"
                             (html-escape (field-label type-key key))
@@ -1471,21 +1617,25 @@ shows it, so it is excluded by identity-keys membership."
 
 (defun public-fk-links (type-key rec)
   ":private: The projected singular-target fields (View-form order)
-that are not image widgets as <dt>/<dd> rows — a :target image
-field is a figure above, never a row: a :suppress-sibling field, an
+that are not image widgets and not a declared :author-field as <dt>/<dd>
+rows — a :target image field is a figure above, and a declared author
+field already renders in the byline: a :suppress-sibling field, an
 ineligible target type, or a :users target renders the display value
 as text; otherwise guest-record the \"<field>-id\" sibling — a record
 yields an anchor to /p/<target>/<uuid> whose text is the target's
 public-title, no record yields the display string. Never
 resolve-reference-id; no second resolver. Targets of :users render
 as text only."
-  (let ((fields (getf rec :record)))
+  (let ((fields (getf rec :record))
+        (author-field (u:tree-get *compiled-model* type-key :author-field)))
     (loop for key in (public-view-field-keys type-key)
       for def = (u:tree-get *compiled-model* type-key :fields key)
       for target = (getf def :target)
       for sibling = (u:make-keyword (format nil "~a-id" key))
       for sibling-id = (getf fields sibling)
-      when (and (singular-target-field-p def) (not (image-widget-p def)))
+      when (and (singular-target-field-p def)
+             (not (image-widget-p def))
+             (not (eq key author-field)))
       collect (let ((display (getf fields key)))
                 (format nil "<dt>~a</dt><dd>~a</dd>"
                   (html-escape (field-label type-key key))
@@ -1575,7 +1725,7 @@ not the parent's."
       (or (render-meta-line child-type rec) "")
       (render-markdown-fields child-type fields))))
 
-(defun render-record-body (type-key rec)
+(defun render-record-body (type-key rec &optional (author nil author-p))
   ":private: The <article> per the body-order decision: h1 title,
 meta line, markdown fields, the figure block (images and file
 cards), the scalar <dl>, the relations <dl>, then the child region."
@@ -1583,7 +1733,10 @@ cards), the scalar <dl>, the relations <dl>, then the child region."
          (id (getf fields :id)))
     (format nil "<article><h1>~a</h1>~a~a~a~a~a~a</article>"
       (html-escape (public-title type-key rec))
-      (or (render-meta-line type-key rec) "")
+      (or (if author-p
+            (render-meta-line type-key rec author)
+            (render-meta-line type-key rec))
+        "")
       (render-markdown-fields type-key fields)
       (render-figures (media-entries type-key fields))
       (or (render-scalar-dl type-key fields) "")
@@ -1598,61 +1751,16 @@ cards), the scalar <dl>, the relations <dl>, then the child region."
 ;; BEGIN Documents
 ;;
 
-(defun render-record-document (type-key id &key (origin *public-origin*))
-  ":public: The record page at /p/<type>/<uuid> as a full HTML
-string, or nil when guest-record finds no row (02 turns nil into
-404). Signals from valid-public-origin on a bad PUBLIC_ORIGIN. Head:
-<title>, meta description, canonical, og:article, article: times, the
-preview image (first image figure, else the first inline Markdown
-image the route serves as an image) as og:image and the JSON-LD
-image, the feed autodiscovery link, the JSON-LD BlogPosting block,
-the inline style — no executable script anywhere on the page."
-  (let* ((origin (valid-public-origin origin))
-         (rec (guest-record type-key id)))
-    (when rec
-      (let* ((chrome (site-chrome))
-             (fields (getf rec :record))
-             (title (public-title type-key rec))
-             (canonical (public-record-url origin type-key id))
-             (site-title (getf chrome :title))
-             (image (preview-image-url type-key fields))
-             (image-absolute (when image
-                               (public-origin-absolute origin image)))
-             (author (author-display-value type-key fields))
-             (feed (public-origin-absolute origin
-                     (public-feed-path type-key)))
-             (json-ld (record-json-ld canonical title rec
-                         image-absolute author))
-             (open-app (format nil "/#/app?type=~a&id=~a"
-                         (url-encode-segment
-                           (string-downcase (string type-key)))
-                         id)))
-        (html-document
-          (render-head
-            (list :title (format nil "~a ~a ~a" title "–" site-title)
-              :description (public-description type-key rec)
-              :canonical canonical
-              :og-type "article"
-              :image image-absolute
-              :published (iso-utc (getf rec :created-at))
-              :modified (iso-utc (getf rec :updated-at))
-              :site-name site-title
-              :feed feed
-              :feed-title (format nil "~a feed" (type-label type-key))
-              :json-ld json-ld))
-          (format nil "~a<main>~a</main>~a"
-            (render-site-header chrome open-app)
-            (render-record-body type-key rec)
-            (render-site-footer chrome open-app (public-types))))))))
-
-(defun record-json-ld (canonical title rec image author)
+(defun record-json-ld (origin canonical title rec image author keywords chrome)
   ":private: The BlogPosting JSON-LD object (string-keyed yason hash
 tables, lists as arrays — plist-to-json downcases keys, so @type and
 datePublished are impossible through it): headline, dates, url and
 mainEntityOfPage (the same URL), optional image (absolute), optional
-author (the meta-line display value), and the publisher from
-site-chrome when it has a name (absent in v1). json-ld-string applies
-the \\u003c replacement; render-head inserts the result verbatim."
+author (Person with name and optional absolute url), optional keywords
+(array of strings), and optional publisher (Organization with name,
+optional url, and optional absolute ImageObject logo) from CHROME.
+json-ld-string applies the \\u003c replacement; render-head inserts the
+result verbatim."
   (let* ((obj (json-ld-hash
                 (list
                   "@context" "https://schema.org"
@@ -1665,13 +1773,19 @@ the \\u003c replacement; render-head inserts the result verbatim."
           (modified (iso-utc (getf rec :updated-at))))
       (when published (setf (gethash "datePublished" obj) published))
       (when modified (setf (gethash "dateModified" obj) modified)))
-    (when author
-      (setf (gethash "author" obj)
-        (json-ld-hash (list "@type" "Person" "name" author))))
-    (let* ((chrome (site-chrome))
-           (publisher-name (getf chrome :publisher-name))
-           (publisher-url (getf chrome :publisher-url))
-           (publisher-logo (getf chrome :publisher-logo)))
+    (when (getf author :name)
+      (let ((person (json-ld-hash
+                      (list "@type" "Person"
+                        "name" (getf author :name)))))
+        (when (getf author :path)
+          (setf (gethash "url" person)
+            (public-origin-absolute origin (getf author :path))))
+        (setf (gethash "author" obj) person)))
+    (when keywords
+      (setf (gethash "keywords" obj) keywords))
+    (let ((publisher-name (getf chrome :publisher-name))
+          (publisher-url (getf chrome :publisher-url))
+          (publisher-logo (getf chrome :publisher-logo)))
       (when publisher-name
         (setf (gethash "publisher" obj)
           (let ((pub (json-ld-hash
@@ -1680,9 +1794,64 @@ the \\u003c replacement; render-head inserts the result verbatim."
             (when publisher-logo
               (setf (gethash "logo" pub)
                 (json-ld-hash
-                  (list "@type" "ImageObject" "url" publisher-logo))))
+                  (list "@type" "ImageObject"
+                    "url" (public-origin-absolute origin publisher-logo)))))
             pub))))
     (json-ld-string obj)))
+
+(defun render-record-document (type-key id &key (origin *public-origin*))
+  ":public: The record page at /p/<type>/<uuid> as a full HTML
+string, or nil when guest-record finds no row (02 turns nil into
+404). Signals from valid-public-origin on a bad PUBLIC_ORIGIN. Head:
+viewport, <title>, meta description, canonical, optional favicon,
+og:article, og:image (+ og:image:alt), article: times/author/tags,
+twitter:card, the feed autodiscovery link, the JSON-LD BlogPosting block,
+the inline style — no executable script anywhere on the page."
+  (let* ((origin (valid-public-origin origin))
+         (rec (guest-record type-key id)))
+    (when rec
+      (let* ((chrome (site-chrome))
+             (fields (getf rec :record))
+             (title (public-title type-key rec))
+             (canonical (public-record-url origin type-key id))
+             (site-title (getf chrome :title))
+             (preview (preview-image type-key fields))
+             (image (getf preview :url))
+             (image-absolute (when image
+                               (public-origin-absolute origin image)))
+             (author (record-author type-key rec))
+             (author-url (when (getf author :path)
+                           (public-origin-absolute origin (getf author :path))))
+             (keywords (record-keywords type-key fields))
+             (feed (public-origin-absolute origin
+                     (public-feed-path type-key)))
+             (json-ld (record-json-ld origin canonical title rec
+                         image-absolute author keywords chrome))
+             (open-app (format nil "/#/app?type=~a&id=~a"
+                         (url-encode-segment
+                           (string-downcase (string type-key)))
+                         id)))
+        (html-document
+          (render-head
+            (list :title (format nil "~a ~a ~a" title "–" site-title)
+              :description (public-description type-key rec)
+              :canonical canonical
+              :favicon (getf chrome :publisher-logo)
+              :og-type "article"
+              :image image-absolute
+              :image-alt (getf preview :alt)
+              :published (iso-utc (getf rec :created-at))
+              :modified (iso-utc (getf rec :updated-at))
+              :author-url author-url
+              :tags keywords
+              :site-name site-title
+              :feed feed
+              :feed-title (format nil "~a feed" (type-label type-key))
+              :json-ld json-ld))
+          (format nil "~a<main>~a</main>~a"
+            (render-site-header chrome open-app)
+            (render-record-body type-key rec author)
+            (render-site-footer chrome open-app (public-types))))))))
 
 (defun render-type-index (type-key &key (origin *public-origin*))
   ":public: The type index at /p/<type>/ as a full HTML string, or
@@ -1710,6 +1879,7 @@ canonical, and the feed autodiscovery link; no JSON-LD."
                              (plain-markdown-text page-description))
               :canonical (public-origin-absolute origin
                            (public-type-index-path type-key))
+              :favicon (getf chrome :publisher-logo)
               :og-type "website"
               :site-name site-title
               :feed (public-origin-absolute origin
@@ -1756,6 +1926,7 @@ yet\" line (row (b)); with eligible types it lists them (row (c))."
           (render-head
             (list :title site-title
               :canonical (public-origin-absolute origin "/p/")
+              :favicon (getf chrome :publisher-logo)
               :og-type "website"
               :site-name site-title))
           (format nil "~a<main><h1>~a</h1>~a</main>~a"
@@ -1870,7 +2041,7 @@ markdown fields in a CDATA section."
              (feed-url (public-origin-absolute origin
                          (public-feed-path type-key))))
         (format nil
-          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>~%<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\"><channel><title>~a</title><link>~a</link><description>~a</description><atom:link href=\"~a\" rel=\"self\" type=\"application/rss+xml\"/>~{~a~}</channel></rss>"
+          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>~%<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel><title>~a</title><link>~a</link><description>~a</description><atom:link href=\"~a\" rel=\"self\" type=\"application/rss+xml\"/>~{~a~}</channel></rss>"
           (xml-escape (format nil "~a – ~a" label site-title))
           (xml-escape (public-origin-absolute origin
                         (public-type-index-path type-key)))
@@ -1883,19 +2054,23 @@ markdown fields in a CDATA section."
 
 (defun feed-item (type-key origin rec)
   ":private: One RSS <item>: title, link and guid isPermaLink=true
-(the record URL), pubDate (RFC 822 from created-at), plain
-description, and content:encoded with the rendered markdown fields in
-CDATA."
+(the record URL), pubDate (RFC 822 from created-at), optional dc:creator,
+optional category elements, plain description, and content:encoded with
+the rendered markdown fields in CDATA."
   (let* ((fields (getf rec :record))
          (id (getf fields :id))
          (url (public-record-url origin type-key id))
+         (author-name (author-display-value type-key fields))
+         (keywords (record-keywords type-key fields))
          (content (render-markdown-fields type-key fields)))
     (format nil
-      "<item><title>~a</title><link>~a</link><guid isPermaLink=\"true\">~a</guid>~@[<pubDate>~a</pubDate>~]<description>~a</description><content:encoded>~a</content:encoded></item>"
+      "<item><title>~a</title><link>~a</link><guid isPermaLink=\"true\">~a</guid>~@[<pubDate>~a</pubDate>~]~@[<dc:creator>~a</dc:creator>~]~{<category>~a</category>~}<description>~a</description><content:encoded>~a</content:encoded></item>"
       (xml-escape (public-title type-key rec))
       (xml-escape url)
       (xml-escape url)
       (rfc822-utc (getf rec :created-at))
+      (when author-name (xml-escape author-name))
+      (mapcar #'xml-escape keywords)
       (xml-escape (public-description type-key rec))
       (cdata-wrap content))))
 
@@ -1907,35 +2082,10 @@ CDATA."
 ;; BEGIN Public routes (todo child 2)
 ;;
 
-(defparameter *public-file-content-types*
-  '(("png" . "image/png")
-    ("jpg" . "image/jpeg")
-    ("jpeg" . "image/jpeg")
-    ("gif" . "image/gif")
-    ("webp" . "image/webp")
-    ("pdf" . "application/pdf"))
-  "The public file route's extension whitelist: the stored path's
-extension (the route does not sniff bytes) must name one of these, so
-the public route cannot become a generic download path. svg and html
-are refused: both can run script on the site's origin.")
-
-(defun public-file-content-type (path)
-  ":private: The Content-Type the public file route sends for a
-stored PATH — its extension in the route's whitelist — or nil when
-the route refuses it. The one classification the route and the
-renderer share, so a page never shows a link the route answers 404."
-  (cdr (assoc (string-downcase (or (u:file-extension path) ""))
-              *public-file-content-types* :test #'equal)))
-
-(defun public-file-kind (path)
-  ":private: :image when the route serves PATH as an image, :file
-when it serves it any other way (pdf today), nil when it refuses it
-(svg, html, an extension not on the whitelist)."
-  (let ((type (public-file-content-type path)))
-    (cond
-      ((null type) nil)
-      ((u:starts-with type "image/") :image)
-      (t :file))))
+;; *public-file-content-types*, public-file-content-type, public-file-kind,
+;; hex-byte, percent-decode-segment, public-segment-safe-p, and
+;; public-decode-segments live in lisp/aux.lisp so model.lisp and
+;; public-pages.lisp share one source of truth.
 
 (defparameter *public-origin-warned* nil
   "T after decorate-public-url has logged one invalid-origin warning;
@@ -1957,73 +2107,6 @@ dispatch, so %2F is still a / in script-name and unusable there),
 cut at the first ? with an absolute-form host prefix stripped."
   (let ((uri (h:request-uri*)))
     (when uri (public-cut-query uri))))
-
-(defun hex-byte (hi lo)
-  ":private: Two hex characters to a byte value, or nil."
-  (let ((h (digit-char-p hi 16))
-        (l (digit-char-p lo 16)))
-    (and h l (+ (* 16 h) l))))
-
-(defun percent-decode-segment (segment)
-  ":private: %XX pairs to bytes, the bytes through UTF-8, nothing
-else — never + to space (a file named a+b.png must stay findable).
-NIL on anything it cannot decode (defense in depth for a future
-Hunchentoot or Flexi-Streams default; over the wire a malformed
-escape is Hunchentoot's 400 before dispatch)."
-  (with-input-from-string (in segment)
-    (loop
-      with buffer = (make-array 64
-                          :element-type '(unsigned-byte 8)
-                          :fill-pointer 0 :adjustable t)
-      for ch = (read-char in nil nil)
-      while ch
-      do (cond
-           ((char= ch #\%)
-             (let ((hi (read-char in nil nil))
-                   (lo (read-char in nil nil)))
-               (let ((byte (and hi lo (hex-byte hi lo))))
-                 (unless byte
-                   (return-from percent-decode-segment nil))
-                 (vector-push-extend byte buffer))))
-           (t
-             ;; Only ASCII travels the raw path; anything else has
-             ;; already lost its encoding. Refuse, never guess.
-             (let ((code (char-code ch)))
-               (if (< code 128)
-                 (vector-push-extend code buffer)
-                 (return-from percent-decode-segment nil)))))
-      finally
-      (return
-        (handler-case
-            (b:octets-to-string
-              (subseq buffer 0 (fill-pointer buffer))
-              :encoding :utf-8)
-          (error () nil))))))
-
-(defun public-segment-safe-p (segment)
-  ":private: NIL when a decoded path segment is empty, holds NUL, a
-C0 control or DEL, a decoded slash, or a backslash, or is .. or . —
-no request string becomes a filesystem path except through the file
-route's own joins, and a decoded %2F must not become one either."
-  (and segment
-    (plusp (length segment))
-    (not (find-if
-           (lambda (c)
-             (let ((code (char-code c)))
-               (or (< code 32) (= code 127))))
-           segment))
-    (not (position #\/ segment))
-    (not (position #\\ segment))
-    (not (member segment '(".." ".") :test #'string=))))
-
-(defun public-decode-segments (raw-segments)
-  ":private: Decode a list of raw segments; nil when any fails to
-decode or fails path safety."
-  (let ((segments
-          (loop for raw in raw-segments
-            collect (percent-decode-segment raw))))
-    (when (every #'public-segment-safe-p segments)
-      segments)))
 
 (defun public-headers-for (status kind)
   ":private: The headers every public response carries: caching by
@@ -2157,6 +2240,20 @@ Returns the values 200 / headers / file-plist / :file, or the 404."
           (public-not-found)))
       (public-not-found))))
 
+(defun public-favicon-route ()
+  ":private: /favicon.ico — delegates the model's :publisher :logo
+(/p/files/<type>/<path>) to public-file-route so it inherits guest
+authorization, exact image MIME type, caching, nosniff, HEAD support,
+and error handling; plain 404 when no logo is declared, guest login is
+off, or the file row is missing/private."
+  (let* ((logo (model-publisher-logo))
+         (groups (and (stringp logo)
+                   (nth-value 1
+                     (re:scan-to-strings "^/p/files/([^/]+)/(.+)$" logo)))))
+    (if groups
+      (public-file-route (aref groups 0) (aref groups 1))
+      (public-not-found))))
+
 (defun public-robots-body (origin)
   ":private: robots.txt: everything allowed, one absolute Sitemap
 line — the reason this is a route and not a file in web/public/."
@@ -2242,13 +2339,15 @@ an accepted few seconds of 500s (the adapter's boundary). 301, not
             (public-headers-for 200 :text)
             (public-robots-body origin)
             :text))
+        ((string= raw-path "/favicon.ico")
+          (public-favicon-route))
         (t (public-not-found)))))))
 
 (defun public-dispatcher (request)
   "The namespace boundary: claims a request only when the raw path is
-exactly /p, starts with /p/, or is exactly /sitemap.xml or
-/robots.txt; everything else returns nil so dispatch continues to the
-SPA (a raw prefix dispatcher for /p would also capture /posts and
+exactly /p, starts with /p/, or is exactly /sitemap.xml, /robots.txt,
+or /favicon.ico; everything else returns nil so dispatch continues to
+the SPA (a raw prefix dispatcher for /p would also capture /posts and
 /piano — do not use one)."
   (declare (ignore request))
   (when (public-claimed-path-p (public-raw-path))
@@ -2260,7 +2359,8 @@ SPA (a raw prefix dispatcher for /p would also capture /posts and
     (or (string= raw-path "/p")
       (u:starts-with raw-path "/p/")
       (string= raw-path "/sitemap.xml")
-      (string= raw-path "/robots.txt"))))
+      (string= raw-path "/robots.txt")
+      (string= raw-path "/favicon.ico"))))
 
 (defun open-public-file (path)
   ":private: Open PATH as octets and return the stream and its

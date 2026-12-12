@@ -8,9 +8,10 @@ All endpoints are defined in `lisp/rest.lisp` using Hunchentooth `define-easy-ha
 
 Rendered on request, no token, no script. The anonymous reach never exceeds the guest token's reach, and is a strict subset of it: eligibility requires `:guest-allowed t` *and* type-level guest read (`docs/model-reference.md` → Public pages).
 
-- `GET /p/` — the root index: one entry per eligible type. `GET /p/<type>/` — the type index (newest first, page description rendered). `GET /p/<type>/<uuid>` — one record (its View-form projection; no buttons, forms, or SPA chrome).
-- `GET /p/<type>/rss.xml` — the per-type RSS 2.0 feed (newest 50 items, full `<content:encoded>`, permalink guids).
+- `GET /p/` — the root index: one entry per eligible type. `GET /p/<type>/` — the type index (newest first, page description rendered). `GET /p/<type>/<uuid>` — one record (its View-form projection; no buttons, forms, or SPA chrome). HTML `<head>` carries `viewport`, optional `<link rel="icon">` (from `:publisher :logo`), Open Graph tags (including `og:image:alt` when caption/alt is non-blank), `twitter:card` (`summary_large_image` with an image, else `summary`), `article:published_time` / `article:modified_time`, optional `article:author` (when the declared author row is public) and `article:tag` (from `:keywords-field`; never `<meta name="keywords">`), and a `BlogPosting` JSON-LD block carrying optional `author` (`Person` + `url`), `publisher` (`Organization` + absolute `ImageObject` `logo`), and `keywords` (JSON array).
+- `GET /p/<type>/rss.xml` — the per-type RSS 2.0 feed (newest 50 items, full `<content:encoded>`, permalink guids, optional `<dc:creator>` from the author field, and optional `<category>` elements from `:keywords-field`).
 - `GET /p/files/<type>/<path>` — public file bytes: a guest-readable row of an fs-backed file type, extension whitelisted (png / jpg / jpeg / gif / webp as their image types, and pdf as `application/pdf`; svg and html are refused, since both can run script on the site's origin), always full 200s (no `Range`, no conditional requests). A private file and a missing file are both 404.
+- `GET /favicon.ico` — delegates the model's `:publisher :logo` (`/p/files/<type>/<path>`) through the public file route when `:guest-allowed t` and the row is guest-readable (returning the image's exact MIME type, `Cache-Control: public, max-age=3600`, `X-Content-Type-Options: nosniff`, and `HEAD` support); plain 404 (`no-store`) when no logo is declared, guest login is off, or the file row is missing/private (never the SPA shell).
 - `GET /sitemap.xml` — root, every eligible type index, every public record, with `<lastmod>`. 404 when the model has guest login off.
 - `GET /robots.txt` — `User-agent: *`, `Allow: /`, one absolute `Sitemap:` line.
 
@@ -157,11 +158,11 @@ Available types, each entry an object: `name` (string), `category` (`user` / `se
 
 ### `GET /api/info`
 
-Schema metadata, landing page resolution (per-user via `be-landing-page`). Includes the top-level settings (`:title`, `:name`, `:version`, `:domain`, `:domain-stg`, `:repl`, `:guest-allowed`, `:usage` as the author wrote it — defaults are not filled on the wire — with `:landing-page` resolved per user; `null` when the user can see no types). Carries optional `banner`, `footer`, and `heading` strings — the sanitized `:styling` slot values, each key omitted when the slot has no row or a blank value (never `null` / `[]`).
+Schema metadata, landing page resolution (per-user via `be-landing-page`). Includes the top-level settings (`:title`, `:name`, `:version`, `:domain`, `:domain-stg`, `:repl`, `:guest-allowed`, `:usage` as the author wrote it — defaults are not filled on the wire — with `:landing-page` resolved per user; `null` when the user can see no types). Carries an optional `publisher` object (`name`, optional `url` and `logo`, omitted when `:publisher` is not declared) and optional `banner`, `footer`, and `heading` strings — the sanitized `:styling` slot values, each key omitted when the slot has no row or a blank value (never `null` / `[]`).
 
 ### `GET /api/public-info`
 
-Public schema info (no auth required). Returns the model `title` and a `guest-allowed` JSON boolean (whether `:guest-allowed t` is set — the login screen uses it to offer / auto-run guest sign-in).
+Public schema info (no auth required). Returns the model `title`, a `guest-allowed` JSON boolean (whether `:guest-allowed t` is set — the login screen uses it to offer / auto-run guest sign-in), a `guest-auto` JSON boolean (whether the frontend may auto-login as guest; defaults `true`), and an optional `favicon` string (the `:publisher :logo` path when `:guest-allowed t` is enabled; omitted when no logo is declared or guest login is off, never `null` / `[]`).
 
 ### `GET /api/css-variables`
 

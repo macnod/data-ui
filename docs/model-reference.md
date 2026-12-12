@@ -91,13 +91,14 @@ What a number literal may look like: see the token rule above — the "any numbe
 
 ## Top-level keys
 
-Recognized keys: `*top-level-keys*` = `(:title :name :version :domain :domain-stg :repl :guest-allowed :guest-auto :api-roles :landing-page :new-roles :usage)`.
+Recognized keys: `*top-level-keys*` = `(:title :publisher :name :version :domain :domain-stg :repl :guest-allowed :guest-auto :api-roles :landing-page :new-roles :usage)`.
 
 `:types` is required alongside those settings but is handled separately by `compile-model`. Any other root key is ignored by `top-level-settings`.
 
 | Key | Required | Value | Consumed by |
 |-----|----------|-------|-------------|
 | `:title` | yes | string (display title; restricted charset) | page title, deploy |
+| `:publisher` | no | non-empty plist with `:name` (required, non-blank string, no control chars), optional `:url` (absolute `http://` or `https://` URL, no whitespace/controls/userinfo), optional `:logo` (site-absolute `/p/files/<type>/<path>` with lowercase image extension `png`/`jpg`/`jpeg`/`gif`/`webp`, safe segments, no query/fragment/trailing `/`, where `<type>` names a `:tree t :is-leaf t :fs-backed t` type in `:types`); explicit `nil` or `()` is a compile error | public page footer, JSON-LD `publisher` (`Organization` + absolute `ImageObject` logo), public `<link rel="icon">`, `GET /favicon.ico`, `/api/public-info` (`favicon` when `:guest-allowed t`), `/api/info` (`publisher` omitted when absent) |
 | `:name` | yes | string `^[a-z][-a-z0-9]*`; `profile` and `profile-*` are reserved | deploy tag/namespace `dataui-<name>` |
 | `:version` | yes | string (semver-ish) | image tag |
 | `:domain` | yes | FQDN-like string | HAProxy map, TLS host |
@@ -159,6 +160,8 @@ Under `:types`, each entry is `type-key` → plist.
 | `:type-roles` | RBAC roles for the type | list of role-name strings, or `(role-name perm…)` forms. Missing roles are created. `"admin"` is always added |
 | `:default-sort` | Sort used when a list request sends none | `(:field :asc\|:desc)`; direction optional, defaults `:asc` (**always write the direction**: omitted means `:asc` even on measures, where the automatic policy is `:desc`). Field must exist and be `:sortable t` (compile error otherwise). Absent = current behavior (id-ASC on base types, first-sortable-measure `:desc` on rollups). An explicit request sort always wins. Applies to every `be-list` read of the type with no request sort, including `allowed-values` FK option lists targeting it |
 | `:title-field` | Names a row for the `:usage` log detail | a field keyword; the field must exist and be `:column t` (compile error otherwise; forbidden on rollups — usage events never target one). The `:usage` `:detail` prefix for `view` / `insert` / `update` / `delete` / `action` becomes `"<title-field value> / <uuid>"` (plus the button key for `action`) when the row's value is non-blank; per-row fallback to the identity coalesce when blank, and models without `:title-field` keep the identity coalesce unchanged |
+| `:author-field` | Declares the field supplying a record's public author | a field keyword naming a singular `:target` field (targeting any type such as `:authors` or `:users`) or a plain `:type :text` field (non-`:join-table`, non-`:list`), excluding base fields (`:id`, `:created-at`, `:updated-at`), `:roles`, `:password`/`:file`/`:button`/`:list` types, and `:hidden`/`:image`/`:image-list`/`:markdown`/`:file`/`:button`/`:password-new`/`:password-read` widgets; must appear in `:view-form`; forbidden on rollups, pages, `:internal`, `:is-joiner`, `:tree`, and `:user-setting` types. Populates the public meta line (linked to `/p/<target>/<uuid>` when targeting a non-`:users` public type whose referenced row is guest-readable), JSON-LD `author` (`Person`, with `url` when public), `<meta property="article:author">`, and RSS `<dc:creator>`, and is omitted from the bottom `<dl>`. Authoritative when declared (no fallback when NULL/blank); when omitted, falls back to the first singular `:target :users` field in `:view-form` order |
+| `:keywords-field` | Declares the field supplying a record's public keywords | a field keyword naming a list field (`:join-table` or `:type :list`) or a `:type :text` field (comma-separated or single value), excluding base fields, `:roles`, `:password`/`:file`/`:button` types, and `:hidden`/`:image`/`:image-list`/`:markdown`/`:file`/`:button`/`:password-new`/`:password-read` widgets; must appear in `:view-form`; forbidden on rollups, pages, `:internal`, `:is-joiner`, `:tree`, and `:user-setting` types. Feeds JSON-LD `keywords` (array of strings), `<meta property="article:tag">`, and RSS `<category>` (never `<meta name="keywords">`); stays visible in the page's `<dl>`. When omitted, no keywords are emitted — never guesses from a field named `:tags` |
 | `:views` | Named join views | plist; see [Views](#views). Default if omitted (non-joiner): `(:main (:tables (<type-key>)))` |
 | `:fields` | Field definitions | plist; see [Fields](#fields) |
 | `:list-form` / `:add-form` / `:update-form` / `:view-form` | FE form specs | `(:fields t)` or `(:fields (:a :b))`; absent/nil → no form. Absent `:view-form` means no row click opens a record (no fallback); forbidden on rollups |
@@ -376,7 +379,7 @@ Always a list of 4-tuples, `(table column op value)`, even for one clause. No si
 
 ### Incompatible keys
 
-`:table`, type-level `:type`, `:tree` / `:fs-backed` / `:is-leaf` / `:parent-type`, lifecycle slots, `:write-to`, `:create` / `:update` / `:delete`, `:add-form` / `:update-form` / `:view-form` (even nil), extra views beyond `:main`, author `:id`, `:column t`, `:button` fields, `:suppress-roles nil`, type-level `:user-setting` / `:is-joiner` / `:built-in`, and on fields: `:action`, `:validations`, `:compose-string`, `:compose`, `:autofill`, `:source-all`, `:write-to`, `:join-table`, `:target`, `:identity t`. `:grain` or `:filter` on a non-rollup type is also a compile error.
+`:table`, type-level `:type`, `:tree` / `:fs-backed` / `:is-leaf` / `:parent-type`, lifecycle slots, `:write-to`, `:title-field`, `:author-field`, `:keywords-field`, `:create` / `:update` / `:delete`, `:add-form` / `:update-form` / `:view-form` (even nil), extra views beyond `:main`, author `:id`, `:column t`, `:button` fields, `:suppress-roles nil`, type-level `:user-setting` / `:is-joiner` / `:built-in`, and on fields: `:action`, `:validations`, `:compose-string`, `:compose`, `:autofill`, `:source-all`, `:write-to`, `:join-table`, `:target`, `:identity t`. `:grain` or `:filter` on a non-rollup type is also a compile error.
 
 ### Runtime behavior
 
@@ -429,7 +432,7 @@ Prose an app user is meant to edit — About page, house style guide, landing bl
 
 `:page t` is the sole declaration (the `:rollup t` precedent): `:type :page`, `:table nil`, and an explicit `:page nil` are compile errors, and `:page t` with `:rollup t` is a compile error. `:of` names the content type and is page-only vocabulary (a compile error anywhere else, including on rollups). `:of` must name an ordinary author table type: present in the model, not the page itself, not a rollup, not another page, not `:base` / `:built-in` / `:internal` / `:is-joiner` / `:tree` / `:fs-backed`. A page of `:users` or of a directory is out of v1.
 
-Rejected on a page, even as `nil` where noted: `:table`, type-level `:type`, `:grain`, `:views`, `:tree` / `:fs-backed` / `:is-leaf` / `:parent-type`, `:user-setting` / `:is-joiner` / `:built-in` / `:base` / `:internal`, lifecycle slots, `:write-to`, `:title-field`, `:default-sort`, `:page-description` / `:page-description-open`, `:list-form` / `:add-form` / `:update-form` (key membership — absent `:list-form` is already structurally list-less, so no suppression mechanism is needed, and the page does not use `:hide-list` because it has no list to hide), a type-level `:children`, a type-level `:via`, and the compiler-owned keys (`:table-name`, the DDL/DML artifacts, and the computed `:page-table` / `:page-columns` / `:page-where` / `:page-params`). `:create` / `:update` / `:delete` must be absent or nil; author `:suppress-roles nil` and `:display nil` are errors (a page is visible or it is not a page); an explicit `:category` other than `:user` is an error — the Home strip is the page surface.
+Rejected on a page, even as `nil` where noted: `:table`, type-level `:type`, `:grain`, `:views`, `:tree` / `:fs-backed` / `:is-leaf` / `:parent-type`, `:user-setting` / `:is-joiner` / `:built-in` / `:base` / `:internal`, lifecycle slots, `:write-to`, `:title-field`, `:author-field`, `:keywords-field`, `:default-sort`, `:page-description` / `:page-description-open`, `:list-form` / `:add-form` / `:update-form` (key membership — absent `:list-form` is already structurally list-less, so no suppression mechanism is needed, and the page does not use `:hide-list` because it has no list to hide), a type-level `:children`, a type-level `:via`, and the compiler-owned keys (`:table-name`, the DDL/DML artifacts, and the computed `:page-table` / `:page-columns` / `:page-where` / `:page-params`). `:create` / `:update` / `:delete` must be absent or nil; author `:suppress-roles nil` and `:display nil` are errors (a page is visible or it is not a page); an explicit `:category` other than `:user` is an error — the Home strip is the page surface.
 
 ### Row selection (`:filter`)
 
@@ -1228,11 +1231,48 @@ A type is eligible when all of these hold:
 
 The rendered projection is the type's own `:view-form`, filtered a second time: `:password`, `:file`, and `:button` fields, `:widget :hidden` fields, `:roles`, `:id`, and the timestamps never render. Timestamps come from a separate query — an explicit `:view-form :fields` list carries only the named fields, so nothing downstream could recover them. A declared `:view-form :children` region renders the child rows (unpaged, through the child's own `:view-form`, default sort `(:created-at :asc)` when the region omits `:sort`). Forward FK fields render as links to the target's public page when the target is itself eligible (targets of `:users` never link); two singular targets on one type render as text. Image widgets draw one `<figure>` per stored file after the Markdown fields: an image as `/p/files/<asset-type>/<path>` with its authored caption (`:ui :caption`) as `<figcaption>` and alt text, else the file name as alt text; an `:image-list` in stored-path order (codepoint order of the whole path, case-sensitive); a file the route does not serve as an image (a PDF) as a file card with a new-tab link when the route serves it; and never again in the relations list — neither a gallery's run nor a `:target` cover's row. The route authorizes the file row as guest at fetch time, so a private image is a 404 at fetch, never a leak; external and `data:` markdown images become alt text.
 
-Markdown bodies are rendered by a custom walker that escapes all text and passes every URL through one policy: relative `/p/` paths, fragments, clean `mailto:`, and credential-free absolute `http`/`https` links render; `javascript:`, `data:`, `file:`, `vbscript:`, protocol-relative, and credentialed URLs print their label as text. Raw HTML in a body is visible escaped text, never markup. Fenced code blocks and tables render (no syntax coloring).
+Markdown bodies are rendered by a custom walker that escapes all text and passes every URL through one policy: relative `/p/` paths, fragments, clean `mailto:`, and credential-free absolute `http`/`https` links render; `javascript:`, `data:`, `file:`, `vbscript:`, protocol-relative, and credentialed URLs print their label as text. Raw HTML in a body is visible escaped text, never markup. Fenced code blocks and tables render (no syntax coloring). An email autolink (`<a@b.example>`) renders as a `mailto:` link whose text is the address. The page recognizes fewer autolinks than the app's Markdown (react-markdown + remark-gfm): an address with anything but letters and digits before the `@` (such as `<first.last@example.com>`), the URI form `<mailto:a@b.example>`, and a bare address or URL all link in the app and print as text on `/p/`.
 
 Public files: only whitelisted extensions (png, jpg, jpeg, gif, webp as images, and pdf; svg and html are refused, since both can run script on the site's origin) of a guest-readable fs-backed file row, always as full 200s. The preview image — `og:image` and the JSON-LD `image` alike — is the record's first image figure, else its first inline Markdown image the file route serves as an image.
 
 The wire records of a public type (from `/api/list` and `/api/item`) carry a `public-url` string — the absolute `/p/<type>/<uuid>` page for that row, computed from a fresh guest-read check; the key is omitted when there is no public page. `:public-url` is a reserved field name (like `:update`, `:delete`, and `:hide-list`) — an author field of that name is a compile error naming the collision.
+
+### Making a model findable
+
+Only public-facing models such as a blog, publication, or public catalog should declare these keys; private and internal tool models declare none, and nothing in this section is required for a valid model.
+
+Checklist for a public-facing model:
+
+- Enable public access at the top level with `:guest-allowed t` and `:api-roles ("logged-in" "public")` (add `:guest-auto nil` if visitors should see the login screen first instead of auto-entering as guest).
+- Make each public content type eligible by giving it `:display t`, including `"public"` in its `:type-roles`, and declaring a `:view-form` naming every field that should appear on `/p/` (and excluding internal or private fields).
+- Declare top-level `:publisher` with `:name` and optional `:url` and `:logo` (`/p/files/<type>/<path>` referencing a guest-readable image on a `:tree t :is-leaf t :fs-backed t` type, with `"public"` on its directory root and image row). `:publisher :logo` also drives the site favicon on both `/p/` and the SPA (`/favicon.ico` and `/api/public-info`).
+- Model authors with a dedicated public `:authors` type (or a `:users` target or plain `:type :text` byline field) and declare `:author-field <field-key>` on the content type (included in `:view-form`). When targeting a non-`:users` public type whose row is guest-readable, the byline links to `/p/<target>/<uuid>`, JSON-LD `author` includes `url`, and the head emits `article:author`; a private author row or plain-text byline renders unlinked with name only.
+- Model tags or topics with a `:join-table` / `:type :list` field or a comma-separated `:type :text` field and declare `:keywords-field <field-key>` on the content type (included in `:view-form`). Without `:keywords-field`, no keywords are emitted — the renderer never guesses from a field named `:tags`.
+- Give image fields `:ui (:caption <caption-field>)` (or write meaningful inline Markdown alt labels) so figures and `og:image:alt` carry descriptive text rather than empty alt or raw filenames.
+- Optionally populate the built-in `:styling` rows `"banner"` and `"footer"` at runtime for custom site header/footer HTML.
+
+Positional rules the renderer applies automatically:
+
+- **Record title (`public-title`)**: tries (1) the first `:identity t` field in model field order (not `:view-form` order) whose projected value is a non-blank string, else (2) the first non-blank plain-text line of the first string-valued `:widget :markdown` field in `:view-form` order (`first-markdown-field` skips markdown fields whose value is not a string), else (3) the humanized type key plus the first eight characters of the UUID.
+- **Meta description (`public-description`)**: takes the plain text of that same first string-valued `:widget :markdown` field in `:view-form` order — falling back to `public-title` when no markdown field qualifies — collapsed to one line and capped at 200 characters (cutting on the last space at or after index 160 of the 200-character window when one exists, else hard-cutting at 200, and omitting description tags when empty).
+- **Preview image (`og:image` and JSON-LD `image`)**: takes the first `:image`-kind figure in `:view-form` order (paths sorted within `:image-list`, skipping non-image file cards), else the first inline Markdown image accepted by the file route in `:view-form` and document order.
+- **`og:image:alt`**: takes that preview image's `:ui :caption` (for figure images) or non-blank collapsed inline Markdown alt label (omitted when blank).
+- **Site name (`og:site_name` and `<title>` suffix)**: comes from top-level `:title`.
+- **Undeclared author fallback**: when a type omits `:author-field`, the renderer falls back to the first singular `:target :users` field in `:view-form` order (unlinked).
+
+| Head / JSON-LD / RSS output | Supplied by in the model |
+|-----------------------------|--------------------------|
+| `<meta name="viewport">`, `<meta name="twitter:card">` | Always emitted (`summary_large_image` when a preview image exists, else `summary`) |
+| `<title>`, `og:title`, JSON-LD `headline`, RSS `<title>` | `public-title` (plus top-level `:title` on HTML `<title>`) |
+| `<meta name="description">`, `og:description`, RSS `<description>` | `public-description` (or type `:page-description` on type index / RSS channel) |
+| `og:site_name` | Top-level `:title` |
+| `<link rel="icon">`, `GET /favicon.ico`, `/api/public-info` `favicon` | Top-level `:publisher :logo` (served when `:guest-allowed t` and guest-readable) |
+| Site footer publisher, JSON-LD `publisher` (`Organization` + `ImageObject` `logo`) | Top-level `:publisher` (`:name`, `:url`, `:logo`) |
+| `og:image`, JSON-LD `image`, `og:image:alt` | First `:image` figure (and `:ui :caption`), else first inline Markdown image (and non-blank alt label) |
+| Meta-line byline, JSON-LD `author` (`Person` + `url`), `article:author`, RSS `<dc:creator>` | Type `:author-field` (or first singular `:target :users` field in `:view-form` order when omitted) |
+| JSON-LD `keywords`, `article:tag`, RSS `<category>` | Type `:keywords-field` (omitted when undeclared; `<meta name="keywords">` is never emitted) |
+| `article:published_time`, `article:modified_time`, JSON-LD `datePublished` / `dateModified`, RSS `<pubDate>` | Record `:created-at` and `:updated-at` timestamps |
+| Site header banner and footer block | Built-in `:styling` rows `"banner"` and `"footer"` |
 
 ---
 
@@ -1605,9 +1645,9 @@ The directory type this leaf hangs from should carry `"public"` in `:type-roles`
 
 ## Quick key index
 
-**Top-level:** `:title` `:name` `:version` `:domain` `:domain-stg` `:repl` `:guest-allowed` `:guest-auto` `:api-roles` `:landing-page` `:new-roles` `:usage` `:types`
+**Top-level:** `:title` `:publisher` `:name` `:version` `:domain` `:domain-stg` `:repl` `:guest-allowed` `:guest-auto` `:api-roles` `:landing-page` `:new-roles` `:usage` `:types`
 
-**Type:** `:table` `:create` `:update` `:delete` `:display` `:type-roles` `:default-sort` `:title-field` `:views` `:fields` `:list-form` `:add-form` `:update-form` `:view-form` `:tree` `:is-leaf` `:parent-type` `:fs-backed` `:user-setting` `:suppress-roles` `:category` `:base` `:built-in` `:internal` `:is-joiner` `:rollup` `:grain` `:filter` `:page` `:of` `:page-description` `:page-description-open` lifecycle slots
+**Type:** `:table` `:create` `:update` `:delete` `:display` `:type-roles` `:default-sort` `:title-field` `:author-field` `:keywords-field` `:views` `:fields` `:list-form` `:add-form` `:update-form` `:view-form` `:tree` `:is-leaf` `:parent-type` `:fs-backed` `:user-setting` `:suppress-roles` `:category` `:base` `:built-in` `:internal` `:is-joiner` `:rollup` `:grain` `:filter` `:page` `:of` `:page-description` `:page-description-open` lifecycle slots
 
 **Form:** `:fields` `:hide-list` `:children` (`:view-form` only)
 

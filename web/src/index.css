@@ -490,6 +490,48 @@ td input[type='checkbox'].row-select {
   }
 }
 
+/* Region table (web/src/App.tsx, Region): the collapsed cells'
+   clamp, moved here from their inline style so the phone block
+   below can override it. Desktop identical: same four
+   properties, same cells. No box-sizing is set in
+   web/src/index.css (the one border-box in web/src is
+   FileTile's own inline div, App.tsx:2009, and box-sizing is
+   non-inherited, so it never reaches these cells), so the 22rem
+   max-width is the content box: + 2x8px cell padding + 1px
+   border = 369px, the floor a clamped title gives the
+   single-column table (the 2026-12-10 probe measured exactly
+   this for its clamped column). */
+.region-table > tbody > tr.row-clickable > td {
+  max-width: 22rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  /* Phone: single-column the region table. Hiding every column
+     but the first drops the other columns' floors; child
+     combinators keep the rule off the markdown tables nested
+     inside the expanded row; the expanded row's sole <td> is a
+     first-child and survives. */
+  .region-table > thead > tr > th:not(:first-child),
+  .region-table > tbody > tr > td:not(:first-child) {
+    display: none;
+  }
+
+  /* The kept column wraps instead of clipping: the 22rem +
+     nowrap clamp floored a 45+ char title's column at 369px,
+     which with the region's 64px left inset overflows a 390px
+     viewport. anywhere (not break-word) so long tokens also
+     stop setting the floor. The expanded row's <tr> carries no
+     row-clickable class, so this does not touch its prose. */
+  .region-table > tbody > tr.row-clickable > td:first-child {
+    white-space: normal;
+    max-width: none;
+    overflow-wrap: anywhere;
+  }
+}
+
 /* --- Field help (:ui :help) --- */
 
 /* The "?" toggle rides inline after the label text. */

@@ -19,8 +19,9 @@ DNS label (todo.x.com -> todo-stg.x.com). Assumes DOMAIN already passed the
     (concatenate 'string first "-stg" rest)))
 
 (defparameter *top-level-keys*
-  '(:title :name :version :domain :domain-stg :repl :guest-allowed
-    :guest-auto :api-roles :landing-page :new-roles :usage))
+  '(:title :publisher :name :version :domain :domain-stg :repl
+    :guest-allowed :guest-auto :api-roles :landing-page :new-roles
+    :usage))
 
 (defun parse-number (s)
   ":private: Parses S into a number. Returns the number upon success, or NIL if
@@ -5038,6 +5039,125 @@ real column); it must be a keyword naming an existing field with
                against the table)."
               ~field-key ~type-key)))))))
 
+(defun valid-view-form-includes-field (type-key type-def declaration-key field-key)
+  ":private: Require FIELD-KEY to appear in TYPE-DEF's :view-form (:fields t
+or named in the :fields list) so a public-metadata declaration can never
+silently fail to project. Signals report-e otherwise."
+  (let ((view-fields (u:tree-get type-def :view-form :fields)))
+    (unless (or (eq view-fields t)
+              (and (listp view-fields) (member field-key view-fields)))
+      (report-e "valid-view-form-includes-field"
+        "~s ~s on type ~s must be included in :view-form."
+        ~declaration-key ~field-key ~type-key))))
+
+(defun valid-public-metadata-type (type-key type-def declaration-key)
+  ":private: Reject public-metadata declarations (:author-field,
+:keywords-field) on :internal, :is-joiner, :tree, or :user-setting types.
+Signals report-e."
+  (dolist (flag '(:internal :is-joiner :tree :user-setting))
+    (when (getf type-def flag)
+      (report-e "valid-public-metadata-type"
+        "~s is not allowed on ~s type ~s."
+        ~declaration-key ~flag ~type-key))))
+
+(defun valid-author-field (type-key type-def)
+  ":private: Validate an :author-field declaration against the compiled
+TYPE-DEF. Must name a projected singular-target field or plain :type :text
+field (not a base field, not :roles, not a forbidden type or widget), on an
+ordinary non-internal/non-tree/non-user-setting type, included in :view-form.
+Signals report-e."
+  (when (member :author-field (u:plist-keys type-def))
+    (valid-public-metadata-type type-key type-def :author-field)
+    (let ((field-key (getf type-def :author-field)))
+      (unless (keywordp field-key)
+        (report-e "valid-author-field"
+          ":author-field on type ~s must be a field keyword, got ~s."
+          ~type-key ~field-key))
+      (when (eq field-key :roles)
+        (report-e "valid-author-field"
+          ":author-field on type ~s cannot name :roles."
+          ~type-key ~field-key))
+      (let ((field-def (u:tree-get type-def :fields field-key)))
+        (unless field-def
+          (report-e "valid-author-field"
+            ":author-field on type ~s names an unknown field ~s."
+            ~type-key ~field-key))
+        (when (or (getf field-def :base-field)
+                (member field-key '(:id :created-at :updated-at)))
+          (report-e "valid-author-field"
+            ":author-field on type ~s cannot name base field ~s."
+            ~type-key ~field-key))
+        (let ((field-type (getf field-def :type))
+              (widget (u:tree-get field-def :ui :widget)))
+          (when (member field-type '(:password :file :button :list))
+            (report-e "valid-author-field"
+              ":author-field ~s on type ~s cannot have type ~s."
+              ~field-key ~type-key ~field-type))
+          (when (member widget
+                  '(:hidden :image :image-list :markdown :file :button
+                    :password-new :password-read))
+            (report-e "valid-author-field"
+              ":author-field ~s on type ~s cannot use widget ~s."
+              ~field-key ~type-key ~widget))
+          (unless (or (target-singular-p field-def)
+                    (and (eq field-type :text)
+                      (not (getf field-def :join-table))))
+            (report-e "valid-author-field"
+              ":author-field ~s on type ~s must be a singular :target field ~
+               or a plain :type :text field."
+              ~field-key ~type-key))))
+      (valid-view-form-includes-field type-key type-def :author-field
+        field-key))))
+
+(defun valid-keywords-field (type-key type-def)
+  ":private: Validate a :keywords-field declaration against the compiled
+TYPE-DEF. Must name a projected list field (:join-table or :type :list) or
+:type :text field (not a base field, not :roles, not a forbidden type or
+widget), on an ordinary non-internal/non-tree/non-user-setting type,
+included in :view-form. Signals report-e."
+  (when (member :keywords-field (u:plist-keys type-def))
+    (valid-public-metadata-type type-key type-def :keywords-field)
+    (let ((field-key (getf type-def :keywords-field)))
+      (unless (keywordp field-key)
+        (report-e "valid-keywords-field"
+          ":keywords-field on type ~s must be a field keyword, got ~s."
+          ~type-key ~field-key))
+      (when (eq field-key :roles)
+        (report-e "valid-keywords-field"
+          ":keywords-field on type ~s cannot name :roles."
+          ~type-key ~field-key))
+      (let ((field-def (u:tree-get type-def :fields field-key)))
+        (unless field-def
+          (report-e "valid-keywords-field"
+            ":keywords-field on type ~s names an unknown field ~s."
+            ~type-key ~field-key))
+        (when (or (getf field-def :base-field)
+                (member field-key '(:id :created-at :updated-at)))
+          (report-e "valid-keywords-field"
+            ":keywords-field on type ~s cannot name base field ~s."
+            ~type-key ~field-key))
+        (let ((field-type (getf field-def :type))
+              (widget (u:tree-get field-def :ui :widget)))
+          (when (member field-type '(:password :file :button))
+            (report-e "valid-keywords-field"
+              ":keywords-field ~s on type ~s cannot have type ~s."
+              ~field-key ~type-key ~field-type))
+          (when (member widget
+                  '(:hidden :image :image-list :markdown :file :button
+                    :password-new :password-read))
+            (report-e "valid-keywords-field"
+              ":keywords-field ~s on type ~s cannot use widget ~s."
+              ~field-key ~type-key ~widget))
+          (unless (or (getf field-def :join-table)
+                    (eq field-type :list)
+                    (eq field-type :text))
+            (report-e "valid-keywords-field"
+              ":keywords-field ~s on type ~s must be a list field ~
+               (:join-table or :type :list) or a :type :text field."
+              ~field-key ~type-key))))
+      (valid-view-form-includes-field type-key type-def :keywords-field
+        field-key))))
+
 (defun valid-page-description (type-key type-def)
   ":private: Validate :page-description / :page-description-open on
 TYPE-DEF. :page-description, when present, must be a string that
@@ -5273,6 +5393,12 @@ the first violation."
       ":title-field is not allowed on rollup type ~s; usage ~
        events never target a rollup."
       ~type-key))
+  (dolist (key '(:author-field :keywords-field))
+    (when (u:has (u:plist-keys type-def) key)
+      (report-e "valid-rollup-matrix"
+        "~s is not allowed on rollup type ~s; rollups have no ~
+         public pages."
+        ~key ~type-key)))
   (when (and (u:has (u:plist-keys type-def) :suppress-roles)
           (null (getf type-def :suppress-roles)))
     (report-e "valid-rollup-matrix"
@@ -6042,8 +6168,8 @@ matrix's own rejection is the check that names pages."
         (of-type (getf type-def :of)))
     ;; -- incompatible keys, rejected by key membership --
     (dolist (key '(:table :type :grain :views :children :via
-                   :write-to :title-field :default-sort
-                   :page-description :page-description-open
+                   :write-to :title-field :author-field :keywords-field
+                   :default-sort :page-description :page-description-open
                    :list-form :add-form :update-form))
       (when (member key keys)
         (report-e "valid-page-matrix"
@@ -6674,6 +6800,8 @@ legal. Signals report-e."
       (valid-hide-list type-key final-def)
       (valid-default-sort type-key final-def)
       (valid-title-field type-key final-def)
+      (valid-author-field type-key final-def)
+      (valid-keywords-field type-key final-def)
       (valid-path-field-widget type-key final-def)
       ;; Belt-only on today's rollup matrix (:target is forbidden on
       ;; rollup fields, so has-reference finds nothing); kept so a
@@ -7462,6 +7590,131 @@ names. Returns VALUE unchanged."
       do (error "~(~s~) value ~s does not look like a ~(~a~)."
            key value key))))
 
+(defparameter *publisher-keys* '(:name :url :logo)
+  ":private: Recognized sub-keys of the top-level :publisher plist.")
+
+(defun valid-publisher-url (url)
+  ":private: Validate :publisher :url: a non-empty absolute http:// or
+https:// URL with no whitespace, control characters, or userinfo.
+Signals report-e."
+  (unless (and (stringp url) (plusp (length url)))
+    (report-e "valid-publisher-url"
+      ":publisher :url must be a non-empty string, got ~s."
+      ~url))
+  (when (find-if (lambda (c)
+                   (let ((code (char-code c)))
+                     (or (<= code 32) (= code 127))))
+          url)
+    (report-e "valid-publisher-url"
+      ":publisher :url must not contain whitespace or control characters, got ~a."
+      ~url))
+  (unless (re:scan "^(?i)https?://[^/@?#]+([/?#].*)?$" url)
+    (report-e "valid-publisher-url"
+      ":publisher :url must be an absolute http:// or https:// URL ~
+       without userinfo, got ~a."
+      ~url))
+  url)
+
+(defun valid-publisher-logo (logo &optional (types nil types-p))
+  ":private: Validate :publisher :logo: a site-absolute
+/p/files/<type>/<path> path with no whitespace, controls, ?, #, or trailing /,
+safe decoded segments, a lowercase image extension accepted by
+public-file-kind, and (when TYPES is supplied) <type> naming a :tree t
+:is-leaf t :fs-backed t type in TYPES. Signals report-e."
+  (unless (and (stringp logo) (plusp (length logo)))
+    (report-e "valid-publisher-logo"
+      ":publisher :logo must be a non-empty string, got ~s."
+      ~logo))
+  (when (find-if (lambda (c)
+                   (let ((code (char-code c)))
+                     (or (<= code 32) (= code 127))))
+          logo)
+    (report-e "valid-publisher-logo"
+      ":publisher :logo must not contain whitespace or control characters, got ~a."
+      ~logo))
+  (when (or (position #\? logo) (position #\# logo))
+    (report-e "valid-publisher-logo"
+      ":publisher :logo must not contain query or fragment components, got ~a."
+      ~logo))
+  (when (u:ends-with logo "/")
+    (report-e "valid-publisher-logo"
+      ":publisher :logo must not end with /, got ~a."
+      ~logo))
+  (let ((groups (nth-value 1
+                  (re:scan-to-strings "^/p/files/([a-zA-Z0-9-]+)/(.+)$"
+                    logo))))
+    (unless groups
+      (report-e "valid-publisher-logo"
+        ":publisher :logo must be a site-absolute /p/files/<type>/<path> ~
+         path, got ~a."
+        ~logo))
+    (let* ((type-seg (aref groups 0))
+           (path-part (aref groups 1))
+           (segments (public-decode-segments (re:split "/" path-part))))
+      (unless segments
+        (report-e "valid-publisher-logo"
+          ":publisher :logo contains invalid or unsafe path segments, got ~a."
+          ~logo))
+      (let ((decoded-path (format nil "/~{~a~^/~}" segments)))
+        (unless (eq :image (public-file-kind decoded-path))
+          (report-e "valid-publisher-logo"
+            ":publisher :logo must have a lowercase image extension ~
+             (png, jpg, jpeg, gif, webp), got ~a."
+            ~logo)))
+      (when types-p
+        (let* ((type-key (u:make-keyword type-seg))
+               (type-def (and (u:plistp types) (getf types type-key))))
+          (unless (and type-def
+                    (getf type-def :tree)
+                    (getf type-def :is-leaf)
+                    (getf type-def :fs-backed))
+            (report-e "valid-publisher-logo"
+              ":publisher :logo type ~s must name a :tree t :is-leaf t ~
+               :fs-backed t type in :types."
+              ~type-key logo))))))
+  logo)
+
+(defun valid-publisher (value &optional (types nil types-p))
+  ":private: Validate a top-level :publisher plist: non-empty plist, no
+repeated keys, closed sub-key set *publisher-keys* (:name :url :logo),
+required non-blank :name with no C0 controls or DEL, optional valid :url,
+optional valid :logo (checked against TYPES when supplied). Returns VALUE
+unchanged. Signals report-e."
+  (unless (and value (u:plistp value))
+    (report-e "valid-publisher"
+      ":publisher must be a non-empty plist, e.g. (:name \"...\"), got ~s."
+      ~value))
+  (let ((repeated (plist-repeated-keys value)))
+    (when repeated
+      (report-e "valid-publisher"
+        ":publisher has repeated keys ~{~s~^, ~}."
+        ~repeated)))
+  (let* ((keys (u:plist-keys value))
+         (extra (remove-if (lambda (k) (member k *publisher-keys*)) keys)))
+    (when extra
+      (report-e "valid-publisher"
+        ":publisher has unknown keys ~{~s~^, ~}."
+        ~extra))
+    (let ((name (getf value :name)))
+      (unless (and (stringp name) (plusp (length (u:trim name))))
+        (report-e "valid-publisher"
+          ":publisher :name is required and must be a non-blank string, got ~s."
+          ~name))
+      (when (find-if (lambda (c)
+                       (let ((code (char-code c)))
+                         (or (< code 32) (= code 127))))
+              name)
+        (report-e "valid-publisher"
+          ":publisher :name must not contain control characters, got ~a."
+          ~name)))
+    (when (member :url keys)
+      (valid-publisher-url (getf value :url)))
+    (when (member :logo keys)
+      (if types-p
+        (valid-publisher-logo (getf value :logo) types)
+        (valid-publisher-logo (getf value :logo)))))
+  value)
+
 (defvar *usage-states* '(:on :off)
   ":private: Closed state vocabulary for the top-level :usage key.")
 
@@ -7524,6 +7777,9 @@ VALUE unchanged."
         (valid-top-level-value
           key value
           "^[a-zA-Z0-9][-a-zA-Z0-9+_',.?/`~!@#$%^&*()+=\\[\\]\\{\\}]*"))
+      (:publisher
+        (when (member :publisher (u:plist-keys model))
+          (valid-publisher value (getf model :types))))
       (:name
         (valid-top-level-value key value "^[a-z][-a-z0-9]*")
         ;; "profile" and "profile-*" deploy as dataui-profile[-*],
@@ -7690,4 +7946,26 @@ usage-sweep consults this on every sweep."
 (defun model-landing-page ()
   "Configured (not user-resolved) landing type, or NIL."
   (getf *top-level-settings* :landing-page))
+
+(defun model-publisher ()
+  "Declared top-level :publisher plist, or NIL."
+  (getf *top-level-settings* :publisher))
+
+(defun model-publisher-name ()
+  "Declared :publisher :name string, or NIL."
+  (u:tree-get *top-level-settings* :publisher :name))
+
+(defun model-publisher-url ()
+  "Declared :publisher :url string, or NIL."
+  (u:tree-get *top-level-settings* :publisher :url))
+
+(defun model-publisher-logo ()
+  "Declared :publisher :logo path string, or NIL."
+  (u:tree-get *top-level-settings* :publisher :logo))
+
+(defun model-favicon-path ()
+  "The public favicon path when guest login is enabled and :publisher :logo
+is declared, or NIL."
+  (when (model-guest-allowed)
+    (model-publisher-logo)))
 

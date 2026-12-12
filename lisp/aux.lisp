@@ -507,3 +507,108 @@ moved off ~/.local/state/data-ui-deploy when DATA_UI_STATE was introduced."
             (u:getenv "DATA_UI_STATE" :default "/data/data-ui")
             "deploy" model-name "secrets.env"))))
     (file-error () nil)))
+
+;;
+;; BEGIN Public file classification and segment decoding
+;;
+
+(defparameter *public-file-content-types*
+  '(("png" . "image/png")
+    ("jpg" . "image/jpeg")
+    ("jpeg" . "image/jpeg")
+    ("gif" . "image/gif")
+    ("webp" . "image/webp")
+    ("pdf" . "application/pdf"))
+  "The public file route's extension whitelist: the stored path's
+extension (the route does not sniff bytes) must name one of these, so
+the public route cannot become a generic download path. svg and html
+are refused: both can run script on the site's origin.")
+
+(defun public-file-content-type (path)
+  ":private: The Content-Type the public file route sends for a
+stored PATH — its extension in the route's whitelist — or nil when
+the route refuses it. The one classification the route and the
+renderer share, so a page never shows a link the route answers 404."
+  (cdr (assoc (string-downcase (or (u:file-extension path) ""))
+              *public-file-content-types* :test #'equal)))
+
+(defun public-file-kind (path)
+  ":private: :image when the route serves PATH as an image, :file
+when it serves it any other way (pdf today), nil when it refuses it
+(svg, html, an extension not on the whitelist)."
+  (let ((type (public-file-content-type path)))
+    (cond
+      ((null type) nil)
+      ((u:starts-with type "image/") :image)
+      (t :file))))
+
+(defun hex-byte (hi lo)
+  ":private: Two hex characters to a byte value, or nil."
+  (let ((h (digit-char-p hi 16))
+        (l (digit-char-p lo 16)))
+    (and h l (+ (* 16 h) l))))
+
+(defun percent-decode-segment (segment)
+  ":private: %XX pairs to bytes, the bytes through UTF-8, nothing
+else — never + to space (a file named a+b.png must stay findable).
+NIL on anything it cannot decode (defense in depth for a future
+Hunchentoot or Flexi-Streams default; over the wire a malformed
+escape is Hunchentoot's 400 before dispatch)."
+  (with-input-from-string (in segment)
+    (loop
+      with buffer = (make-array 64
+                          :element-type '(unsigned-byte 8)
+                          :fill-pointer 0 :adjustable t)
+      for ch = (read-char in nil nil)
+      while ch
+      do (cond
+           ((char= ch #\%)
+             (let ((hi (read-char in nil nil))
+                   (lo (read-char in nil nil)))
+               (let ((byte (and hi lo (hex-byte hi lo))))
+                 (unless byte
+                   (return-from percent-decode-segment nil))
+                 (vector-push-extend byte buffer))))
+           (t
+             ;; Only ASCII travels the raw path; anything else has
+             ;; already lost its encoding. Refuse, never guess.
+             (let ((code (char-code ch)))
+               (if (< code 128)
+                 (vector-push-extend code buffer)
+                 (return-from percent-decode-segment nil)))))
+      finally
+      (return
+        (handler-case
+            (b:octets-to-string
+              (subseq buffer 0 (fill-pointer buffer))
+              :encoding :utf-8)
+          (error () nil))))))
+
+(defun public-segment-safe-p (segment)
+  ":private: NIL when a decoded path segment is empty, holds NUL, a
+C0 control or DEL, a decoded slash, or a backslash, or is .. or . —
+no request string becomes a filesystem path except through the file
+route's own joins, and a decoded %2F must not become one either."
+  (and segment
+    (plusp (length segment))
+    (not (find-if
+           (lambda (c)
+             (let ((code (char-code c)))
+               (or (< code 32) (= code 127))))
+           segment))
+    (not (position #\/ segment))
+    (not (position #\\ segment))
+    (not (member segment '(".." ".") :test #'string=))))
+
+(defun public-decode-segments (raw-segments)
+  ":private: Decode a list of raw segments; nil when any fails to
+decode or fails path safety."
+  (let ((segments
+          (loop for raw in raw-segments
+            collect (percent-decode-segment raw))))
+    (when (every #'public-segment-safe-p segments)
+      segments)))
+
+;;
+;; END Public file classification and segment decoding
+;;

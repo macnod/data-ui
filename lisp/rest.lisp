@@ -1548,22 +1548,26 @@ Returns the model title and whether the model allows passwordless
 guest login (the login screen uses :guest-allowed to offer /
 auto-run the guest path without needing a token), plus :guest-auto
 (FR-6: whether the frontend may auto-login; nil keeps the login
-page as the first screen).
+page as the first screen), and optional :favicon (the :publisher
+:logo path when guest login is enabled; omitted otherwise).
 
 GET /api/public-info"
   (render-output
-    (list :title (getf *top-level-settings* :title)
-      :guest-allowed (model-guest-allowed)
-      :guest-auto (model-guest-auto))))
+    (append
+      (list :title (getf *top-level-settings* :title)
+        :guest-allowed (model-guest-allowed)
+        :guest-auto (model-guest-auto))
+      (let ((favicon (model-favicon-path)))
+        (when favicon (list :favicon favicon))))))
 
 (defun info-settings (user)
   ":private: The settings plist /api/info renders:
 *top-level-settings* copied (never mutated), the per-user landing
 page, :new-roles and :api-roles removed (deployment data the
-frontend does not need), and the styling slots when they exist —
-each key omitted when nil (the [] truthy trap: plist-to-json
-renders an unregistered nil key as a truthy empty array, so never
-emit a nil value for these keys)."
+frontend does not need), absent :publisher removed, and the styling
+slots when they exist — each key omitted when nil (the [] truthy
+trap: plist-to-json renders an unregistered nil key as a truthy empty
+array, so never emit a nil value for these keys)."
   (let ((settings (copy-list *top-level-settings*)))
     ;; :null, not nil, for a user who can see no types: a nil landing
     ;; page would serialize as the truthy [].
@@ -1574,6 +1578,9 @@ emit a nil value for these keys)."
     ;; The roles required by app-level endpoints are authorization
     ;; internals, not frontend data
     (remf settings :api-roles)
+    ;; Omit absent :publisher so plist-to-json never serializes nil as [].
+    (unless (getf settings :publisher)
+      (remf settings :publisher))
     (let ((banner (styling-slot "banner"))
           (footer (styling-slot "footer"))
           (heading (styling-slot "heading")))

@@ -28,6 +28,7 @@ import type { SavedView } from './savedViews'
 import { hashPermalink, bestLinkUrl, hasPublicUrl,
          linkLabel } from './publicLink'
 import { slotFromInfo, headingStyleFromInfo } from './stylingHtml'
+import { faviconFromPublicInfo, applyFavicon } from './favicon'
 import { Markdown } from './Markdown'
 import { MarkdownWithToc } from './MarkdownWithToc'
 import { captionFor, fieldCaptions } from './imageCaptions'
@@ -946,7 +947,7 @@ function Region({ spec, parentId, onShowAll }: {
           </button>
         )}
       </div>
-      <table>
+      <table className="region-table">
         <thead>
           <tr>
             {columnFieldKeys.map(f => (
@@ -999,12 +1000,6 @@ function Region({ spec, parentId, onShowAll }: {
                   return (
                     <td
                       key={f}
-                      style={{
-                        maxWidth: '22rem',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap'
-                      }}
                       title={text || undefined}
                     >
                       {renderCellValue(
@@ -3219,6 +3214,8 @@ function App() {
         if (json.result['title']) {
           setTitle(String(json.result['title']))
         }
+        const fav = faviconFromPublicInfo(json.result)
+        if (fav) applyFavicon(document, fav)
         // Strict true: plist-to-json emits [] for a bare nil, which
         // must not count as allowed.
         if (json.result['guest-allowed'] === true) {

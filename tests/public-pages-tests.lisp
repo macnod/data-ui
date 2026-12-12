@@ -625,6 +625,105 @@ plain
           "<a href=\"https://example.com/x\" title=\"T\" target=\"_blank\" rel=\"noopener noreferrer\">label</a>"
           html))))
 
+(test pp-md-email-autolink
+  ;; 3bmd's :mailto node already carries the scheme: one scheme, in
+  ;; the href; the text is the address — the anchor the SPA renders
+  (let ((html (pp-md "<a@b.example>")))
+    (is (search "<a href=\"mailto:a@b.example\">a@b.example</a>" html))
+    (is (= 1 (length (re:all-matches-as-strings "mailto:" html)))))
+  ;; in running text, a heading, and emphasis
+  (let ((html (pp-md "Write to <a@b.example> today.")))
+    (is (search (concatenate 'string
+                  "<p>Write to <a href=\"mailto:a@b.example\">"
+                  "a@b.example</a> today.</p>")
+                html)))
+  (let ((html (pp-md "## Write to <a@b.example>")))
+    (is (search (concatenate 'string
+                  "<h2>Write to <a href=\"mailto:a@b.example\">"
+                  "a@b.example</a></h2>")
+                html)))
+  (let ((html (pp-md "**<a@b.example>** and *<x@y.example>*")))
+    (is (search (concatenate 'string
+                  "<strong><a href=\"mailto:a@b.example\">"
+                  "a@b.example</a></strong> and "
+                  "<em><a href=\"mailto:x@y.example\">x@y.example</a></em>")
+                html)))
+  ;; an explicit mailto link renders the same anchor
+  (let ((html (pp-md "[a@b.example](mailto:a@b.example)")))
+    (is (search "<a href=\"mailto:a@b.example\">a@b.example</a>" html)))
+  ;; the URL policy drops a second @: the address as text, no anchor
+  (let ((html (pp-md "<a@b@c>")))
+    (is (search "a@b@c" html))
+    (is (null (search "<a " html)))
+    (is (null (search "mailto:" html))))
+  ;; accepted absence: a bare address is text on the page (the SPA's
+  ;; remark-gfm links it), as strikethrough renders literally
+  (let ((html (pp-md "mail me at a@b.example")))
+    (is (search "<p>mail me at a@b.example</p>" html))
+    (is (null (search "<a " html)))))
+
+(test pp-md-email-autolink-plain-text
+  ;; the plain-text walker feeds titles, descriptions, image alt text
+  ;; and the feed <description>: the address, never the scheme
+  (is (equal "a@b.example" (plain-markdown-text "<a@b.example>")))
+  (is (equal "Write to a@b.example today."
+             (plain-markdown-text "Write to <a@b.example> today.")))
+  (is (equal "Write to a@b.example"
+             (plain-markdown-text "## Write to <a@b.example>")))
+  (is (equal "a@b.example and a@b.example"
+             (plain-markdown-text
+               "**<a@b.example>** and *<a@b.example>*")))
+  ;; the URL policy drops a second @: the address just the same
+  (is (equal "a@b@c" (plain-markdown-text "<a@b@c>")))
+  ;; an image's alt text comes from the same walker
+  (let ((html (pp-md "![<a@b.example>](/p/files/images/x.png)")))
+    (is (search " alt=\"a@b.example\"" html))))
+
+(test pp-email-autolink-page-and-feed
+  ;; the record page and the feed render the body through the same
+  ;; walker and the description through the plain-text one: the
+  ;; scheme appears once in each, in the href
+  (let* ((id (pp-post "Email autolink post" :roles '("public")
+                :body "Write to <a@b.example>."))
+         (anchor "<a href=\"mailto:a@b.example\">a@b.example</a>"))
+    (unwind-protect
+        (progn
+          (let ((page (render-record-document :posts id
+                        :origin *pp-origin*)))
+            (is (search anchor page))
+            (is (search "content=\"Write to a@b.example.\"" page))
+            (is (= 1 (length (re:all-matches-as-strings "mailto:"
+                            page)))))
+          (let* ((xml (render-feed :posts :origin *pp-origin*))
+                 (start (search "<title>Email autolink post</title>"
+                         xml))
+                 (item (and start
+                            (subseq xml start
+                              (search "</item>" xml :start2 start)))))
+            (is-true item)
+            (is (search "<description>Write to a@b.example.</description>"
+                        item))
+            (is (search anchor item))
+            (is (= 1 (length (re:all-matches-as-strings "mailto:"
+                            item))))))
+      (be-delete :posts id "admin"))))
+
+(test pp-email-autolink-title
+  ;; a record with no identity takes its title from its first
+  ;; markdown field, as plain text: the address, never the scheme
+  (let ((id (pp-comment "Write to <a@b.example>." "Post with comments"
+              :roles '("public"))))
+    (unwind-protect
+        (let ((page (render-record-document :comments id
+                       :origin *pp-origin*)))
+          (is (search (concatenate 'string
+                        "<title>Write to a@b.example."
+                        " – Public Pages Test</title>")
+                      page))
+          (is (search "<h1>Write to a@b.example.</h1>" page))
+          (is (= 1 (length (re:all-matches-as-strings "mailto:" page)))))
+      (be-delete :comments id "admin"))))
+
 (test pp-md-reference-link
   (let ((html (pp-md "see [text][r1] here
 

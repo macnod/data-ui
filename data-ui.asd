@@ -86,6 +86,7 @@
                 (:file "timestamp-override-tests")
                 (:file "record-permalink-tests")
                 (:file "public-pages-tests")
+                (:file "public-metadata-tests")
                 (:file "fk-eq-tests")
                 (:file "children-tests")
                 (:file "action-log-tests")
