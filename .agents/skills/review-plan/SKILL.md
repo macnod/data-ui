@@ -105,7 +105,7 @@ $B --name rose list type=note-kinds | jq -c '.result.records[].name'
 
 ### 6. Review the plan
 
-**Ground truth for the ask:** the item row (description) and its journal — the Details note above all. **Ground truth for facts:** the actual code — the repo at `~/common-lisp/data-ui` (`lisp/`, `web/`, `docs/`); consult the area docs AGENT.md names (model-reference.md for model vocabulary, hook-registry.md for hook contracts, rest.md for the API grammar) when judging claims about them. A plan claim that contradicts the code is an `[error]` whatever the item wanted.
+**Ground truth for the ask:** the item row (description) and its journal — the Details note above all. **Ground truth for facts:** the actual code — the repo at `~/common-lisp/data-ui` (`lisp/`, `web/`, `docs/`) — or, when `scripts/data-ui item which` exits 0, the item's clone it names (data-ui's `AGENT.md` → *Working in an item's clone*); consult the area docs AGENT.md names (model-reference.md for model vocabulary, hook-registry.md for hook contracts, rest.md for the API grammar) when judging claims about them. A plan claim that contradicts the code is an `[error]` whatever the item wanted.
 
 **Fresh review** — read the plan document end to end, then verify:
 

@@ -115,7 +115,7 @@ Announce the feedback source in the report (journal note or in-session paste). W
 
 ### 7. Verify the findings and fold
 
-**Ground truth for facts:** the actual code — the repo at `~/common-lisp/data-ui` (`lisp/`, `web/`, `docs/`); consult the area docs AGENT.md names (model-reference.md for model vocabulary, hook-registry.md for hook contracts, rest.md for the API grammar) when judging claims about them. **Ground truth for the ask:** the item row and its journal — the Details note above all.
+**Ground truth for facts:** the actual code — the repo at `~/common-lisp/data-ui` (`lisp/`, `web/`, `docs/`) — or, when `scripts/data-ui item which` exits 0, the item's clone it names (data-ui's `AGENT.md` → *Working in an item's clone*); consult the area docs AGENT.md names (model-reference.md for model vocabulary, hook-registry.md for hook contracts, rest.md for the API grammar) when judging claims about them. **Ground truth for the ask:** the item row and its journal — the Details note above all.
 
 Classify each finding before touching the plan:
 

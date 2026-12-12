@@ -3633,7 +3633,9 @@ type, the supplying type and the bad key."
         ;; (phase-a-join-required-p). Its legality is sibling-aware, so it is
         ;; checked post-fields in valid-sortable-target-fields, not here.
         (when (getf def :sortable)
-          (if (getf model type-key :rollup)
+          ;; u:tree-get, never (getf model type-key :rollup): getf
+          ;; takes one indicator, so a third argument is its default.
+          (if (u:tree-get model type-key :rollup)
             (when (member (u:tree-get field-def :source :agg)
                     '(:list :distinct))
               (report-e "compile-field"
@@ -4927,10 +4929,11 @@ pre-existing documented contract). Signals report-e otherwise."
       (unless (or (eq list-fields t)
                 (and (consp list-fields)
                   (null (cdr (last list-fields)))))
-        (report-e "valid-filter-with-list-form"
-          ":list-form :fields on type ~s must be t or a proper ~
-           list of field keys; got ~s."
-          ~type-key ~list-fields))
+        (let ((bad-fields (prin1-to-string list-fields)))
+          (report-e "valid-filter-with-list-form"
+            ":list-form :fields on type ~s must be t or a proper ~
+             list of field keys; got ~a."
+            ~type-key ~bad-fields)))
       (loop for field-key in fields by #'cddr
         for field-def in (cdr fields) by #'cddr
         for fw = (u:tree-get field-def :ui :filter-with)
@@ -5708,11 +5711,12 @@ do not fix."
           ;; the list is proper.
           (unless (and (listp children)
                     (null (cdr (last children))))
-            (report-e "valid-children"
-              ":children on type ~s must be a proper list of ~
-               exactly one region spec ((:type ... :via ...)), ~
-               got ~s."
-              ~type-key ~children))
+            (let ((bad-children (prin1-to-string children)))
+              (report-e "valid-children"
+                ":children on type ~s must be a proper list of ~
+                 exactly one region spec ((:type ... :via ...)), ~
+                 got ~a."
+                ~type-key ~bad-children)))
 (let ((count (length children)))
             (unless (= count 1)
               (report-e "valid-children"
@@ -7461,33 +7465,56 @@ names. Returns VALUE unchanged."
 (defvar *usage-states* '(:on :off)
   ":private: Closed state vocabulary for the top-level :usage key.")
 
+(defparameter *usage-keys* '(:state :retention-days :retention-entries)
+  ":private: Recognized sub-keys of the top-level :usage plist.")
+
+(defparameter *usage-retention-days* 7
+  ":private: Default :usage :retention-days when omitted.")
+
+(defparameter *usage-retention-entries* 20000
+  ":private: Default :usage :retention-entries when omitted.")
+
 (defun valid-usage (value)
-  "Validate a :usage VALUE: a plist whose only recognized key
-is :state, one of :on or :off. Both () and (:state :on) mean
-logging on — an absent :state is the :on default, so the
-empty plist is legal and must stay that way. A present :state
-of nil or any unknown keyword, or any non-:state key, signals
-report-e with the raw value shown. Returns VALUE unchanged."
+  "Validate a :usage VALUE: a plist recognizing :state (:on or
+:off), :retention-days (a positive integer), and
+:retention-entries (a positive integer). Both () and
+(:state :on) mean logging on — an absent :state is the :on
+default, so the empty plist is legal and must stay that way.
+An absent retention key takes its default (*usage-retention-days*
+or *usage-retention-entries*). A present :state of nil or any
+unknown keyword, a present retention key that is not a positive
+integer (0, negative, float, string, nil), or any key outside
+*usage-keys* signals report-e with the raw value shown. Returns
+VALUE unchanged."
   (unless (u:plistp value)
     (report-e "valid-usage"
       ":usage value must be a plist, e.g. (:state :off), got ~s."
       ~value))
   ;; Key presence via u:plist-keys, not getf truthiness: getf
-  ;; cannot tell absent from (:state nil), and (:state nil) is
-  ;; exactly the raw-boolean spelling the future purge removes —
-  ;; it must signal with nil in the message, not default to :on.
-  (when (member :state (u:plist-keys value))
-    (let ((state (getf value :state)))
-      (unless (member state *usage-states*)
+  ;; cannot tell absent from (:state nil) or (:retention-days nil),
+  ;; and an explicit nil must signal with nil in the message, not
+  ;; fall through to the default.
+  (let ((keys (u:plist-keys value)))
+    (when (member :state keys)
+      (let ((state (getf value :state)))
+        (unless (member state *usage-states*)
+          (report-e "valid-usage"
+            ":usage :state must be one of :on or :off, or absent. ~
+             Got ~s."
+            ~state))))
+    (dolist (key '(:retention-days :retention-entries))
+      (when (member key keys)
+        (let ((val (getf value key)))
+          (unless (and (integerp val) (plusp val))
+            (report-e "valid-usage"
+              ":usage ~s must be a positive integer, got ~a."
+              ~key ~val)))))
+    (let ((extra (remove-if (lambda (k) (member k *usage-keys*))
+                   keys)))
+      (when extra
         (report-e "valid-usage"
-          ":usage :state must be one of :on or :off, or absent. ~
-           Got ~s."
-          ~state))))
-  (let ((extra (remove :state (u:plist-keys value))))
-    (when extra
-      (report-e "valid-usage"
-        ":usage has unknown keys ~{~s~^, ~}."
-        ~extra)))
+          ":usage has unknown keys ~{~s~^, ~}."
+          ~extra))))
   value)
 
 (defun valid-top-level-field (model key)
@@ -7643,6 +7670,22 @@ plist both mean :on (today's behavior, the default); :off is the
 only spelling of off. record-usage consults this before any
 work."
   (or (u:tree-get *top-level-settings* :usage :state) :on))
+
+(defun model-usage-retention-days ()
+  "Usage log retention age cut (in days) for the current model.
+An absent :usage key or an omitted :retention-days inside the
+plist both mean *usage-retention-days* (the default). usage-sweep
+consults this on every sweep."
+  (or (u:tree-get *top-level-settings* :usage :retention-days)
+      *usage-retention-days*))
+
+(defun model-usage-retention-entries ()
+  "Usage log retention row-count cap for the current model. An
+absent :usage key or an omitted :retention-entries inside the
+plist both mean *usage-retention-entries* (the default).
+usage-sweep consults this on every sweep."
+  (or (u:tree-get *top-level-settings* :usage :retention-entries)
+      *usage-retention-entries*))
 
 (defun model-landing-page ()
   "Configured (not user-resolved) landing type, or NIL."

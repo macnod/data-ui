@@ -26,7 +26,7 @@ With `[profile]`, loads `/data/data-ui/profiles/<profile>/profile.env` (complete
 
 Connect to the REPL from Emacs using `M-x slime-connect` (or your preferred Slime client) on the reported Swank port. When you exit the REPL, the database container **and its volume** are removed automatically: the next `repl` starts from an empty database, so the schema always matches the code just loaded. Development data survives only in snapshots. A session that is killed instead of exiting leaves the container running; `stop-repl-db` removes it.
 
-In an item's clone (see [Item environments](#item-environments)) `repl` refuses: that image belongs to the item's unit, and a second image on the dev defaults would take 5444, 4010 and 8081 with the clone's code whenever the dev REPL is down. The message names the unit, the app's URL, its Swank port and `psql`; the exit is non-zero, so no caller mistakes it for a started REPL.
+In an item's clone (see [Item environments](#item-environments)) `repl` refuses: that image belongs to the item's unit, and a second image on the dev defaults would take 5444, 4010 and 8081 with the clone's code whenever the dev REPL is down. The message names the unit, the app's URL, its Swank port and `psql`; the exit is non-zero, so no caller mistakes it for a started REPL. A Lisp prompt in an item's image is reached by hand instead: `~/r/backlog-driver/data-ui-eval '<form>'` from the clone (`~/r/backlog-driver/README.md` → *Evaluating in the item's image*), or Slime attached to the item's Swank port as a passenger.
 
 **Examples:**
 
@@ -39,7 +39,7 @@ Starts the PostgreSQL database container, initializes it, and opens an interacti
 
 Without `[profile]`, uses the same built-in dev defaults as `repl` and does not create a profile. With `[profile]`, uses that profile's database settings. On exit the container is removed with `--volumes`: the dev database is throwaway (wiped), while a profile's `pgdata/` is bind-mounted and never touched by `--volumes`.
 
-In an item's clone `db` refuses, like `repl`: the item's databases are its unit's, and SQL reaches them through `psql`.
+In an item's clone `db` refuses, like `repl`: the item's databases are its unit's, and SQL reaches them through `psql`. There is no throwaway database to start in a clone, and no second image: the unit's is the only one.
 
 **Examples:**
 
@@ -158,6 +158,7 @@ The Mel's-app workflow shape: `install-model` (dev checkout) → `profile create
     scripts/data-ui item stop [item]
     scripts/data-ui item restart [item]
     scripts/data-ui item status [item]
+    scripts/data-ui item which
     scripts/data-ui item model <model> [item]
     scripts/data-ui item serve
 
@@ -165,22 +166,26 @@ The running app of a backlog item's own (see [Item environments](#item-environme
 
 Behavior:
 
-- `create` gives an existing item folder its environment and starts nothing: six ports (the app's HTTP, Swank and database ports from 8183, 4112 and 5547 — a hundred above the profiles' bases — and the test identity's, the next free port of each), generated database and JWT secrets, `run/profile.env` (mode 600), and the `pgdata/`, `pgdata-test/`, `run/files` and `run/temp` directories (the two `pgdata*` mode 700). It refuses when the settings file stands: the ports and the secrets are the item's until the folder goes. A unit and two containers left behind by a hand-deleted folder of the same name are cleared first. The admin password is development's, `admin-password-1`, for every item: one login, loopback only.
+- `create` gives an existing item folder its environment and starts nothing: six ports (the app's HTTP, Swank and database ports from 8183, 4112 and 5547 — a hundred above the profiles' bases — and the test identity's, the next free port of each), generated database and JWT secrets, `run/profile.env` (mode 640), and the `pgdata/`, `pgdata-test/`, `run/files` and `run/temp` directories (the two `pgdata*` mode 700). It refuses when the settings file stands: the ports and the secrets are the item's until the folder goes. A unit and two containers left behind by a hand-deleted folder of the same name are cleared first. The admin password is development's, `admin-password-1`, for every item: one login, loopback only.
 - `start` enables and starts the user unit `dataui-item@<name>`, making the environment first when the folder has none (so a folder that never got one receives it at the planning driver's next wake) and clearing a failed unit first. Nothing happens when the app already runs. Its last line is `ITEM-APP started` or `ITEM-APP running`, the marker the planning driver reads. The app then stays up — systemd restarts it — until `item stop`, including while an implementation waits for review.
 - `start --from <snapshot>` restores a snapshot into the item's database first, with the app down (`itm:<name>` is the address), then starts the unit: a fresh process, which self-heals. It is refused while the app runs (`item stop` first), and the restore refuses a model mismatch like any other. A restore that is refused or fails leaves the item as it was: the database the attempt brought up goes back down, and nothing starts.
 - `stop` disables the unit — nothing restarts it, and a deleted folder leaves no enablement behind — and removes both database projects: the test one with its volume, the app's without, its data staying in `pgdata/`. It waits up to `ITEM_STOP_WAIT` seconds (default 120) for the two containers to go, and exits non-zero when the unit is still active or a container remains. Idempotent.
 - `restart` restarts the unit on the clone's code and `MODEL_NAME` as they stand now: no new ports, no rebuild.
-- `status` prints `KEY=value` lines — `UNIT`, `STATE` (`running`, `starting` while the unit is up and the app not yet answering, or the unit's own state), `HTTP_PORT`, `SWANK_PORT`, `DB_PORT`, `TEST_DB_PORT`, `URL`, `MODEL`, `LOG` — and no secret. It exits 0 only once the app's HTTP port listens, which is what a run waits on: a cold first start compiles the system and builds the frontend before it answers.
+- `status` prints `KEY=value` lines — `UNIT`, `STATE` (`running`, `starting` while the unit is up and the app not yet answering, or the unit's own state), `HTTP_PORT`, `SWANK_PORT`, `DB_PORT`, `TEST_DB_PORT`, `URL`, `MODEL`, `LOG` — and no secret. It exits 0 only once the app's HTTP port listens, which is what a run waits on: a cold first start compiles the system and builds the frontend before it answers. The owner's `STATE` reads the unit. Anyone else asks no unit: `STATE` is `running` when the port listens and `down` otherwise, and `LOG` names the owner's manager.
+- `which` prints the item of the invoking checkout and nothing else: `ITEM_NAME`, `ITEM_DIR`, `CHECKOUT`, and — when the driver's marker `run/item.json` stands and parses — the item's `TITLE` and `ITEM_ID`. It reads no settings file, asks no unit and probes no port, so it answers before the app exists and starts nothing. Outside an item's clone it exits 1. It takes no argument: the session's item is the clone it is run in.
 - `model <model>` sets the model the app loads at its next start, rewriting `MODEL_NAME` in place (the file keeps its mode). The model must exist in the item's clone (`models/<model>.lisp` or `models/local/<model>.lisp`). A running app is restarted. A live `(set-model …)` in the image does not touch the file, so a restart reloads the file's model: `item model` is the path that persists.
 - `serve` is the unit's own process (`ops/item-run`, in the driver repository, runs it): it loads the settings, brings the app database up, applies the init SQL, builds the frontend when `web/dist` is missing (`npm ci && npm run build`; a failed build is a warning, retried at the next start), and execs the Lisp image on `(main)`.
 
-The app answers at `http://127.0.0.1:<HTTP_PORT>` — loopback only: no HAProxy, no hostname, no TLS — with the frontend at `/`. Its log is journald's: `journalctl --user -u dataui-item@<name> -f`. Swank listens on the item's `SWANK_PORT`, so a Slime client attaches to the app as a passenger, as it does to a profile's.
+The item folder belongs to the **loop user** — the system user the planning driver runs as, which owns `/data/driver` ([Item environments](#item-environments)) — and its app, its databases and its suite are that user's alone. `create`, `start`, `stop`, `restart`, `model` and `serve`, and inside the clone `tests`, `debug` and `stop`, refuse a caller who is not that user, root included, before anything is read or started: `systemctl --user` reaches the *caller's* manager, and an app started there would run with the caller's powers over the clone's code; the suite wipes a directory and drives the owner's Podman socket. The refusal is exit 1 and names the one command to run by hand, in the item's clone — `sudo loop scripts/data-ui item start <item>`, and so for each verb (`loop` is the driver repository's door into the loop user's environment). `status` and `psql` answer a member of the loop user's group where they stand: they read the 640 settings file, connect by TCP, and touch no unit and no container.
+
+The app answers at `http://127.0.0.1:<HTTP_PORT>` — loopback only: no HAProxy, no hostname, no TLS — with the frontend at `/`. Its log is journald's: as the loop user, `journalctl --user -u dataui-item@<name> -f`; `item status` prints the line for whoever runs it. Swank listens on the item's `SWANK_PORT`, so a Slime client attaches to the app as a passenger, as it does to a profile's.
 
 **Examples:**
 
     scripts/data-ui item status
-    scripts/data-ui item start simple-plan-sg_fix-eq
-    scripts/data-ui item model books
+    scripts/data-ui item which
+    sudo loop scripts/data-ui item start simple-plan-sg_fix-eq
+    sudo loop scripts/data-ui item model books
 
 #### `tests`
 
@@ -188,7 +193,7 @@ Runs the full FiveAM test suite against a dedicated test database. Output is sup
 
 - **Database port:** 5445 (separate from the REPL database)
 
-In an item's clone the same command runs on the item's own test database instead: a fresh one each run (its `pgdata-test/` is wiped first), left up afterwards for `psql --test`. Nothing it writes lands in the clone — the init SQL and the log go under `run/`. Without the item's settings file it refuses and names `item start`; it never falls back to 5445.
+In an item's clone the same command runs on the item's own test database instead: a fresh one each run (its `pgdata-test/` is wiped first), left up afterwards for `psql --test`. Nothing it writes lands in the clone — the init SQL and the log go under `run/`. Without the item's settings file it refuses and names `item start`; it never falls back to 5445. The suite is the loop user's alone, like every verb that touches the item's app and databases: by hand, `sudo loop scripts/data-ui tests`.
 
 **Example:**
 
@@ -469,24 +474,27 @@ This layout stands under `DATA_UI_DRIVER_ROOT` (default `/data/driver`). An item
 - `MODEL_NAME`, `WEB_DIRECTORY`, `LOG_SEVERITY` (`INFO`), `RUN_TESTS`, `PUBLIC_ORIGIN`
 - `ITEM_NAME`, `ITEM_DIR`
 
-There is no `LOG_FILE` (journald owns the log), no `PROTECTED_USERS` and no `DEMO_CLASS`. A file missing a required key is refused loudly, never made up. It holds secrets and is mode 600; no log line and no launched run's environment carries one. `LOG_SEVERITY=INFO` is written as a profile's is, but it filters nothing today: the image reads it at load into `*log-severity-threshold*` and the log sink `init` makes takes no threshold (`lisp/startup.lisp`), so an item's journal carries debug lines, as a profile's does.
+There is no `LOG_FILE` (journald owns the log), no `PROTECTED_USERS` and no `DEMO_CLASS`. A file missing a required key is refused loudly, never made up. It holds secrets and is mode 640: the owner's group reads it — the member who reviews and commits in the clone, and the staging checkout's port allocator, which reads every item's claims — nobody else, and only the owner writes it. `PG_UID` and `PG_GID` are the ids of the item folder's owner. No log line and no launched run's environment carries a secret. `LOG_SEVERITY=INFO` is written as a profile's is, but it filters nothing today: the image reads it at load into `*log-severity-threshold*` and the log sink `init` makes takes no threshold (`lisp/startup.lisp`), so an item's journal carries debug lines, as a profile's does.
 
 Six ports per item, claimed from `item create` until the folder goes, running or not. The allocator is one union: `collect_taken_ports` reads every item's `run/profile.env`, so `profile create` can never take a stopped item's port, and `item create` reads the profiles' files and the live listeners in return. The app draws from 8183 (HTTP), 4112 (Swank) and 5547 (database) — a hundred above the profiles' bases — and the test identity takes the next free port of each sequence.
 
-The unit is `dataui-item@.service`, a systemd *user* unit. Its template and its `ExecStart` shim (`ops/item-run`: it enters the item's clone and execs the clone's own `scripts/data-ui item serve`) live in the driver repository, linked into `~/.config/systemd/user/` by that repository's `ops/install.sh`. Nothing is installed by `staging update`, and no sudo is involved. Both databases — the app's and the test identity's — run on `ops/pg-profile.yaml`: loopback only, as the unit user, on a mode-700 bind mount. The test database's container and compose project are `pg-data-ui-item-test-<name>`.
+The item folder — its clone, its databases and its settings file — belongs to the **loop user**: the system user the planning driver runs as, which owns `/data/driver` and nothing else of the host (the driver repository's README, *The loop user*). The unit is `dataui-item@.service`, a systemd *user* unit of the loop user's own manager. Its template (`ops/dataui-item@.service.in`, rendered into `/etc/systemd/user/`) and its `ExecStart` shim (`ops/item-run`: it enters the item's clone and execs the clone's own `scripts/data-ui item serve`) live in the driver repository, and that repository's `ops/install.sh` installs them. Nothing is installed by `staging update`. Both databases — the app's and the test identity's — run on `ops/pg-profile.yaml`: loopback only, on a mode-700 bind mount, as containers of the loop user's rootless Podman (`podman.socket` in its manager, reached through `DOCKER_HOST=unix:///run/user/<uid>/podman/podman.sock`). The rootful daemon's `docker ps` does not list them; `sudo loop docker ps` does. The test database's container and compose project are `pg-data-ui-item-test-<name>`.
 
-What you type, in the item's clone:
+The verbs that run the item's app, its databases and its suite are the loop user's alone: by hand they go through `sudo loop`, in the item's clone. What reads only — `item status`, `psql` — answers a member of the loop user's group where they stand.
 
+    sudo loop scripts/data-ui item start simple-plan-sg_fix-eq   # the app up for good
+    sudo loop scripts/data-ui item restart                       # the clone's code and MODEL_NAME as they stand
+    sudo loop scripts/data-ui item model books                   # another model at the next start
+    sudo loop scripts/data-ui tests                              # the suite, on the item's own test database
     scripts/data-ui item status                     # ports, state, URL; exit 0 once the app answers
     scripts/data-ui psql -c 'select 1'              # the app database
-    scripts/data-ui tests                           # the suite, on the item's own test database
     scripts/data-ui psql --test -c 'select 1'       # the test database the run left up
-    scripts/data-ui item model books                # another model at the next start
-    scripts/data-ui item restart
+    scripts/data-ui item which                      # which item this checkout is
+    ~/r/backlog-driver/data-ui-eval '(+ 1 2)'       # a form in the item's image, from the clone
 
 In an item's clone, `repl`, `db`, `stop-repl-db` and `dev:` snapshot addresses refuse: each names the development environment, which an item's clone never touches. A profile named as an argument (`psql books`, `repl books`) still routes to the staging checkout, as from any other checkout.
 
-The driver starts an item's app before each run and stops it before it deletes the folder. By hand, `driver env ensure "<title>"` makes the folder, starts the app and prints its URL, and `driver status` lists each folder's URL.
+The driver starts an item's app before each run and stops it before it deletes the folder. `driver status` lists each folder's URL and who owns the root. By hand, a member of the loop user's group gets the clone's path and app URL from `driver env ensure "<title>"`, which for them makes nothing and starts nothing — it prints the `eval` lines, and on standard error the one command that starts the app as the owner.
 
 ### Environment Variables
 

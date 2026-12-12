@@ -157,7 +157,7 @@ Available types, each entry an object: `name` (string), `category` (`user` / `se
 
 ### `GET /api/info`
 
-Schema metadata, landing page resolution (per-user via `be-landing-page`). Includes the top-level settings (`:title`, `:name`, `:version`, `:domain`, `:domain-stg`, `:repl`, `:guest-allowed`, with `:landing-page` resolved per user; `null` when the user can see no types). Carries optional `banner`, `footer`, and `heading` strings — the sanitized `:styling` slot values, each key omitted when the slot has no row or a blank value (never `null` / `[]`).
+Schema metadata, landing page resolution (per-user via `be-landing-page`). Includes the top-level settings (`:title`, `:name`, `:version`, `:domain`, `:domain-stg`, `:repl`, `:guest-allowed`, `:usage` as the author wrote it — defaults are not filled on the wire — with `:landing-page` resolved per user; `null` when the user can see no types). Carries optional `banner`, `footer`, and `heading` strings — the sanitized `:styling` slot values, each key omitted when the slot has no row or a blank value (never `null` / `[]`).
 
 ### `GET /api/public-info`
 

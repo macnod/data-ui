@@ -779,6 +779,272 @@ writes resume (the reversibility guarantee)."
     (is-true (th-al-record-and-cleanup "admin" :list :on :todos)
       "binding restored: writes resume")))
 
+;;; ---------------------------------------------------------------------------
+;;; Retention sweep (:usage :retention-days / :retention-entries)
+;;; ---------------------------------------------------------------------------
+
+(defmacro th-al-with-usage-settings (usage &body body)
+  "Run BODY with *top-level-settings* rebound to a copy whose :usage
+entry is USAGE."
+  (let ((copy (gensym "SETTINGS")))
+    `(let ((,copy (copy-list *top-level-settings*)))
+       (setf (getf ,copy :usage) ,usage)
+       (let ((*top-level-settings* ,copy))
+         ,@body))))
+
+(defun th-al-age-row (id interval-spec)
+  "Move the usage row ID's created_at back by INTERVAL-SPEC (a
+PostgreSQL interval literal such as \"4 days\")."
+  (query (format nil
+           "update usage set created_at = now() - interval '~a'
+             where id = $1"
+           interval-spec)
+    :params (list id)))
+
+(defun th-al-row-exists-p (id)
+  "T when usage row ID exists in the usage table."
+  (not (null (query "select 1 from usage where id = $1"
+               :params (list id) :result-type :single))))
+
+(defun th-al-resource-exists-p (id)
+  "T when resource row ID exists in the resources table."
+  (not (null (query "select 1 from resources where id = $1"
+               :params (list id) :result-type :single))))
+
+(defun th-al-resource-roles-count (id)
+  "Number of resource_roles rows referencing resource ID."
+  (query "select count(*) from resource_roles where resource_id = $1"
+    :params (list id) :result-type :single))
+
+(test al-sweep-by-age
+  "Under (:retention-days 3), rows aged 4 and 40 days are swept along
+with their resources and resource_roles rows; a fresh row stays, and
+a second sweep returns 0. The 4-day row sits between authored 3 and
+default 7, proving the sweep reads the model's value."
+  (th-al-with-rows
+    (let ((*usage-last-sweep* (get-universal-time)))
+      (th-al-with-usage-settings '(:retention-days 3)
+        (let ((id-40 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-4 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-fresh (th-al-record-and-cleanup "admin" :login
+                          :dedup nil)))
+          (is (plusp (th-al-resource-roles-count id-40)))
+          (is (plusp (th-al-resource-roles-count id-4)))
+          (th-al-age-row id-40 "40 days")
+          (th-al-age-row id-4 "4 days")
+          (is (= 2 (usage-sweep)))
+          (is-false (th-al-row-exists-p id-40))
+          (is-false (th-al-resource-exists-p id-40))
+          (is (= 0 (th-al-resource-roles-count id-40)))
+          (is-false (th-al-row-exists-p id-4))
+          (is-false (th-al-resource-exists-p id-4))
+          (is (= 0 (th-al-resource-roles-count id-4)))
+          (is-true (th-al-row-exists-p id-fresh))
+          (is-true (th-al-resource-exists-p id-fresh))
+          (is (= 0 (usage-sweep))))))))
+
+(test al-sweep-by-count
+  "Under (:retention-entries 2 :retention-days 36500), four rows
+sweep the two oldest and keep the two newest."
+  (th-al-with-rows
+    (let ((*usage-last-sweep* (get-universal-time)))
+      (th-al-with-usage-settings '(:retention-entries 2
+                                   :retention-days 36500)
+        (let ((id-1 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-2 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-3 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-4 (th-al-record-and-cleanup "admin" :login :dedup nil)))
+          (th-al-age-row id-1 "40 seconds")
+          (th-al-age-row id-2 "30 seconds")
+          (th-al-age-row id-3 "20 seconds")
+          (th-al-age-row id-4 "10 seconds")
+          (is (= 2 (usage-sweep)))
+          (is-false (th-al-row-exists-p id-1))
+          (is-false (th-al-resource-exists-p id-1))
+          (is-false (th-al-row-exists-p id-2))
+          (is-false (th-al-resource-exists-p id-2))
+          (is-true (th-al-row-exists-p id-3))
+          (is-true (th-al-row-exists-p id-4))
+          (is (= 0 (usage-sweep))))))))
+
+(test al-sweep-is-a-union
+  "Under (:retention-days 10 :retention-entries 2) with one row aged
+40 days and three fresh, two go: the old one by age and the oldest
+fresh one by count."
+  (th-al-with-rows
+    (let ((*usage-last-sweep* (get-universal-time)))
+      (th-al-with-usage-settings '(:retention-days 10
+                                   :retention-entries 2)
+        (let ((id-old (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-f1 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-f2 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-f3 (th-al-record-and-cleanup "admin" :login :dedup nil)))
+          (th-al-age-row id-old "40 days")
+          (th-al-age-row id-f1 "30 seconds")
+          (th-al-age-row id-f2 "20 seconds")
+          (th-al-age-row id-f3 "10 seconds")
+          (is (= 2 (usage-sweep)))
+          (is-false (th-al-row-exists-p id-old))
+          (is-false (th-al-row-exists-p id-f1))
+          (is-true (th-al-row-exists-p id-f2))
+          (is-true (th-al-row-exists-p id-f3))
+          (is (= 0 (usage-sweep))))))))
+
+(test al-sweep-batch
+  "With batch 1 and three expired rows, successive calls return 1, 1,
+1, then 0, removing oldest first."
+  (th-al-with-rows
+    (let ((*usage-last-sweep* (get-universal-time))
+          (*usage-sweep-batch* 1))
+      (th-al-with-usage-settings '(:retention-days 10
+                                   :retention-entries 20000)
+        (let ((id-1 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-2 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-3 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-fresh (th-al-record-and-cleanup "admin" :login
+                          :dedup nil)))
+          (th-al-age-row id-1 "40 days")
+          (th-al-age-row id-2 "30 days")
+          (th-al-age-row id-3 "20 days")
+          (is (= 1 (usage-sweep)))
+          (is-false (th-al-row-exists-p id-1))
+          (is-true (th-al-row-exists-p id-2))
+          (is-true (th-al-row-exists-p id-3))
+          (is (= 1 (usage-sweep)))
+          (is-false (th-al-row-exists-p id-2))
+          (is-true (th-al-row-exists-p id-3))
+          (is (= 1 (usage-sweep)))
+          (is-false (th-al-row-exists-p id-3))
+          (is-true (th-al-row-exists-p id-fresh))
+          (is (= 0 (usage-sweep)))
+          (is-true (th-al-row-exists-p id-fresh)))))))
+
+(test al-sweep-defaults-without-the-key
+  "On test-model as loaded (no :usage key), a row aged 7 days and a
+minute goes and a row aged 7 days less a minute stays."
+  (th-al-with-rows
+    (let ((*usage-last-sweep* (get-universal-time)))
+      (is (null (getf *top-level-settings* :usage))
+        "test-model sets no :usage key")
+      (let ((id-over (th-al-record-and-cleanup "admin" :login :dedup nil))
+            (id-under (th-al-record-and-cleanup "admin" :login
+                        :dedup nil)))
+        (th-al-age-row id-over "7 days 1 minute")
+        (th-al-age-row id-under "6 days 23 hours 59 minutes")
+        (is (= 1 (usage-sweep)))
+        (is-false (th-al-row-exists-p id-over))
+        (is-true (th-al-row-exists-p id-under))))))
+
+(test al-sweep-leaves-no-orphans
+  "After a sweep under both cuts, no resources row named usage:% is
+without its usage row."
+  (th-al-with-rows
+    (let ((*usage-last-sweep* (get-universal-time)))
+      (th-al-with-usage-settings '(:retention-days 10
+                                   :retention-entries 2)
+        (let ((id-1 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-2 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-3 (th-al-record-and-cleanup "admin" :login :dedup nil))
+              (id-4 (th-al-record-and-cleanup "admin" :login :dedup nil)))
+          (th-al-age-row id-1 "40 days")
+          (th-al-age-row id-2 "30 seconds")
+          (th-al-age-row id-3 "20 seconds")
+          (th-al-age-row id-4 "10 seconds")
+          (is (= 2 (usage-sweep)))
+          (is (= 0 (query "select count(*) from resources r
+                            where r.resource_name like 'usage:%'
+                              and not exists (select 1 from usage u
+                                               where u.id = r.id)"
+                     :result-type :single))))))))
+
+(test al-sweep-on-the-write-path
+  "With *usage-last-sweep* bound to 0, the first write sweeps; a
+dedup-collapsed call and a second write inside the interval do not;
+rebinding the stamp older than the interval lets the next write
+sweep."
+  (th-al-with-rows
+    (let ((calls 0)
+          (*usage-last-sweep* 0))
+      (th-al-with-stubs
+          (list (list 'usage-sweep
+                  (lambda (&rest args)
+                    (declare (ignore args))
+                    (incf calls)
+                    0)))
+        (is-true (th-al-record-and-cleanup "admin" :list
+                   :on :todos :detail "sweep-1"))
+        (is (= 1 calls) "first write sweeps")
+        (is (null (th-al-record-and-cleanup "admin" :list
+                 :on :todos :detail "sweep-1")))
+        (is (= 1 calls) "dedup-collapsed call does not sweep")
+        (is-true (th-al-record-and-cleanup "admin" :list
+                   :on :todos :detail "sweep-2"))
+        (is (= 1 calls) "second write inside interval does not sweep")
+        (let ((*usage-last-sweep*
+                (- (get-universal-time) *usage-sweep-interval-seconds* 5)))
+          (is-true (th-al-record-and-cleanup "admin" :list
+                     :on :todos :detail "sweep-3"))
+          (is (= 2 calls) "stale stamp allows next write to sweep"))))))
+
+(test al-sweep-only-after-a-write
+  "With the throttle open (*usage-last-sweep* 0) and usage-sweep
+stubbed to signal, nothing reaches it under (:state :off), when
+usage-insert signals, on an unknown event, or on the :usage self-log
+guard."
+  (th-al-with-rows
+    (let ((called nil)
+          (*usage-last-sweep* 0))
+      (th-al-with-stubs
+          (list (list 'usage-sweep
+                  (lambda (&rest args)
+                    (declare (ignore args))
+                    (setf called t)
+                    (error "usage-sweep must not be called"))))
+        (th-al-with-usage-settings '(:state :off)
+          (is (null (record-usage "admin" :list :on :todos)))
+          (is-false called "state :off does not sweep"))
+        (th-al-with-stubs
+            (list (list 'usage-insert
+                    (lambda (&rest args)
+                      (declare (ignore args))
+                      (error "stub insert failure"))))
+          (is (null (record-usage "admin" :list :on :todos)))
+          (is-false called "failed insert does not sweep"))
+        (is (null (record-usage "admin" :nope)))
+        (is-false called "unknown event does not sweep")
+        (is (null (record-usage "admin" :list :on :usage)))
+        (is-false called "self-log guard does not sweep")
+        (is (= 0 *usage-last-sweep*) "stamp untouched")))))
+
+(test al-sweep-failure-is-swallowed
+  "When usage-sweep signals with the throttle open, record-usage
+still returns the new row's uuid and the row is listed;
+usage-sweep-maybe returns nil; a second write inside the interval
+does not call the stub again because the stamp went down before the
+sweep ran."
+  (th-al-with-rows
+    (let ((calls 0)
+          (*usage-last-sweep* 0))
+      (th-al-with-stubs
+          (list (list 'usage-sweep
+                  (lambda (&rest args)
+                    (declare (ignore args))
+                    (incf calls)
+                    (error "stub sweep failure"))))
+        (let ((id (record-usage "admin" :list
+                    :on :todos :detail "fail-1")))
+          (is-true (uuid-p id))
+          (is (= 1 calls))
+          (is (= 1 (length (getf (be-list :usage "admin"
+                                    :filters `((:usage :id :eq ,id)))
+                              :records)))))
+        (is-true (uuid-p (record-usage "admin" :list
+                           :on :todos :detail "fail-2")))
+        (is (= 1 calls) "stamp set before sweep prevents immediate retry")
+        (let ((*usage-last-sweep* 0))
+          (is (null (usage-sweep-maybe)))
+          (is (= 2 calls)))))))
+
 (in-suite action-log-compile)
 
 (defun th-al-compile ()
@@ -936,6 +1202,72 @@ defaults to :on for the absent key."
     (is (null (getf settings :usage)))
     (let ((*top-level-settings* settings))
       (is (eq :on (model-usage-state))))))
+
+(test al-usage-retention-validator
+  "valid-usage accepts :retention-days and :retention-entries (positive
+integers, alone or combined with :state), and signals on 0, negatives,
+floats, strings, nil, and unknown keys. read-model-text preserves the
+integers; top-level-settings stores the plist verbatim and still
+rejects :usage ()."
+  ;; acceptance
+  (dolist (value '((:retention-days 7 :retention-entries 20000)
+                   (:retention-entries 10000)
+                   (:retention-days 30)
+                   (:state :off :retention-days 365)))
+    (is (equal value (valid-usage value))))
+  ;; rejection: bad retention values and unknown keys
+  (dolist (value '((:retention-days 0)
+                   (:retention-days -1)
+                   (:retention-days 30.0)
+                   (:retention-days "30")
+                   (:retention-days nil)
+                   (:retention-entries 0)
+                   (:retention-entries nil)
+                   (:retention 30)
+                   (:retention-day 30)))
+    (signals error (valid-usage value)))
+  ;; model-text reader admits the integer values unchanged
+  (is (equal '(:usage (:retention-days 7 :retention-entries 20000))
+        (cadr (read-model-text
+                "'(:usage (:retention-days 7 :retention-entries 20000))"))))
+  ;; end-to-end through top-level-settings
+  (let ((settings (top-level-settings
+                    (th-al-usage-model
+                      :usage '(:retention-entries 10000)
+                      :usage-p t))))
+    (is (equal '(:retention-entries 10000) (getf settings :usage))))
+  (signals error (top-level-settings (th-al-usage-model
+                                       :usage () :usage-p t))))
+
+(test al-usage-retention-accessors
+  "model-usage-retention-days and model-usage-retention-entries return
+the authored positive integer or the defaults (7 and 20000) when the
+key or sub-key is omitted; model-usage-state stays :on beside them."
+  (let ((*top-level-settings* (top-level-settings (th-al-usage-model))))
+    (is (= 7 (model-usage-retention-days)))
+    (is (= 20000 (model-usage-retention-entries)))
+    (is (eq :on (model-usage-state))))
+  (let ((*top-level-settings*
+          (top-level-settings
+            (th-al-usage-model :usage '(:retention-days 30) :usage-p t))))
+    (is (= 30 (model-usage-retention-days)))
+    (is (= 20000 (model-usage-retention-entries)))
+    (is (eq :on (model-usage-state))))
+  (let ((*top-level-settings*
+          (top-level-settings
+            (th-al-usage-model :usage '(:retention-entries 1000)
+              :usage-p t))))
+    (is (= 7 (model-usage-retention-days)))
+    (is (= 1000 (model-usage-retention-entries)))
+    (is (eq :on (model-usage-state))))
+  (let ((*top-level-settings*
+          (top-level-settings
+            (th-al-usage-model
+              :usage '(:retention-days 3 :retention-entries 1000)
+              :usage-p t))))
+    (is (= 3 (model-usage-retention-days)))
+    (is (= 1000 (model-usage-retention-entries)))
+    (is (eq :on (model-usage-state)))))
 
 (defun th-al-usage-model (&key usage usage-p)
   "Minimal legal model skeleton for :usage probes. Every required

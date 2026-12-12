@@ -1201,7 +1201,7 @@ is that it is not the public route's plain text 404."
   ;; :missing, and the public route collapses it to 404 (a private
   ;; file and a missing file are indistinguishable from outside)
   (let* ((stored (fs-path :images "/pp-cover-one.png"))
-         (backup "/tmp/pp-cover-one.png.bak"))
+         (backup (format nil "/tmp/pp-cover-one-~a.png.bak" (u:uuid))))
     (unwind-protect
         (progn
           (u:copy-file stored backup)

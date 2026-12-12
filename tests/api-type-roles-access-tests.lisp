@@ -572,38 +572,42 @@ the same path past get-access-token), is 403 on the private file,
   (th-atr-reset)
   (let* ((shared (th-atr-note-id "shared"))
          (private (th-atr-note-id "private"))
-         (tmp "/tmp/atr-rest-file.txt"))
-    (u:spew "atr file" tmp)
-    (th-atr-with-stubs (th-atr-file-stubs shared private tmp)
-      ;; writer, bearer auth: served
-      (is (equal tmp
-            (th-atr-rest-file :type "notes" :path "/shared.txt"
-              :token "atr-token-writer")))
-      ;; query-token auth: the same decision past get-access-token
-      (is (equal tmp
-            (th-atr-rest-file :type "notes" :path "/shared.txt"
-              :token "atr-token-writer")))
-      ;; private file: authenticated, no row read → 403
-      (handler-case
-          (progn
-            (th-atr-rest-file :type "notes" :path "/private.txt"
-              :token "atr-token-writer")
-            (fail "expected 403"))
-        (atr-aborted (e) (is (= 403 (atr-aborted-code e)))))
-      ;; missing resource → 404
-      (handler-case
-          (progn
-            (th-atr-rest-file :type "notes" :path "/nope.txt"
-              :token "atr-token-writer")
-            (fail "expected 404"))
-        (atr-aborted (e) (is (= 404 (atr-aborted-code e)))))
-      ;; missing token → 401
-      (handler-case
-          (progn
-            (th-atr-rest-file :type "notes" :path "/shared.txt"
-              :token nil)
-            (fail "expected 401"))
-        (atr-aborted (e) (is (= 401 (atr-aborted-code e))))))))
+         (tmp (format nil "/tmp/atr-rest-file-~a.txt" (u:uuid))))
+    (unwind-protect
+        (progn
+          (u:spew "atr file" tmp)
+          (th-atr-with-stubs (th-atr-file-stubs shared private tmp)
+            ;; writer, bearer auth: served
+            (is (equal tmp
+                  (th-atr-rest-file :type "notes" :path "/shared.txt"
+                    :token "atr-token-writer")))
+            ;; query-token auth: the same decision past get-access-token
+            (is (equal tmp
+                  (th-atr-rest-file :type "notes" :path "/shared.txt"
+                    :token "atr-token-writer")))
+            ;; private file: authenticated, no row read → 403
+            (handler-case
+                (progn
+                  (th-atr-rest-file :type "notes" :path "/private.txt"
+                    :token "atr-token-writer")
+                  (fail "expected 403"))
+              (atr-aborted (e) (is (= 403 (atr-aborted-code e)))))
+            ;; missing resource → 404
+            (handler-case
+                (progn
+                  (th-atr-rest-file :type "notes" :path "/nope.txt"
+                    :token "atr-token-writer")
+                  (fail "expected 404"))
+              (atr-aborted (e) (is (= 404 (atr-aborted-code e)))))
+            ;; missing token → 401
+            (handler-case
+                (progn
+                  (th-atr-rest-file :type "notes" :path "/shared.txt"
+                    :token nil)
+                  (fail "expected 401"))
+              (atr-aborted (e) (is (= 401 (atr-aborted-code e)))))))
+      (when (u:file-exists-p tmp)
+        (delete-file tmp)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Preserved boundaries

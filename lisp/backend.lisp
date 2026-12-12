@@ -4997,6 +4997,19 @@ interval $1 does not accept a bare integer.")
 (defparameter *usage-detail-max* 80
   "Character cap on :usage :detail (usage-detail truncates).")
 
+(defparameter *usage-sweep-interval-seconds* 60
+  "Minimum universal-time seconds between retention sweeps in this
+image. Rebindable in tests and at a REPL.")
+
+(defparameter *usage-sweep-batch* 1000
+  "Maximum :usage rows selected per retention cut (age and count) in
+one sweep. Rebindable in tests and at a REPL.")
+
+(defvar *usage-last-sweep* 0
+  "Universal time of the last usage retention sweep attempt in this
+image. Starts at 0 so the first write after startup triggers a sweep;
+defvar so reloading backend.lisp preserves the throttle stamp.")
+
 (defun usage-detail (value)
   ":private: Normalize a :usage :detail value: trim a string,
 truncate to *usage-detail-max* characters, nil for blank,
@@ -5163,6 +5176,73 @@ Returns the uuid or signals; the caller swallows."
         (a:remove-resource *rbac* resource-name)
         (error e)))))
 
+(defun usage-sweep-sql ()
+  ":private: Build the bounded retention DELETE against
+*resources-table* for expired :usage rows. Deleting the resource
+cascades to usage and resource_roles in one statement so no orphan
+resources remain. Table and column names come from the compiled
+model (:table-name and :name-sql). Parameters: $1 retention days,
+$2 retention entries, $3 batch size per cut."
+  (let* ((m *compiled-model*)
+         (table (u:tree-get m :usage :table-name))
+         (id-col (u:tree-get m :usage :fields :id :name-sql))
+         (created-col (u:tree-get m :usage :fields :created-at :name-sql)))
+    (format nil
+      "delete from ~a where id in (~
+       (select ~a from ~a ~
+         where ~a < now() - make_interval(days => $1) ~
+         order by ~a, ~a limit $3) ~
+       union ~
+       (select ~a from ~a ~
+         where (~a, ~a) <= (select ~a, ~a from ~a ~
+                            order by ~a desc, ~a desc ~
+                            offset $2 limit 1) ~
+         order by ~a, ~a limit $3))"
+      *resources-table*
+      id-col table created-col created-col id-col
+      id-col table created-col id-col created-col id-col table
+      created-col id-col created-col id-col)))
+
+(defun usage-sweep (&key
+                     (days (model-usage-retention-days))
+                     (entries (model-usage-retention-entries))
+                     (batch *usage-sweep-batch*))
+  ":private: Delete up to BATCH expired :usage rows per retention cut
+(older than DAYS days, or beyond the newest ENTRIES rows) by removing
+their rows from *resources-table* (whose ON DELETE CASCADE takes
+usage and resource_roles). Defaults read the current model's :usage
+retention settings and *usage-sweep-batch*, so (usage-sweep) also
+runs directly from a REPL. Returns the number of rows removed."
+  (multiple-value-bind (result count)
+    (a:with-rbac (*rbac*)
+      (a:rbac-query (list (usage-sweep-sql) days entries batch)))
+    (declare (ignore result))
+    (or count 0)))
+
+(defun usage-sweep-maybe ()
+  ":private: Run usage-sweep when at least
+*usage-sweep-interval-seconds* have elapsed since *usage-last-sweep*.
+Stamps *usage-last-sweep* before the sweep so a failure waits for the
+next interval instead of retrying on every request. Swallows every
+error (logged via pl:perror) and logs pl:pinfo when rows were
+removed. Returns the removed row count, or nil when throttled or
+failed."
+  (let ((now (get-universal-time)))
+    (when (>= (- now *usage-last-sweep*) *usage-sweep-interval-seconds*)
+      (setf *usage-last-sweep* now)
+      (handler-case
+        (let ((removed (usage-sweep)))
+          (when (and (integerp removed) (plusp removed))
+            (pl:pinfo :in "usage-sweep-maybe"
+              :status "swept expired usage rows"
+              :removed removed))
+          removed)
+        (error (e)
+          (pl:perror :in "usage-sweep-maybe"
+            :status "usage sweep failed"
+            :error e)
+          nil)))))
+
 (defun record-usage (user-name event &key ip on detail (dedup t))
   ":public: Append one :usage row for USER-NAME, or return nil.
 EVENT is one of *usage-events*, a keyword or a string (\"LIST\" and
@@ -5183,9 +5263,12 @@ normalization, so a string spelling cannot sneak past) returns
 before the dedup query, and an unknown event is a report-e raised
 inside the handler-case, logged, and returned nil. Models with
 :usage (:state :off) stop at the top: the state gate returns nil
-before any work — no insert, no dedup read, no error (the log is
-off, not broken); the unknown-event report-e fires only when
-logging is on."
+before any work — no insert, no dedup read, no sweep, no error (the
+log is off, not broken); the unknown-event report-e fires only when
+logging is on. After a successful insert, calls usage-sweep-maybe
+(throttled to *usage-sweep-interval-seconds*, batched to
+*usage-sweep-batch* per cut, errors swallowed) and still returns the
+new row's uuid."
   (when (eq (model-usage-state) :off)
     (return-from record-usage nil))
   (handler-case
@@ -5221,7 +5304,11 @@ logging is on."
             ;; the row would be dropped).
             (when (a:get-id *rbac* "users" name)
               (setf (getf data :user) name))
-            (usage-insert data "admin")))))
+            (let ((uuid (usage-insert data "admin")))
+              ;; The table grew; trim it. Never signals, never costs
+              ;; the uuid.
+              (when uuid (usage-sweep-maybe))
+              uuid)))))
     (error (e)
       (pl:perror :in "record-usage"
         :status "usage write failed"

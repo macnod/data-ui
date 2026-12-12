@@ -235,6 +235,7 @@ item start [item] [--from <snapshot>]
 item stop [item]
 item restart [item]
 item status [item]
+item which
 item model <model> [item]
 item serve
     The running app of a backlog item's own. Each item's clone under
@@ -244,7 +245,7 @@ item serve
     ports (5444, 4010, 8081, 5445). The item is a folder path or its
     short name <agent-config>_<item-slug>; inside the clone it is omitted.
 
-    create: writes run/profile.env (six ports, secrets; mode 600) and
+    create: writes run/profile.env (six ports, secrets; mode 640) and
     makes pgdata/ and pgdata-test/. Starts nothing; refuses when the
     file stands.
     start: enables and starts the user unit dataui-item@<name>, making
@@ -258,13 +259,24 @@ item serve
     they stand now — no new ports, no rebuild.
     status: KEY=value lines (UNIT, STATE, ports, URL, MODEL, LOG) and
     no secret; exit 0 only once the app's HTTP port listens.
+    which: the item of the invoking checkout — its name, folder and
+    clone, and the item's title and id from the driver's marker; exit
+    1 outside an item's clone.
     model: the model the app loads at its next start (MODEL_NAME in
     run/profile.env). A live (set-model ...) in the image is not kept
     across a restart; a running app is restarted.
     serve: what the unit runs.
 
+    The item folder belongs to the user the planning driver runs as, and
+    its app, its databases and its suite are that user's alone: create,
+    start, stop, restart, model and serve — and, inside the clone,
+    tests, debug and stop — refuse anyone else, root included. By hand:
+    sudo loop scripts/data-ui item start <item>, and so for each.
+    item status and psql answer a member of the owner's group.
+
     The app answers at http://127.0.0.1:<HTTP_PORT> (loopback only) and
-    logs to journald: journalctl --user -u dataui-item@<name>.
+    logs to journald: as the owner, journalctl --user -u
+    dataui-item@<name>; item status prints the line for whoever runs it.
 
 tests
     Runs all the tests and reports success or failure. In an item's
@@ -554,7 +566,10 @@ function claimed_profile_ports {
     [[ -d "$HOST_STATE_DIR" ]] || return
     for env in "$HOST_STATE_DIR"/*/profile.env; do
         [[ -f "$env" ]] || continue
-        grep -E '^(HTTP_PORT|SWANK_PORT|DB_PORT)=' "$env" \
+        # 2>/dev/null: the profiles' files are mode 600, and the loop
+        # user's item create cannot read them — a refusal there is
+        # silence, not four lines of noise per create.
+        grep -E '^(HTTP_PORT|SWANK_PORT|DB_PORT)=' "$env" 2>/dev/null \
             | cut -d= -f2
     done
 }
@@ -6251,15 +6266,65 @@ function generate_item_secrets {
     ADMIN_PASSWORD=admin-password-1
 }
 
+function item_owner {
+    # item_owner FOLDER — the uid, gid and name of the item folder's
+    # owner, from stat: "<uid> <gid> <name>". The item's app, its
+    # databases and its suite run as that user. Never a literal user
+    # and never $(id -u) of whoever ran the verb: the driver makes the
+    # folder, so its owner is the user the item's unit runs as. One
+    # function answers the owner — the one place the test harness
+    # stubs (its stat answers this call from $STUB/item-owner).
+    stat -c '%u %g %U' -- "$1"
+}
+
+function item_owner_name {
+    # item_owner_name UID [NAME] — what to call the owner in a message
+    # and a journalctl -M: its name, or its uid when it has none.
+    local uid="$1" name="${2:-}"
+    if [[ -z "$name" || "$name" == UNKNOWN ]]; then
+        name="$(id -nu "$uid" 2>/dev/null || true)"
+    fi
+    echo "${name:-$uid}"
+}
+
+function item_is_owner {
+    # item_is_owner FOLDER — true when the caller owns the item folder.
+    # False for every other user, root included, and for a folder that
+    # is not there.
+    local line uid
+    line="$(item_owner "$1" 2>/dev/null)" || return 1
+    [[ -n "$line" ]] || return 1
+    read -r uid _ <<<"$line"
+    [[ "$(id -u)" == "$uid" ]]
+}
+
+function item_require_owner {
+    # item_require_owner FOLDER WORDS... — the item's app, its
+    # databases and its suite are the owner's to run. A caller who is
+    # not the owner — root included — is refused before anything is
+    # read or started, with the one command that runs WORDS as the
+    # owner. A folder that is not there is left to the verb's own
+    # refusal, which says more.
+    local folder="$1" line uid name
+    shift
+    line="$(item_owner "$folder" 2>/dev/null)" || return 0
+    [[ -n "$line" ]] || return 0
+    read -r uid _ name <<<"$line"
+    [[ "$(id -u)" == "$uid" ]] && return 0
+    die "Item '$(item_name "$folder")' belongs to $(item_owner_name "$uid" "$name"): its app, its databases and its suite run as that user. By hand, in the item's clone: sudo loop scripts/data-ui $*."
+}
+
 function write_item_env {
-    # write_item_env FOLDER NAME DEST — the settings file, mode 600,
+    # write_item_env FOLDER NAME DEST — the settings file, mode 640,
     # written once: a restart, a reboot and every later item start keep
-    # the same ports and secrets.
+    # the same ports and secrets. The mode lets the owner's group read
+    # it — Donnie, and the staging checkout's port allocator, which
+    # reads every item's claims — and nothing else: the owner alone
+    # writes it.
     local folder="$1" name="$2" dest="$3" pg_uid pg_gid
-    # D16, as write_profile_env stamps it: the unit user's ids (macnod),
-    # never $(id -u) of whoever ran item create.
-    pg_uid=$(id -u macnod)
-    pg_gid=$(id -g macnod)
+    # The folder owner's ids (item_owner), as write_profile_env stamps
+    # the unit user's: never $(id -u) of whoever ran item create.
+    read -r pg_uid pg_gid _ < <(item_owner "$folder")
     (
         umask 077
         cat > "$dest" <<ENV
@@ -6296,7 +6361,10 @@ ITEM_NAME=${name}
 ITEM_DIR=${folder}
 ENV
     )
-    chmod 600 "$dest"
+    # 640: the owner's group reads it (the member who reviews, and the
+    # staging checkout's port allocator); nobody else, and only the
+    # owner writes.
+    chmod 640 "$dest"
 }
 
 function item_create {
@@ -6306,6 +6374,7 @@ function item_create {
     # goes. A file missing a key is never made up.
     local folder name env
     folder="$(resolve_item_folder "${1:-}")"
+    item_require_owner "$folder" item create "$(item_name "$folder")"
     name="$(item_name "$folder")"
     env="${folder}/run/profile.env"
     if [[ ! -d "$folder" ]]; then
@@ -6378,6 +6447,7 @@ function item_serve {
     cd "$(canonical_checkout_root)" \
         || die "cannot cd to the item's clone $(canonical_checkout_root)"
     folder="$(resolve_item_folder "${1:-}")"
+    item_require_owner "$folder" item serve "$(item_name "$folder")"
     load_item_env "$folder"
     refresh_sbcl_heap_args
     # journald owns the log, as for a profile: never LOG_FILE, which
@@ -6456,6 +6526,7 @@ function item_start {
         esac
     done
     folder="$(resolve_item_folder "$given")"
+    item_require_owner "$folder" item start ${from:+--from "$from"} "$(item_name "$folder")"
     name="$(item_name "$folder")"
     unit="dataui-item@${name}"
     if [[ ! -f "${folder}/run/profile.env" ]]; then
@@ -6506,6 +6577,7 @@ function item_stop {
     # still active or a container remains. Idempotent.
     local folder name unit waited problem=""
     folder="$(resolve_item_folder "${1:-}")"
+    item_require_owner "$folder" item stop "$(item_name "$folder")"
     name="$(item_name "$folder")"
     unit="dataui-item@${name}"
     item_systemctl disable --now "$unit" &>/dev/null || true
@@ -6545,6 +6617,7 @@ function item_restart {
     # than stop + start, which also downs the database.
     local folder name
     folder="$(resolve_item_folder "${1:-}")"
+    item_require_owner "$folder" item restart "$(item_name "$folder")"
     name="$(item_name "$folder")"
     load_item_env "$folder"
     item_systemctl restart "dataui-item@${name}" \
@@ -6557,17 +6630,32 @@ function item_status {
     # running, starting (the unit is up and the app not yet answering: a
     # cold first start compiles and builds), or the unit's own state.
     # Exit 0 only when the app's HTTP port listens — the condition a run
-    # waits on.
-    local folder name unit state
+    # waits on. The owner asks the unit. Anyone else — a member of the
+    # group, who reads the 640 settings file — asks no unit, since
+    # `systemctl --user` would reach that caller's own manager: STATE is
+    # running when the port listens and down otherwise, and LOG names
+    # the owner's manager.
+    local folder name unit state log owner uid
     folder="$(resolve_item_folder "${1:-}")"
     name="$(item_name "$folder")"
     unit="dataui-item@${name}"
     load_item_env "$folder"
-    state="$(item_systemctl is-active "$unit" 2>/dev/null)"
-    if verb_app_port_listening; then
-        [[ "$state" == active ]] && state=running
-    elif [[ "$state" == active || "$state" == activating || "$state" == reloading ]]; then
-        state=starting
+    if item_is_owner "$folder"; then
+        state="$(item_systemctl is-active "$unit" 2>/dev/null)"
+        if verb_app_port_listening; then
+            [[ "$state" == active ]] && state=running
+        elif [[ "$state" == active || "$state" == activating || "$state" == reloading ]]; then
+            state=starting
+        fi
+        log="journalctl --user -u ${unit} -f"
+    else
+        read -r uid _ owner <<<"$(item_owner "$folder" 2>/dev/null)"
+        if verb_app_port_listening; then
+            state=running
+        else
+            state=down
+        fi
+        log="journalctl --user -M $(item_owner_name "$uid" "$owner")@ -u ${unit} -f"
     fi
     echo "UNIT=${unit}"
     echo "STATE=${state}"
@@ -6577,14 +6665,60 @@ function item_status {
     echo "TEST_DB_PORT=${TEST_DB_PORT}"
     echo "URL=${PUBLIC_ORIGIN}"
     echo "MODEL=${MODEL_NAME}"
-    echo "LOG=journalctl --user -u ${unit} -f"
+    echo "LOG=${log}"
     verb_app_port_listening
+}
+
+function item_which {
+    # item which — the item of the invoking checkout, and nothing else:
+    # KEY=value lines ITEM_NAME, ITEM_DIR and CHECKOUT, then the item's
+    # TITLE and ITEM_ID when the driver's marker run/item.json stands
+    # and parses. Read-only: no settings file is read, no unit is asked
+    # and no port is probed, so it answers for a folder before its app
+    # exists, and it starts nothing. Exit 0 inside an item's clone
+    # alone — the one answer a session's first check needs — and exit 1
+    # everywhere else. Which checkout answers is the script's own
+    # (canonical_checkout_root), never the caller's directory: another
+    # checkout's script, run by absolute path, answers for that one.
+    # It takes no argument, and consults no load_item_env, no
+    # item_systemctl and no ss.
+    local folder name marker
+    folder="$(item_clone_folder)" \
+        || die "Not inside an item's clone: 'scripts/data-ui item which' answers for the checkout it is run in. An item's clone is ${DATA_UI_DRIVER_ROOT%/}/<agent-config>/<item-slug>/repo."
+    # resolve_item_folder's refusal happens inside the substitution, so
+    # its die ends that subshell alone: the status is what ends the verb
+    # (a clone outside the root is refused here, as every item verb is).
+    folder="$(resolve_item_folder "$folder")" || exit 1
+    name="$(item_name "$folder")"
+    echo "ITEM_NAME=${name}"
+    echo "ITEM_DIR=${folder}"
+    echo "CHECKOUT=$(canonical_checkout_root)"
+    marker="${folder}/run/item.json"
+    [[ -f "$marker" ]] || return 0
+    # The marker is parsed, never sourced and never grepped: a title may
+    # hold any character. One that does not parse gives neither line and
+    # one line on stderr, and the verb still exits 0 — the folder is an
+    # item's all the same.
+    python3 - "$marker" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        marker = json.loads(f.read().decode("utf-8"))
+    out = b""
+    for key, line in (("title", "TITLE="), ("item-id", "ITEM_ID=")):
+        value = marker.get(key) if isinstance(marker, dict) else None
+        if isinstance(value, str):
+            out += (line + value + "\n").encode("utf-8")
+    sys.stdout.buffer.write(out)
+except Exception as e:
+    print(f"WARNING: the driver's marker {sys.argv[1]} does not parse; no TITLE and no ITEM_ID ({e})", file=sys.stderr)
+PYEOF
 }
 
 function item_model {
     # item model <model> [item] — the model the app loads at its next
     # start: MODEL_NAME rewritten in place (same inode, so the mode stays
-    # 600). A live (set-model ...) in the image does not rewrite the
+    # 640). A live (set-model ...) in the image does not rewrite the
     # file, so a restart reloads the file's model: this is the
     # persistent path. Refuses a model the item's clone lacks, before
     # the file is touched. A running app is restarted; an idle one picks
@@ -6594,6 +6728,7 @@ function item_model {
         die "Usage: $SCRIPT_NAME item model <model> [item]"
     fi
     folder="$(resolve_item_folder "$given")"
+    item_require_owner "$folder" item model "$model" "$(item_name "$folder")"
     name="$(item_name "$folder")"
     unit="dataui-item@${name}"
     env="${folder}/run/profile.env"
@@ -6613,7 +6748,7 @@ function item_model {
         staged=$(mktemp)
         awk -v model="$model" '/^MODEL_NAME=/ { print "MODEL_NAME=" model; next } { print }' \
             "$env" > "$staged"
-        cat "$staged" > "$env"   # same inode: the mode stays 600
+        cat "$staged" > "$env"   # same inode: the mode stays 640
         rm -f "$staged"
         echo "Item '${name}' loads '${model}' at its next start."
     fi
@@ -6775,7 +6910,8 @@ function item_refuse_dev_address {
 function item_verb {
     # The item arm's dispatch: item <verb> [item] [--from <snapshot>].
     # Every verb takes the item as a folder path or its short name, or
-    # nothing inside the item's clone.
+    # nothing inside the item's clone — which alone takes no item: it
+    # answers for the checkout it is run in.
     local verb="${1:-}"
     shift || true
     case "$verb" in
@@ -6797,6 +6933,10 @@ function item_verb {
         status)
             [[ $# -le 1 ]] || die "item status takes the item alone (a folder path or <agent-config>_<item-slug>)."
             item_status "${1:-}"
+            ;;
+        which)
+            [[ $# -eq 0 ]] || die "item which takes no argument: it answers for the checkout it is run in."
+            item_which
             ;;
         model)
             [[ $# -ge 1 && $# -le 2 ]] || die "Usage: $SCRIPT_NAME item model <model> [item]"
@@ -8111,6 +8251,9 @@ case "$ACTION" in
         ;;
     tests)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
+        # In an item's clone the suite is the owner's: it wipes a
+        # mode-700 directory and drives the owner's Podman socket.
+        in_item_clone && item_require_owner "$(item_clone_folder)" tests
         export_test_environment
         if in_item_clone; then
             # The item's own test database: fresh each run, left up.
@@ -8127,6 +8270,7 @@ case "$ACTION" in
         ;;
     debug)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
+        in_item_clone && item_require_owner "$(item_clone_folder)" debug
         export_test_environment
         if in_item_clone; then
             item_tests verbose
@@ -8142,8 +8286,12 @@ case "$ACTION" in
     stop)
         cd "$(canonical_checkout_root)" 2>/dev/null || true
         export_test_environment
-        # In an item's clone this is the item's test database, not 5445.
-        in_item_clone && item_test_environment
+        # In an item's clone this is the item's test database, not 5445
+        # — and so the owner's, as the suite is.
+        if in_item_clone; then
+            item_require_owner "$(item_clone_folder)" stop
+            item_test_environment
+        fi
         stop_database
         ;;
     stop-repl-db)

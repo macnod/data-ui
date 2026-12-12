@@ -426,7 +426,7 @@ PUBLIC_ORIGIN=http://127.0.0.1:$http
 ITEM_NAME=$name
 ITEM_DIR=$folder
 ENV
-    chmod 600 "$folder/run/profile.env"
+    chmod 640 "$folder/run/profile.env"
 }
 
 make_vip_model_file() {
@@ -1187,6 +1187,22 @@ for f in "$STUB"/ss/*; do
     echo "LISTEN 0 128 127.0.0.1:$(basename "$f") users:((\"fake\"))"
 done
 exit 0
+EOF
+
+    _write_stub "$bin/stat" <<'EOF'
+#!/bin/bash
+# stat stub: the real stat, except the one call that answers an item
+# folder's owner — item_owner's `stat -c '%u %g %U' -- FOLDER`. While
+# $STUB/item-owner stands, that call answers with the file's contents
+# (the owner a test wants: the harness cannot switch users) — for a
+# folder that is there, since a missing one is the verb's own refusal;
+# every other call, in the script as in a test, reaches the real stat.
+if [[ "${1:-}" == -c && "${2:-}" == '%u %g %U' && "${3:-}" == -- \
+      && -e "${4:-}" && -f "$STUB/item-owner" ]]; then
+    cat "$STUB/item-owner"
+    exit 0
+fi
+exec /usr/bin/stat "$@"
 EOF
 }
 
@@ -2547,7 +2563,8 @@ test_item_create_allocates_and_writes_once() {
     out=$(run_cli item create "$folder" 2>&1); st=$?
     (( st == 0 )) || fail "item create failed: $out"
     assert_file "$env"
-    assert_eq "$(stat -c %a "$env")" "600" "the settings file is mode 600"
+    assert_eq "$(stat -c %a "$env")" "640" \
+        "the settings file is mode 640: the owner's group reads it (the member who reviews, and the port allocator), nobody else"
     assert_eq "$(stat -c %a "$folder/pgdata")" "700"
     assert_eq "$(stat -c %a "$folder/pgdata-test")" "700"
     assert_dir "$folder/run/files"; assert_dir "$folder/run/temp"
@@ -2577,8 +2594,10 @@ test_item_create_allocates_and_writes_once() {
     assert_eq "$(item_env_value "$env" DB_SERVICE)" "pg-data-ui"
     assert_eq "$(item_env_value "$env" PGDATA_DIR)" "$folder/pgdata"
     assert_eq "$(item_env_value "$env" TEST_PGDATA_DIR)" "$folder/pgdata-test"
-    assert_eq "$(item_env_value "$env" PG_UID)" "$(id -u macnod)" "the unit user's ids, never the caller's"
-    assert_eq "$(item_env_value "$env" PG_GID)" "$(id -g macnod)"
+    # the folder owner's ids, as stat answers them (item_owner) — never
+    # a literal user, and never the caller's when they differ
+    assert_eq "$(item_env_value "$env" PG_UID)" "$(stat -c %u "$folder")" "the item folder owner's uid, never the caller's"
+    assert_eq "$(item_env_value "$env" PG_GID)" "$(stat -c %g "$folder")" "the item folder owner's gid"
     assert_eq "$(item_env_value "$env" ADMIN_PASSWORD)" "admin-password-1" "development's, for every item"
     assert_eq "$(item_env_value "$env" DOCUMENT_ROOT)" "$folder/run/files"
     assert_eq "$(item_env_value "$env" FS_TEMP_DIRECTORY)" "$folder/run/temp"
@@ -2839,7 +2858,7 @@ test_item_status_model_and_restart() {
     expect_ok run_item_cli "$ITEM_NAME" item model books
     assert_eq "$(grep -c '^MODEL_NAME=' "$ITEM_ENV")" "1" "the line is rewritten, not added"
     assert_eq "$(item_env_value "$ITEM_ENV" MODEL_NAME)" "books"
-    assert_eq "$(stat -c %a "$ITEM_ENV")" "600" "the mode stays"
+    assert_eq "$(stat -c %a "$ITEM_ENV")" "640" "the mode stays"
     assert_eq "$(grep -c '=' "$ITEM_ENV")" "31" "no other line is touched"
     assert_not_contains "$(cat "$STUB/systemctl.log")" "restart" "an idle app is not started"
     # the same model again: nothing to do
@@ -2865,6 +2884,78 @@ test_item_status_model_and_restart() {
     # a settings file missing a key is refused, never made up
     sed -i '/^TEST_DB_PORT=/d' "$ITEM_ENV"
     expect_die "missing required key: TEST_DB_PORT" run_item_cli "$ITEM_NAME" item status
+    finished
+}
+
+test_item_which_names_the_item() {
+    unfinished
+    local name="simple-plan-sg_fix-eq" folder clone marker three out st
+    local title='Fix "the" \ é'
+    local id="5225e069-f532-4383-ad96-ee5b791590eb"
+    folder="$(item_folder simple-plan-sg fix-eq)"
+    clone="${folder}/repo"
+    marker="${folder}/run/item.json"
+    three="ITEM_NAME=${name}
+ITEM_DIR=${folder}
+CHECKOUT=${clone}"
+    : > "$STUB/systemctl.log"; : > "$STUB/docker.log"
+    # --- outside an item's clone: the development clone's script, run
+    # from the harness directory and from inside that clone
+    expect_die "Not inside an item's clone" run_cli item which
+    expect_die "Not inside an item's clone" run_clone_cli "$H/devclone" item which
+    # --- the path signal alone: no settings file and no marker. The
+    # folder's three lines, and neither of the marker's: it answers
+    # before the app exists.
+    make_item_folder simple-plan-sg fix-eq
+    assert_no_file "${folder}/run/profile.env"
+    expect_ok run_item_cli "$name" item which
+    assert_eq "$LAST_OK_OUTPUT" "$three" "the folder's three lines, and no TITLE or ITEM_ID"
+    # --- a marker as the driver writes it (compact JSON, UTF-8), its
+    # title holding a double quote, a backslash and a character outside
+    # ASCII: the title on one line and the uuid — compared as whole lines
+    python3 - "$marker" "$id" "$title" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write(json.dumps({"item-id": sys.argv[2], "title": sys.argv[3],
+                        "agent-config": "simple-plan-sg",
+                        "created": "2026-12-10T06:37:13"},
+                       separators=(",", ":"), ensure_ascii=False))
+PYEOF
+    assert_file "$marker"
+    expect_ok run_item_cli "$name" item which
+    assert_eq "$LAST_OK_OUTPUT" "${three}
+TITLE=${title}
+ITEM_ID=${id}" "the three lines, then the marker's title and id, on one line each"
+    # --- a marker without the two keys, and one that does not parse:
+    # exit 0, the folder's three lines, and neither of the marker's
+    echo '{}' > "$marker"
+    expect_ok run_item_cli "$name" item which
+    assert_eq "$LAST_OK_OUTPUT" "$three" "a marker without the keys adds no line"
+    echo '{' > "$marker"
+    out=$(run_item_cli "$name" item which 2>"$H/which.err"); st=$?
+    (( st == 0 )) || fail "a marker that does not parse must not fail item which (exit ${st}): $out"
+    assert_eq "$out" "$three" "a marker that does not parse adds no line"
+    assert_eq "$(wc -l < "$H/which.err")" "1" "and says so in one line on stderr"
+    assert_contains "$(cat "$H/which.err")" "does not parse"
+    # --- nothing is consulted: no marker, the unit failed, and no
+    # settings file there at all — still exit 0
+    rm "$marker"
+    sd_set_unit "dataui-item@${name}" disabled failed
+    expect_ok run_item_cli "$name" item which
+    assert_eq "$LAST_OK_OUTPUT" "$three" "the unit's state and the missing settings file change nothing"
+    # --- it takes no argument: the session's item is the clone it is
+    # run in
+    expect_die "takes no argument" run_item_cli "$name" item which extra
+    # --- nothing was started, asked or probed throughout
+    assert_eq "$(cat "$STUB/systemctl.log")" "" "no unit was asked"
+    assert_eq "$(cat "$STUB/docker.log")" "" "no container was touched"
+    # --- a clone outside the root with a settings file beside it:
+    # refused as every item verb is
+    local outside="$H/work/simple-plan-sg/fix-eq/repo"
+    git -C "$H" clone -q "$H/public.git" "$outside"
+    mkdir -p "$H/work/simple-plan-sg/fix-eq/run"
+    : > "$H/work/simple-plan-sg/fix-eq/run/profile.env"
+    expect_die "Not an item folder under" run_clone_cli "$outside" item which
     finished
 }
 
@@ -3006,6 +3097,99 @@ test_item_clone_dev_verbs_use_the_item() {
     expect_die "dev: address names the development database" run_item_cli "$ITEM_NAME" snapshot save x dev:todos
     assert_eq "$(cat "$STUB/docker.log")" "" "no database is started for any of them"
     assert_eq "$(git -C "$ITEM_REPO" status --porcelain --untracked-files=all)" "" "the clone stays clean"
+    finished
+}
+
+test_item_verbs_refuse_a_non_owner() {
+    unfinished
+    # The item folder belongs to the user the planning driver runs as,
+    # and its app, its databases and its suite are that user's alone: a
+    # caller who is not the owner — root included — is refused before
+    # anything is read or started, since `systemctl --user` reaches the
+    # caller's own manager and the suite wipes a directory and drives
+    # the owner's Podman socket. The harness cannot switch users, so the
+    # stub's stat answers another owner for the folder
+    # ($STUB/item-owner) while the caller stays who they are.
+    item_fixture
+    local refused="belongs to loopuser: its app, its databases and its suite run as that user. By hand, in the item's clone: sudo loop scripts/data-ui"
+    local out st before verb
+    echo "997 997 loopuser" > "$STUB/item-owner"
+    sd_set_unit "$ITEM_UNIT" enabled active
+    : > "$STUB/systemctl.log"; : > "$STUB/docker.log"; : > "$STUB/ros.log"
+    : > "$STUB/npm.log"; : > "$STUB/psql.log"
+    before=$(sha256sum "$ITEM_ENV")
+    mkdir -p "$ITEM_FOLDER/pgdata-test/stale"
+    for verb in create stop restart serve; do
+        expect_die "${refused} item $verb $ITEM_NAME." run_item_cli "$ITEM_NAME" item "$verb"
+    done
+    expect_die "${refused} item start $ITEM_NAME." run_item_cli "$ITEM_NAME" item start
+    expect_die "${refused} item start --from stg-x $ITEM_NAME." run_item_cli "$ITEM_NAME" item start --from stg-x
+    expect_die "${refused} item model books $ITEM_NAME." run_item_cli "$ITEM_NAME" item model books
+    # the dev verbs inside the clone: the suite, and the suite's database
+    expect_die "${refused} tests." run_item_cli "$ITEM_NAME" tests
+    expect_die "${refused} debug." run_item_cli "$ITEM_NAME" debug
+    expect_die "${refused} stop." run_item_cli "$ITEM_NAME" stop
+    # exit 1, one message, and nothing else
+    out=$(run_item_cli "$ITEM_NAME" item start 2>&1); st=$?
+    assert_eq "$st" "1" "the refusal is exit 1"
+    assert_eq "$out" "ERROR: Item '$ITEM_NAME' ${refused} item start $ITEM_NAME."
+    # nothing was asked of a unit, a container, an image or a build, and
+    # nothing was read that a wipe or a rewrite would show
+    assert_eq "$(cat "$STUB/systemctl.log")" "" "no unit is asked"
+    assert_eq "$(cat "$STUB/docker.log")" "" "no container is touched"
+    assert_eq "$(cat "$STUB/ros.log")" "" "no image, no suite"
+    assert_eq "$(cat "$STUB/npm.log")" "" "no build"
+    assert_dir "$ITEM_FOLDER/pgdata-test/stale" "the suite never ran: nothing was wiped"
+    assert_eq "$(sha256sum "$ITEM_ENV")" "$before" "the settings file is untouched"
+    # named from another checkout: the same refusal
+    expect_die "${refused} item start $ITEM_NAME." run_cli item start "$ITEM_NAME"
+    # a folder that is not there is left to the verb's own refusal
+    expect_die "No item folder at" run_cli item create "simple-plan-sg_never-made"
+    # the owner is refused by none of it: the folder answers the caller
+    # again, and the verbs go on to the unit
+    rm "$STUB/item-owner"
+    : > "$STUB/systemctl.log"
+    expect_ok run_item_cli "$ITEM_NAME" item restart
+    assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user restart $ITEM_UNIT"
+    finished
+}
+
+test_item_status_answers_a_member() {
+    unfinished
+    # A member of the owner's group reads the 640 settings file and
+    # connects by TCP, so item status and psql answer them where they
+    # stand. They ask no unit — `systemctl --user` would reach the
+    # caller's own manager — so STATE comes from the port alone and LOG
+    # names the owner's manager.
+    item_fixture
+    local out st
+    echo "997 997 loopuser" > "$STUB/item-owner"
+    sd_set_unit "$ITEM_UNIT" enabled active
+    : > "$STUB/systemctl.log"; : > "$STUB/docker.log"; : > "$STUB/psql.log"; : > "$STUB/psql.env"
+    touch "$STUB/ss/8183" "$STUB/ss/5547"
+    expect_ok run_item_cli "$ITEM_NAME" item status
+    assert_contains "$LAST_OK_OUTPUT" "UNIT=$ITEM_UNIT"
+    assert_contains "$LAST_OK_OUTPUT" "STATE=running" "the port listens: running, whatever the caller's manager holds"
+    assert_contains "$LAST_OK_OUTPUT" "HTTP_PORT=8183"
+    assert_contains "$LAST_OK_OUTPUT" "URL=http://127.0.0.1:8183"
+    assert_contains "$LAST_OK_OUTPUT" "LOG=journalctl --user -M loopuser@ -u $ITEM_UNIT -f" "the owner's manager"
+    assert_not_contains "$LAST_OK_OUTPUT" "PASSWORD" "no secret"
+    assert_not_contains "$LAST_OK_OUTPUT" "pw-$ITEM_NAME"
+    # the port down: down, and a non-zero exit — the exit rule is the owner's
+    rm "$STUB/ss/8183"
+    out=$(run_item_cli "$ITEM_NAME" item status 2>&1); st=$?
+    (( st != 0 )) || fail "item status must fail while the app is not listening"
+    assert_contains "$out" "STATE=down" "not starting and not inactive: the unit was not asked"
+    # an owner without a name is called by its uid
+    echo "4242 4242 UNKNOWN" > "$STUB/item-owner"
+    out=$(run_item_cli "$ITEM_NAME" item status 2>&1)
+    assert_contains "$out" "LOG=journalctl --user -M 4242@ -u $ITEM_UNIT -f"
+    # psql answers too: a TCP connection with the file's password
+    expect_ok run_item_cli "$ITEM_NAME" psql -c 'select 1'
+    assert_eq "$(tail -1 "$STUB/psql.log")" "psql -P pager=off -h 127.0.0.1 -p 5547 -d dataui -U dataui -c select 1"
+    # and in none of it was a unit or a container asked of the caller's manager
+    assert_eq "$(cat "$STUB/systemctl.log")" "" "no unit is asked"
+    assert_eq "$(cat "$STUB/docker.log")" "" "no container is touched"
     finished
 }
 
@@ -4006,7 +4190,7 @@ test_site_production_only_boundary() {
                  "snapshot sweep-orphans stg:books" \
                  "repl books" \
                  "db books" "psql books" "demo start x" "e-demo start x" \
-                 "item start x" \
+                 "item start x" "item which x" \
                  "profile list" "profile expose books"; do
         : > "$STUB/kubectl.log"; : > "$STUB/sudo.log"; : > "$STUB/npm.log"
         out=$(run_prod2 $shape 2>&1); st=$?
@@ -4609,8 +4793,8 @@ test_recorded_release_pull_or_die() {
     rm -f "$STUB/docker-pull-fails"
     assert_eq "$(stub_count 'build' "$STUB/docker.log")" "0" "no build fallback under a recorded release"
     # A malformed recorded image is refused.
-    jq '.image = "not-a-ref"' "$(release_json todos)" > /tmp/rr.json
-    mv /tmp/rr.json "$(release_json todos)"
+    jq '.image = "not-a-ref"' "$(release_json todos)" > "$H/rr.json"
+    mv "$H/rr.json" "$(release_json todos)"
     expect_die "malformed" env DEPLOY_RECORDED_RELEASE=1 run_prod2 deploy todos
 }
 
@@ -4634,8 +4818,8 @@ test_recorded_release_drives_the_render() {
     run_prod2 deploy todos >/dev/null 2>&1 || true   # re-record at the new HEAD
     jq '.full_sha = "1111111111111111111111111111111111111111"
          | .domain = "recorded.demo.data-ui.com"' "$(release_json todos)" \
-        > /tmp/rr2.json
-    mv /tmp/rr2.json "$(release_json todos)"
+        > "$H/rr2.json"
+    mv "$H/rr2.json" "$(release_json todos)"
     seed_ecr_image "$(jq -r .image "$(release_json todos)")"
     : > "$STUB/curl.log"
     local out
@@ -5135,11 +5319,11 @@ test_rebirth_child_lock_duplication_is_load_bearing() {
       cd "$H/work" || exit 1
       exec "$H/repos/production/scripts/data-ui" \
           "__DATA_UI_REEXEC_V1__" production public master "$sha" \
-          9 10 none - - rebirth-child ) > /tmp/reb2.out 2>&1
+          9 10 none - - rebirth-child ) > "$H/reb2.out" 2>&1
     local st=$?
     (( st != 0 )) || fail "a second-open PROD_LOCK_FD must be rejected"
-    grep -q "held by another process, not by us" /tmp/reb2.out \
-        || fail "second-open rejection message missing: $(cat /tmp/reb2.out)"
+    grep -q "held by another process, not by us" "$H/reb2.out" \
+        || fail "second-open rejection message missing: $(cat "$H/reb2.out")"
     # A duplicated descriptor (the supervisor's shape) passes the
     # probes (and dies later on the missing REBIRTH_APP, which is the
     # child's own contract, after verify).
@@ -5149,11 +5333,11 @@ test_rebirth_child_lock_duplication_is_load_bearing() {
       cd "$H/work" || exit 1
       exec "$H/repos/production/scripts/data-ui" \
           "__DATA_UI_REEXEC_V1__" production public master "$sha" \
-          9 11 none - - rebirth-child ) > /tmp/reb1.out 2>&1
+          9 11 none - - rebirth-child ) > "$H/reb1.out" 2>&1
     st=$?
     (( st != 0 )) || fail "rebirth-child without REBIRTH_APP must die on its own contract"
-    grep -q "REBIRTH_APP" /tmp/reb1.out \
-        || fail "the dup'd fd pair passed verify (died on REBIRTH_APP instead): $(cat /tmp/reb1.out)"
+    grep -q "REBIRTH_APP" "$H/reb1.out" \
+        || fail "the dup'd fd pair passed verify (died on REBIRTH_APP instead): $(cat "$H/reb1.out")"
     exec 9>&- 10>&- 11>&-
 }
 
@@ -5739,6 +5923,9 @@ main() {
     t item_stop_disables_and_downs_both_projects
     t item_serve_hands_ros_the_contract
     t item_status_model_and_restart
+    t item_which_names_the_item
+    t item_verbs_refuse_a_non_owner
+    t item_status_answers_a_member
     t item_clone_is_detected_by_three_signals
     t item_clone_dev_verbs_use_the_item
     t item_snapshot_itm_address

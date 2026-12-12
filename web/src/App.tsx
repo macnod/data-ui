@@ -36,6 +36,7 @@ import { isBrowserImage, fileBadge, firstImageIndex }
   from './fileKind'
 import { PageDescription } from './PageDescription'
 import { FieldHelp } from './FieldHelp'
+import { firstTextFieldControl } from './formFocus'
 import { composeReply, normalizeRoles, lastOffset,
          regionFilePayload, insertOutcome, separateQuotes }
   from './region'
@@ -3108,6 +3109,12 @@ function App() {
   // the other refs — a hooks-order crash blanks the page.
   const restoredRef = useRef(false)
 
+  // The open record form element — the one <form> of the main
+  // return (it renders Add, Edit and View). The cursor-in-first-field
+  // effect below reads it after the commit that mounts the Edit
+  // form. A ref, not state: nothing renders from it.
+  const editFormRef = useRef<HTMLFormElement>(null)
+
   // Auth state
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -5913,6 +5920,52 @@ function App() {
   }, [data, viewMode, type, types, recordId, recordMode,
       isEditMode])
 
+  // Cursor in first field (the backlog item "Cursor in first field
+  // on Edit forms"). Every Edit-form open — the View form's Edit
+  // button, an edit permalink or history arrival, the settings
+  // auto-open, the post-action reopen — goes through openEditForm,
+  // which clears editRecord before its fetch and sets it after. So
+  // the loaded record's identity changes exactly once per open
+  // (id → null → id, each in its own commit) and this effect runs
+  // once per open, after the commit that mounts the form — every
+  // control is rendered in that commit, so the DOM is complete.
+  // The dependency is the identity, never the editRecord object:
+  // the running-status poll replaces editRecord in place every 3s
+  // (setEditRecord(updated)) and must never pull the cursor back to
+  // the first field while the user types in another.
+  // View and Add change nothing here: a View form has no caret to
+  // place, and the Add form is outside the item's scope.
+  // The target is the first field-value control that takes typing
+  // (the rule and its reasons live in formFocus.ts); none means no
+  // focus move at all — exactly today's behavior. Buttons and
+  // selects are never candidates: the selector reads input /
+  // textarea inside field values only, so the form's Update /
+  // Cancel row, a :button field, a star's clear ✕ and a label's "?"
+  // help toggle cannot take the cursor.
+  // The caret lands at the end of the existing text so typing
+  // appends; setSelectionRange is the explicit spelling because a
+  // bare focus() leaves the caret position to the browser. The
+  // focus runs after openEditForm's window.scrollTo(0, 0) and never
+  // scrolls a field that is already in view.
+  useEffect(() => {
+    if (editRecordId == null || isViewMode) return
+    const form = editFormRef.current
+    if (form == null) return
+    const target = firstTextFieldControl(
+      Array.from(form.querySelectorAll<
+        HTMLInputElement | HTMLTextAreaElement>(
+        '.field-value input, .field-value textarea')))
+    if (target == null) return
+    target.focus()
+    try {
+      const end = target.value.length
+      target.setSelectionRange(end, end)
+    } catch {
+      // A control that rejects a selection keeps the focus and
+      // loses only the explicit caret.
+    }
+  }, [editRecordId, isViewMode])
+
   // Saved list views: one fetch per session, and one more after
   // every write (savedViewsRev). An unconditional hook — it sits
   // above the early returns. Guests get no request: the server
@@ -6916,8 +6969,23 @@ function App() {
         />
       )}
 
+      {/* No native submission, ever: every button here is
+          type="button" and every write goes through apiFetch.
+          Without this the browser's implicit submission applies
+          (HTML 4.10.22.2): a form with no submit button and at
+          most one single-line text input submits when Enter is
+          pressed in it — a GET navigation off the page that drops
+          an unsaved edit. The permissions, secrets and saved-views
+          edit forms always qualify, and todos, tags and roles do
+          whenever no list field reaches its 10-option search box.
+          Cancel the event: Enter stays inert, as it already is on a
+          form with two or more single-line inputs. The guard rides
+          the shared element, so the Add form keeps the same
+          protection. */}
       {(showAddForm || isEditMode) && (
         <form
+          ref={editFormRef}
+          onSubmit={e => e.preventDefault()}
           className={(() => {
             // Label gutter: render it iff at least one field on
             // the OPEN form draws a label in this mode. Skipped
