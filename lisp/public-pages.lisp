@@ -10,7 +10,11 @@
 ;; set-model coupling. The anonymous reach of /p/ never exceeds the
 ;; guest token's reach, and is a strict subset of it: public-type-p
 ;; requires :guest-allowed t (the same switch that lets anyone log in
-;; as guest) plus type-level guest read.
+;; as guest) plus type-level guest read. Page types are admitted by
+;; the sibling public-page-type-p on the same two legs (:guest-allowed
+;; t plus type-level guest read) and render the projection the guest
+;; reads, so the anonymous reach of /p/ still never exceeds the guest
+;; token's.
 ;;
 
 ;;
@@ -59,10 +63,9 @@ every render, not at load, so a REPL can fix it."
 (model-guest-allowed) first — a model with guest login off publishes
 nothing, whatever its :type-roles say. The compiled type must not be
 :base, :built-in, :internal, :is-joiner, a rollup
-(:phase-a-shape :measure), a page (:phase-a-shape :page — the /p/
-record renderer calls be-rec → rec, whose SQL path reads :views
-:main :sql, and a page has none; the sitemap must not advertise URLs
-that error on fetch), :user-setting, or :tree (directories and
+(:phase-a-shape :measure), a page (:phase-a-shape :page — pages have
+no record page, type index, or feed, and are rendered by the page
+renderer via public-page-type-p), :user-setting, or :tree (directories and
 fs-backed file types both carry :tree; their bytes are served by the
 file route, they are not documents), must have no view-level scope
 (be-list applies :scope :user, be-rec does not, so a scoped type's
@@ -94,6 +97,25 @@ grant cannot express per-record publication."
   ":private: The eligible type keys in model declaration order."
   (loop for type-key in *compiled-model* by #'cddr
     when (public-type-p type-key)
+    collect type-key))
+
+(defun public-page-type-p (type-key)
+  ":private: T when TYPE-KEY is a :page t type renderable under /p/.
+Requires (model-guest-allowed), :phase-a-shape :page, :display t, and
+type-level guest read on the page's own type resource (no row check on
+the content row — the API rule that a page is public by projection)."
+  (and (model-guest-allowed)
+    (let ((type-def (u:tree-get *compiled-model* type-key)))
+      (and type-def
+        (eq (getf type-def :phase-a-shape) :page)
+        (getf type-def :display)
+        (a:user-allowed *rbac* *guest-user* "read"
+          (type-resource-name type-key))))))
+
+(defun public-page-types ()
+  ":private: The eligible :page t type keys in model declaration order."
+  (loop for type-key in *compiled-model* by #'cddr
+    when (public-page-type-p type-key)
     collect type-key))
 
 (defun public-view-field-keys (type-key)
@@ -247,6 +269,34 @@ target. be-rec defaults to :update-form; the renderer must pass
                     (project-public-record type-key record field-keys)))
             (record-timestamps type-key (list id))))))))
 
+(defun guest-page-record (type-key)
+  ":private: The one projected record wrapper (:record <projected plist>)
+for the public page TYPE-KEY, or nil when TYPE-KEY is not a public page
+or no content row matches its :filter. Passes no filters or sort (which
+page-be-list rejects) and does not catch the two-rows report-e: the
+route's error boundary turns that into a plain 500."
+  (when (public-page-type-p type-key)
+    (let* ((result (be-list type-key *guest-user*
+                     :form :view-form :skip-allowed-values t))
+           (record (first (getf result :records))))
+      (when record
+        (list :record
+          (project-public-record type-key record
+            (public-view-field-keys type-key)))))))
+
+(defun written-public-pages ()
+  ":private: Each key of (public-page-types) that currently has a
+content row, in model declaration order. Unwritten pages are excluded
+so the footer, root index, and sitemap never advertise a 404."
+  (loop for key in (public-page-types)
+    when (guest-page-record key)
+    collect key))
+
+(defun public-index-keys ()
+  ":private: Public row types followed by written public pages, in
+model declaration order — the key list shared by site footers."
+  (append (public-types) (written-public-pages)))
+
 ;;
 ;; END Guest reads
 ;;
@@ -363,6 +413,17 @@ title is presentation only."
       when (plusp (length trimmed))
       do (return trimmed))))
 
+(defun description-excerpt (text)
+  ":private: Up to 200 characters of already-collapsed plain TEXT, cut
+on a word boundary when one exists in the last 40 characters; nil when
+TEXT is empty."
+  (when (and (stringp text) (plusp (length text)))
+    (if (<= (length text) 200)
+      text
+      (let* ((hard (subseq text 0 200))
+             (cut (position #\space hard :from-end t :start 160)))
+        (if cut (subseq hard 0 cut) hard)))))
+
 (defun public-description (type-key rec)
   ":private: Up to 200 characters of the plain text of the first
 markdown field (View-form order), or of the title when there is none,
@@ -373,12 +434,22 @@ last 40 characters. Empty means omit the description tags."
          (text (collapse-whitespace
                  (or (and md-key (plain-markdown-text (getf fields md-key)))
                    (public-title type-key rec)))))
-    (when (plusp (length text))
-      (if (<= (length text) 200)
-        text
-        (let* ((hard (subseq text 0 200))
-               (cut (position #\space hard :from-end t :start 160)))
-          (if cut (subseq hard 0 cut) hard))))))
+    (description-excerpt text)))
+
+(defun page-description (type-key rec)
+  ":private: Up to 200 characters of plain text for a page document:
+the first string-valued :widget :markdown field in View-form order as
+plain text when non-blank, else the page's heading, collapsed and cut
+through description-excerpt. Nil when empty."
+  (let* ((fields (getf rec :record))
+         (md-key (first-markdown-field type-key fields))
+         (md-text (when md-key
+                    (nonblank-string-p
+                      (plain-markdown-text (getf fields md-key)))))
+         (text (or md-text
+                 (nonblank-string-p
+                   (collapse-whitespace (page-heading type-key rec))))))
+    (description-excerpt text)))
 
 ;;
 ;; END Titles and descriptions
@@ -431,19 +502,26 @@ and - . _ ~ kept) — the spelling 02's decoder reverses."
            (write-char ch s)
            (format s "%~2,'0x" byte)))))
 
-(defun html-link (href text &key title external)
-  ":private: An anchor with everything escaped; EXTERNAL (an absolute
-http(s) URL) carries target / rel like the SPA's Markdown.tsx."
+(defun html-anchor (href html &key title external)
+  ":private: An anchor whose attributes are escaped and whose HTML —
+already rendered, every string escaped by its producer — is emitted
+as is. EXTERNAL (an absolute http(s) URL) carries target / rel like
+the SPA's Markdown.tsx."
   (let ((href-attr (html-attribute href))
-         (title-attr (html-attribute title))
-         (external-attr (when external
-                          " target=\"_blank\" rel=\"noopener noreferrer\"")))
+        (title-attr (html-attribute title))
+        (external-attr (when external
+                         " target=\"_blank\" rel=\"noopener noreferrer\"")))
     (if href-attr
       (format nil "<a href=\"~a\"~@[ title=\"~a\"~]~a>~a</a>"
-        href-attr title-attr
-        (or external-attr "")
-        (html-escape text))
-      (html-escape text))))
+        href-attr title-attr (or external-attr "") html)
+      html)))
+
+(defun html-link (href text &key title external)
+  ":private: An anchor with everything escaped — html-anchor around
+the escaped TEXT; EXTERNAL (an absolute http(s) URL) carries target /
+rel like the SPA's Markdown.tsx."
+  (html-anchor href (html-escape text)
+    :title title :external external))
 
 (defun html-document (head body)
   ":private: The full HTML document."
@@ -451,7 +529,7 @@ http(s) URL) carries target / rel like the SPA's Markdown.tsx."
     head body))
 
 (defparameter +public-style+
-  "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#ffffff;color:#1a1a1a;line-height:1.6}
+  "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#ffffff;color:#1a1a1a;line-height:1.6;overflow-wrap:anywhere}
 header.site{background:#f5f5f5;border-bottom:1px solid #eee;padding:.75rem 1rem;display:flex;align-items:baseline;gap:1rem;flex-wrap:wrap}
 header.site h1.site{margin:0;font-size:1.15rem}
 header.site h1.site a{color:inherit;text-decoration:none}
@@ -467,8 +545,13 @@ figure.file{border:1px solid #eee;border-radius:6px;padding:.5rem .75rem}
 .badge{font-weight:600;margin-right:.5rem}
 dl.fields{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem;margin:1rem 0}
 dl.fields dt{color:#888;font-size:.9rem}
-dl.fields dd{margin:0}
+dl.fields dd{margin:0;min-width:0;overflow-wrap:anywhere}
+dl.fields dd.prewrap{white-space:pre-wrap}
+dl.fields pre{margin:0}
+.table-scroll{overflow-x:auto;overflow-wrap:normal}
 table{border-collapse:collapse;width:100%;margin-top:1rem}
+:is(main,article)>.table-scroll{display:flex;width:calc(100vw - 2rem);margin-left:calc(50% - 50vw + 1rem)}
+:is(main,article)>.table-scroll>table{flex:0 0 44rem;width:auto;max-width:100%;margin-left:auto;margin-right:auto}
 th,td{border:1px solid #ccc;padding:8px;text-align:left}
 th{background:#f5f5f5}
 blockquote{margin:.5rem 0;padding:.1rem 0 .1rem .9rem;border-left:3px solid #ccc;color:#888}
@@ -612,16 +695,22 @@ protocol-relative, data:, and /api/file sources become alt text."
       text
       (html-escape text))))
 
-(defun md-link-html (source label-html &key title)
+(defun md-link-html (source label refs &key title in-label)
   ":private: One anchor through the URL policy: an accepted source
 renders a link (external http(s) carries target / rel like the SPA's
-Markdown.tsx); a dropped source prints the label as text."
-  (let ((url (and (stringp source) (public-url-policy source))))
+Markdown.tsx); a dropped source prints the label as text. LABEL is the
+label's nodes, rendered here: inside the anchor with IN-LABEL T, since
+an anchor never holds another — a link written in a link label prints
+as one whose own source is dropped — else as ordinary inline content,
+IN-LABEL carried from the enclosing label."
+  (let ((url (and (not in-label)
+                  (stringp source)
+                  (public-url-policy source))))
     (if url
-      (html-link url label-html
+      (html-anchor url (md-nodes-html label refs :in-label t)
         :title title
         :external (external-link-p url))
-      label-html)))
+      (md-nodes-html label refs :in-label in-label))))
 
 (defun md-code-block-class (lang)
   ":private: The class attribute value for a fenced block's language,
@@ -629,14 +718,15 @@ only when it matches ^[A-Za-z0-9_+-]+$ (else no class)."
   (when (and lang (re:scan "^[A-Za-z0-9_+-]+$" lang))
     (html-attribute (format nil "language-~a" lang))))
 
-(defun md-node-html (node refs)
+(defun md-node-html (node refs &key in-label)
   ":private: Our own walker over the 3bmd AST — 3bmd's HTML printer
 interpolates URLs unescaped, so this file adds a fourth printer. One
 case per node tag the parser and the tables / code-blocks extensions
 emit, plus a default that prints the node's string content escaped.
 Every string goes through html-escape; :html / :raw-html print as
 escaped text so a literal <script> is visible source; every URL goes
-through public-url-policy. No regex post-processing anywhere."
+through public-url-policy. No regex post-processing anywhere. IN-LABEL
+is T inside a link label: a link there renders no anchor."
   (cond
     ((null node) "")
     ((stringp node) (html-escape node))
@@ -650,9 +740,12 @@ through public-url-policy. No regex post-processing anywhere."
        (:paragraph
          (format nil "<p>~a</p>" (md-nodes-html (cdr node) refs)))
        (:plain (md-nodes-html (cdr node) refs))
-       (:emph (format nil "<em>~a</em>" (md-nodes-html (cdr node) refs)))
+       (:emph
+         (format nil "<em>~a</em>"
+           (md-nodes-html (cdr node) refs :in-label in-label)))
        (:strong
-         (format nil "<strong>~a</strong>" (md-nodes-html (cdr node) refs)))
+         (format nil "<strong>~a</strong>"
+           (md-nodes-html (cdr node) refs :in-label in-label)))
        (:code (format nil "<code>~a</code>" (md-nodes-html (cdr node) refs)))
        (:verbatim
          (format nil "<pre><code>~a</code></pre>"
@@ -671,7 +764,7 @@ through public-url-policy. No regex post-processing anywhere."
        (:entity (md-entity-html (cdr node)))
        (:link
          (let ((url (car (cdr node))))
-           (if (public-url-policy url)
+           (if (and (not in-label) (public-url-policy url))
              (html-link (public-url-policy url) url
                :external (external-link-p (public-url-policy url)))
              (html-escape url))))
@@ -679,24 +772,29 @@ through public-url-policy. No regex post-processing anywhere."
          ;; The node's string is the URL, scheme included; the
          ;; address is the text.
          (let* ((raw (car (cdr node)))
-                (url (public-url-policy raw))
+                (url (and (not in-label) (public-url-policy raw)))
                 (addr (md-mailto-address raw)))
            (if url
              (html-link url addr)
              (html-escape addr))))
        (:explicit-link
          (md-link-html (getf (cdr node) :source)
-           (md-nodes-html (getf (cdr node) :label) refs)
-           :title (getf (cdr node) :title)))
+           (getf (cdr node) :label)
+           refs
+           :title (getf (cdr node) :title)
+           :in-label in-label))
        (:reference-link
          (let* ((label (getf (cdr node) :label))
                  (def (or (getf (cdr node) :definition) label))
-                 (entry (assoc (md-label-key def) refs :test #'equal))
-                 (label-html (md-nodes-html label refs)))
+                 (entry (assoc (md-label-key def) refs :test #'equal)))
            (if entry
-             (md-link-html (first (cdr entry)) label-html
-               :title (second (cdr entry)))
-             (format nil "[~a]" label-html))))
+             (md-link-html (first (cdr entry)) label refs
+               :title (second (cdr entry))
+               :in-label in-label)
+             ;; unresolved: literal brackets, the label as ordinary
+             ;; inline content
+             (format nil "[~a]"
+               (md-nodes-html label refs :in-label in-label)))))
        (:image
          ;; The image node wraps its link plist one level deeper than
          ;; :explicit-link: (setf rest (cdr (first rest))).
@@ -713,9 +811,11 @@ through public-url-policy. No regex post-processing anywhere."
        (t (html-escape (md-nodes-plain (cdr node))))))
     (t "")))
 
-(defun md-nodes-html (nodes refs)
+(defun md-nodes-html (nodes refs &key in-label)
+  ":private: NODES rendered by md-node-html, IN-LABEL threaded
+through — T inside a link label, where no link renders an anchor."
   (apply #'concatenate 'string
-    (mapcar (lambda (n) (md-node-html n refs)) nodes)))
+    (mapcar (lambda (n) (md-node-html n refs :in-label in-label)) nodes)))
 
 (defun md-image-html (rest refs)
   ":private: An image through the image policy: only a site-absolute
@@ -793,7 +893,10 @@ none."
 (defun md-table-html (rest refs)
   ":private: A 3bmd::table node: :head holds one row of (th contents
 align) cells, :body a list of rows; align is left / center / right or
-nil (the align attribute is omitted)."
+nil (the align attribute is omitted). Wraps the table in a
+.table-scroll box so a top-level table wider than the reading column
+grows into the window and scrolls past the window edge, while nested
+tables scroll inside their container."
   (labels
     ((cell (node)
        (let ((tag (first node))
@@ -810,7 +913,7 @@ nil (the align attribute is omitted)."
        (format nil "<tr>~{~a~}</tr>" (mapcar #'cell cells))))
     (let ((head (getf rest :head))
           (body (getf rest :body)))
-      (format nil "<table>~a~a</table>"
+      (format nil "<div class=\"table-scroll\"><table>~a~a</table></div>"
         (if head
           (format nil "<thead>~{~a~}</thead>" (mapcar #'row head))
           "")
@@ -1083,6 +1186,26 @@ string (logged)."
       (pl:perror :in "sanitize-styling-html" :error e)
       "")))
 
+(defun styling-first-style (html)
+  ":private: The first non-blank style attribute in HTML (document
+order, trimmed), or nil. Never signals — a malformed row degrades to
+nil."
+  (when (nonblank-string-p html)
+    (handler-case
+      (let ((found nil))
+        (plump:traverse (plump:parse html)
+          (lambda (node)
+            (when (and (null found) (typep node 'plump:element))
+              (let ((style (plump:attribute node "style")))
+                (when (stringp style)
+                  (let ((trimmed (u:trim style)))
+                    (when (plusp (length trimmed))
+                      (setf found trimmed))))))))
+        found)
+      (error (e)
+        (pl:perror :in "styling-first-style" :error e)
+        nil))))
+
 ;;
 ;; END Styling sanitizer
 ;;
@@ -1120,6 +1243,29 @@ plist and nothing else."
 (defun public-type-index-path (type-key)
   (format nil "/p/~a/" (string-downcase (string type-key))))
 
+(defun public-home-page ()
+  ":private: The configured :landing-page key when it is a public page
+type, else nil. Pure settings read plus public-page-type-p; never reads
+a content row."
+  (let ((landing (model-landing-page)))
+    (when (and landing (public-page-type-p landing))
+      landing)))
+
+(defun public-page-path (type-key)
+  ":private: The site-absolute path of the public page TYPE-KEY: /p/
+when it is the public home page, else /p/<downcased key>/."
+  (if (eq type-key (public-home-page))
+    "/p/"
+    (format nil "/p/~a/" (string-downcase (string type-key)))))
+
+(defun public-index-path (type-key)
+  ":private: The site-absolute path of TYPE-KEY in the footer or root
+index: public-page-path for a page type, public-type-index-path
+otherwise."
+  (if (eq (u:tree-get *compiled-model* type-key :phase-a-shape) :page)
+    (public-page-path type-key)
+    (public-type-index-path type-key)))
+
 (defun public-record-path (type-key id)
   (format nil "/p/~a/~a" (string-downcase (string type-key)) id))
 
@@ -1146,12 +1292,12 @@ visible \"Open in app\" link that leads to the SPA."
           (html-escape title)))
       (html-attribute open-in-app-href))))
 
-(defun render-site-footer (chrome open-in-app-href type-keys)
+(defun render-site-footer (chrome open-in-app-href keys)
   ":private: The site footer: the styling slot (when set) in its own
 div — block-level slot content cannot tangle with the inline link
 run — then the \"Open in app\" link, optional publisher (linked when
 :publisher-url is set, plain escaped text when only :publisher-name is
-set), and one link per public type index. (Built as separate segments: a
+set), and one link per public index. (Built as separate segments: a
 ~@[~] whose subclause consumes more than the test argument would misalign
 the ~{~} that follows.)"
   (let* ((footer (when (getf chrome :footer-html)
@@ -1171,8 +1317,8 @@ the ~{~} that follows.)"
       (or footer "")
       (html-attribute open-in-app-href)
       (or publisher "")
-      (loop for key in type-keys
-        append (list (html-attribute (public-type-index-path key))
+      (loop for key in keys
+        append (list (html-attribute (public-index-path key))
                  (html-escape (type-label key)))))))
 
 ;;
@@ -1748,6 +1894,115 @@ cards), the scalar <dl>, the relations <dl>, then the child region."
 ;;
 
 ;;
+;; BEGIN Page document body
+;;
+
+(defun page-heading-field-key (type-key)
+  ":private: The :widget :heading field key on TYPE-KEY's View form,
+or nil when the page declares none."
+  (loop for key in (public-view-field-keys type-key)
+    for def = (u:tree-get *compiled-model* type-key :fields key)
+    when (eq (u:tree-get def :ui :widget) :heading)
+    do (return key)))
+
+(defun page-heading (type-key rec)
+  ":private: The page's heading text: the trimmed nonblank value of
+its :widget :heading field, else the humanized type label."
+  (let* ((key (page-heading-field-key type-key))
+         (fields (getf rec :record))
+         (value (and key (getf fields key))))
+    (if (nonblank-string-p value)
+      (u:trim value)
+      (type-label type-key))))
+
+(defun page-heading-style ()
+  ":private: The sanitized inline style string lifted from the
+:styling \"heading\" slot, or nil."
+  (styling-first-style (styling-slot "heading")))
+
+(defun render-page-heading (text style)
+  ":private: The page's <h1> element with the heading slot's style
+attribute when non-nil."
+  (format nil "<h1~@[ style=\"~a\"~]>~a</h1>"
+    (html-attribute style)
+    (html-escape text)))
+
+(defun page-value-present-p (value)
+  ":private: T when VALUE renders on a page document: not nil, not
+:null, and not a blank string (:false and 0 are present)."
+  (and value
+    (not (equal value :null))
+    (or (not (stringp value))
+      (plusp (length (u:trim value))))))
+
+(defun render-page-field-row (type-key key def fields)
+  ":private: One <dt>/<dd> row for a non-heading, non-markdown page
+field. :hide-label t keeps an empty <dt></dt> cell; :textarea uses
+class=\"prewrap\"; :code wraps escaped text in <pre><code>; every
+other widget goes through scalar-value-html."
+  (let* ((widget (u:tree-get def :ui :widget))
+         (label (if (u:tree-get def :ui :hide-label)
+                  ""
+                  (html-escape (field-label type-key key))))
+         (value (getf fields key)))
+    (case widget
+      (:textarea
+        (format nil "<dt>~a</dt><dd class=\"prewrap\">~a</dd>"
+          label (html-escape value)))
+      (:code
+        (format nil "<dt>~a</dt><dd><pre><code>~a</code></pre></dd>"
+          label (html-escape value)))
+      (otherwise
+        (format nil "<dt>~a</dt><dd>~a</dd>"
+          label (scalar-value-html type-key key value))))))
+
+(defun render-page-body (type-key rec)
+  ":private: The page document's <article>: the page's :view-form in
+form order through public-view-field-keys. When no :heading widget is
+declared on the view form, the article opens with <h1> of the type
+label (carrying any heading styling slot); otherwise the :heading
+field renders as <h1> at its position. Consecutive non-heading,
+non-markdown fields share one <dl class=\"fields\">; empty fields
+render nothing."
+  (let* ((fields (getf rec :record))
+         (heading-key (page-heading-field-key type-key))
+         (heading-style (page-heading-style))
+         (parts nil)
+         (rows nil))
+    (flet ((flush-rows ()
+             (when rows
+               (push (format nil "<dl class=\"fields\">~{~a~}</dl>"
+                       (nreverse rows))
+                 parts)
+               (setf rows nil))))
+      (unless heading-key
+        (push (render-page-heading (type-label type-key) heading-style)
+          parts))
+      (dolist (key (public-view-field-keys type-key))
+        (let* ((def (u:tree-get *compiled-model* type-key :fields key))
+               (widget (u:tree-get def :ui :widget))
+               (value (getf fields key)))
+          (cond
+            ((eq widget :heading)
+              (flush-rows)
+              (push (render-page-heading (page-heading type-key rec)
+                      heading-style)
+                parts))
+            ((eq widget :markdown)
+              (when (page-value-present-p value)
+                (flush-rows)
+                (push (markdown-html value) parts)))
+            ((page-value-present-p value)
+              (push (render-page-field-row type-key key def fields)
+                rows)))))
+      (flush-rows))
+    (format nil "<article>~{~a~}</article>" (nreverse parts))))
+
+;;
+;; END Page document body
+;;
+
+;;
 ;; BEGIN Documents
 ;;
 
@@ -1851,7 +2106,63 @@ the inline style — no executable script anywhere on the page."
           (format nil "~a<main>~a</main>~a"
             (render-site-header chrome open-app)
             (render-record-body type-key rec author)
-            (render-site-footer chrome open-app (public-types))))))))
+            (render-site-footer chrome open-app (public-index-keys))))))))
+
+(defun page-json-ld (canonical heading description)
+  ":private: The WebPage JSON-LD object for a public page document:
+@context, @type WebPage, name, url, and optional description, encoded
+through json-ld-string."
+  (let ((obj (json-ld-hash
+               (list "@context" "https://schema.org"
+                 "@type" "WebPage"
+                 "name" heading
+                 "url" canonical))))
+    (when description
+      (setf (gethash "description" obj) description))
+    (json-ld-string obj)))
+
+(defun render-page-document (type-key &key (origin *public-origin*))
+  ":public: The page document for a public :page t type at /p/<page>/
+(or /p/ when it is the landing page) as a full HTML string, or nil when
+the page is ineligible or has no matching content row. Signals from
+valid-public-origin on a bad PUBLIC_ORIGIN. Head: viewport, <title>,
+meta description, canonical, optional favicon, og:type website,
+og:site_name, twitter:card, and a WebPage JSON-LD block — no article:
+tags, no author, no feed link, no image."
+  (let* ((origin (valid-public-origin origin))
+         (rec (guest-page-record type-key)))
+    (when rec
+      (let* ((chrome (site-chrome))
+             (site-title (getf chrome :title))
+             (heading (page-heading type-key rec))
+             (description (page-description type-key rec))
+             (canonical (public-origin-absolute origin
+                          (public-page-path type-key)))
+             (json-ld (page-json-ld canonical heading description))
+             (open-app (format nil "/#/app?type=~a"
+                         (url-encode-segment
+                           (string-downcase (string type-key))))))
+        (html-document
+          (render-head
+            (list :title (format nil "~a ~a ~a" heading "–" site-title)
+              :description description
+              :canonical canonical
+              :favicon (getf chrome :publisher-logo)
+              :og-type "website"
+              :site-name site-title
+              :json-ld json-ld))
+          (format nil "~a<main>~a</main>~a"
+            (render-site-header chrome open-app)
+            (render-page-body type-key rec)
+            (render-site-footer chrome open-app (public-index-keys))))))))
+
+(defun render-root-document (&key (origin *public-origin*))
+  ":public: The document served at /p/: the configured landing page
+when it is a public page type with a content row, else
+render-root-index."
+  (let ((home (public-home-page)))
+    (or (and home (render-page-document home :origin origin))
+      (render-root-index :origin origin))))
 
 (defun render-type-index (type-key &key (origin *public-origin*))
   ":public: The type index at /p/<type>/ as a full HTML string, or
@@ -1890,7 +2201,7 @@ canonical, and the feed autodiscovery link; no JSON-LD."
             (html-escape label)
             (when page-description (markdown-html page-description))
             (render-index-entries type-key records)
-            (render-site-footer chrome open-app (public-types))))))))
+            (render-site-footer chrome open-app (public-index-keys))))))))
 
 (defun render-index-entries (type-key records)
   ":private: The type index body: every record newest-first as a
@@ -1915,12 +2226,15 @@ renders)."
 (defun render-root-index (&key (origin *public-origin*))
   ":public: The root index at /p/ as a full HTML string. Nil only
 with guest off (the empty-state matrix row (a)); with guest on and
-zero eligible types the page renders with a \"Nothing is published
-yet\" line (row (b)); with eligible types it lists them (row (c))."
+zero eligible types and zero written public pages the page renders
+with a \"Nothing is published yet\" line (row (b)); with eligible
+types or written public pages it lists types then written pages
+(row (c))."
   (let* ((origin (valid-public-origin origin)))
     (when (model-guest-allowed)
       (let* ((chrome (site-chrome))
              (types (public-types))
+             (pages (written-public-pages))
              (site-title (getf chrome :title)))
         (html-document
           (render-head
@@ -1932,16 +2246,22 @@ yet\" line (row (b)); with eligible types it lists them (row (c))."
           (format nil "~a<main><h1>~a</h1>~a</main>~a"
             (render-site-header chrome "/#/app")
             (html-escape site-title)
-            (if types
+            (if (or types pages)
               (format nil "<ul class=\"index\">~{~a~}</ul>"
-                (loop for key in types
-                  collect (format nil
-                            "<li><a href=\"~a\">~a</a> <a class=\"meta\" href=\"~a\">feed</a></li>"
-                            (html-attribute (public-type-index-path key))
-                            (html-escape (type-label key))
-                            (html-attribute (public-feed-path key)))))
+                (append
+                  (loop for key in types
+                    collect (format nil
+                              "<li><a href=\"~a\">~a</a> <a class=\"meta\" href=\"~a\">feed</a></li>"
+                              (html-attribute (public-type-index-path key))
+                              (html-escape (type-label key))
+                              (html-attribute (public-feed-path key))))
+                  (loop for key in pages
+                    collect (format nil
+                              "<li><a href=\"~a\">~a</a></li>"
+                              (html-attribute (public-page-path key))
+                              (html-escape (type-label key))))))
               "<p class=\"meta\">Nothing is published yet</p>")
-            (render-site-footer chrome "/#/app" types)))))))
+            (render-site-footer chrome "/#/app" (append types pages))))))))
 
 ;;
 ;; END Documents
@@ -1989,17 +2309,22 @@ xml-safe-string first."
       "]]]]><![CDATA[>")))
 
 (defun render-sitemap (&key (origin *public-origin*))
-  ":public: sitemap.xml as a string: root, every eligible type index,
-and every record URL, absolute, XML-escaped, with <lastmod> (the
-YYYY-MM-DD part of the fetched updated-at) on records and none on
-indexes. Nil when the model has guest login off (there is nothing to
-list, and a sitemap naming a 404 root is worse than none; 02 answers
-404)."
+  ":public: sitemap.xml as a string: root, every written public page
+(except the landing page, which is already the root), every eligible
+type index, and every record URL, absolute, XML-escaped, with
+<lastmod> (the YYYY-MM-DD part of the fetched updated-at) on records
+and none on indexes or pages. Nil when the model has guest login off
+(there is nothing to list, and a sitemap naming a 404 root is worse
+than none; 02 answers 404)."
   (let ((origin (valid-public-origin origin)))
     (when (model-guest-allowed)
       (let ((urls
               (append
                 (list (public-origin-absolute origin "/p/"))
+                (loop for key in (written-public-pages)
+                  for path = (public-page-path key)
+                  unless (string= path "/p/")
+                  collect (public-origin-absolute origin path))
                 (loop for key in (public-types)
                   collect (public-origin-absolute origin
                              (public-type-index-path key)))
@@ -2125,7 +2450,7 @@ Access-Control-Allow-Origin anywhere."
             (otherwise "no-store")))
         (csp
           (when (and (= status 200)
-                  (member kind '(:root :type :record)))
+                  (member kind '(:root :type :record :page)))
             "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")))
     (append
       (list (cons "Cache-Control" cache)
@@ -2184,15 +2509,15 @@ permanent canonical spellings) with a one-line text body."
   ":private: A 200 document, or the plain 404 when the render
 returned nil (no such public page: guest off, ineligible type,
 missing or unreadable row). KIND names the artifact for the header
-function (:root / :type / :record get the document CSP; :feed / :xml
-/ :text do not); the fourth value is the content kind that names
+function (:root / :type / :record / :page get the document CSP; :feed /
+:xml / :text do not); the fourth value is the content kind that names
 the Content-Type."
   (if document
     (values 200
       (public-headers-for 200 kind)
       document
       (case kind
-        ((:root :type :record) :html)
+        ((:root :type :record :page) :html)
         (t kind)))
     (public-not-found)))
 
@@ -2203,6 +2528,14 @@ ineligible type is a 404 without a database lookup."
   (let ((key (and (plusp (length type-string))
                 (u:make-keyword type-string))))
     (when (member key (public-types)) key)))
+
+(defun public-page-key-lookup (type-string)
+  ":private: The type key for a public page segment — matched against
+public-page-types (downcased symbol names), so an unknown or
+ineligible page is a 404 without a database lookup."
+  (let ((key (and (plusp (length type-string))
+                (u:make-keyword type-string))))
+    (when (member key (public-page-types)) key)))
 
 (defun public-file-route (type-raw path-raw)
   ":private: /p/files/<type>/<path> — /api/file as guest: the type
@@ -2296,24 +2629,36 @@ an accepted few seconds of 500s (the adapter's boundary). 301, not
         ((string= raw-path "/p")
           (public-redirect "/p/"))
         ((string= raw-path "/p/")
-          (public-document :root (render-root-index :origin origin)))
+          (public-document :root (render-root-document :origin origin)))
         (g-type
-          ;; only a known public type gets the slash redirect; an
-          ;; unknown segment (/p/manifest.json) is the plain 404
-          (let ((key (public-type-key-lookup (aref g-type 0))))
-            (if key
-              (public-redirect (format nil "/p/~a/" (aref g-type 0)))
-              (public-not-found))))
+          ;; only a known public type or page gets the slash redirect;
+          ;; an unknown segment (/p/manifest.json) is the plain 404
+          (let* ((segment (aref g-type 0))
+                 (row-type (public-type-key-lookup segment))
+                 (page (and (not row-type)
+                         (public-page-key-lookup segment))))
+            (cond
+              (row-type (public-redirect (format nil "/p/~a/" segment)))
+              (page (public-redirect (public-page-path page)))
+              (t (public-not-found)))))
         (g-feed
           (let ((key (public-type-key-lookup (aref g-feed 0))))
             (if key
               (public-document :feed (render-feed key :origin origin))
               (public-not-found))))
         (g-index
-          (let ((key (public-type-key-lookup (aref g-index 0))))
-            (if key
-              (public-document :type (render-type-index key :origin origin))
-              (public-not-found))))
+          (let* ((segment (aref g-index 0))
+                 (row-type (public-type-key-lookup segment))
+                 (page (and (not row-type)
+                         (public-page-key-lookup segment)))
+                 (path (and page (public-page-path page))))
+            (cond
+              (row-type (public-document :type
+                          (render-type-index row-type :origin origin)))
+              ((and path (string= path "/p/")) (public-redirect path))
+              (page (public-document :page
+                      (render-page-document page :origin origin)))
+              (t (public-not-found)))))
         (g-slash
           (let ((key (public-type-key-lookup (aref g-slash 0))))
             (if key
@@ -2467,17 +2812,26 @@ decorate-public-urls, the batch decorator."
 
 (defun decorate-public-urls (records type-key)
   ":private: The batch form of decorate-public-url for list reads:
-validates the origin once, asks public-type-p once, harvests the
-guest-readable ids once (permitted-row-ids), then decorates every
-record whose id is a member — the same wire output as the singular
-decorator mapped over RECORDS (key omitted, never nil), at one
-RBAC round trip per list instead of one per record. be-rec keeps
-the singular decorator and its fresh single-row check."
+validates the origin once; for a public :page t type appends
+:public-url (the page's absolute public-page-path, no row check — a
+page is public by projection) to every record; otherwise asks
+public-type-p once, harvests the guest-readable ids once
+(permitted-row-ids), then decorates every record whose id is a member —
+the same wire output as the singular decorator mapped over RECORDS (key
+omitted, never nil), at one RBAC round trip per list instead of one per
+record. be-rec keeps the singular decorator and its fresh single-row
+check."
   (let ((origin (ignore-errors (valid-public-origin))))
     (cond
       ((not origin)
         (warn-public-origin-once)
         records)
+      ((public-page-type-p type-key)
+        (let ((url (public-origin-absolute origin
+                     (public-page-path type-key))))
+          (mapcar (lambda (record)
+                    (append record (list :public-url url)))
+            records)))
       ((not (public-type-p type-key)) records)
       (t
         (let ((ids (permitted-row-ids type-key *guest-user* "read")))

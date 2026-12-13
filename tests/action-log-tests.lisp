@@ -284,6 +284,54 @@ guard runs before usage-recent-p (no query, no insert)."
   (th-al-with-rows
     (is (null (th-al-record-and-cleanup "admin" :list :on :usage)))))
 
+(test al-driver-user-excluded
+  "The actor gate: record-usage for the machine account \"driver\"
+returns nil and writes nothing — on the dedup path and on the
+:dedup nil path, where the dedup query is never consulted, so a
+missing guard inserts there and the assertion fails. The match is
+on the trimmed username (\" driver \" excluded too, checked under
+the stored trimmed spelling) and is case-sensitive (\"Driver\" is
+a different user and writes). A normal user writes. The
+usage-recent-p stub is a non-signaling flag stub: it proves the
+guard runs before the dedup query (the flag stays nil), and lets
+a missing guard proceed to insert, so the row-absence assertions
+catch it — a signaling stub would be swallowed by record-usage's
+handler-case and mask the regression."
+  (th-al-with-rows
+    ;; the two dedup-path driver calls, under the flag stub
+    (let ((dedup-called nil))
+      (th-al-with-stubs
+          (list (list 'usage-recent-p
+                  (lambda (&rest args)
+                    (declare (ignore args))
+                    (setf dedup-called t)
+                    nil)))
+        ;; exact spelling: nil back, nothing stored
+        (is (null (th-al-record-and-cleanup "driver" :list
+                 :on :todos :detail "driver-exact")))
+        ;; trimmed spelling: excluded too; a regression row would
+        ;; be stored under the trimmed "driver", so a non-nil id is
+        ;; registered for cleanup before the assertion
+        (let ((id (record-usage " driver " :list :on :todos
+                   :detail "driver-trimmed")))
+          (when id (push id *al-cleanup-ids*))
+          (is (null id)))
+        (is-false dedup-called
+          "the guard runs before the dedup query")))
+    ;; :dedup nil never consults the dedup query — a missing guard
+    ;; inserts here and hands back a uuid; th-al-record-and-cleanup
+    ;; registers it for cleanup either way
+    (is (null (th-al-record-and-cleanup "driver" :login :dedup nil)))
+    (is (null (th-al-usage-ids :user-name "driver"))
+      "nothing stored under the driver name")
+    ;; controls: real users still log (stub restored, real dedup)
+    (is-true (th-al-record-and-cleanup "admin" :list
+             :on :todos :detail "driver-control")
+      "a normal user writes")
+    (is-true (th-al-record-and-cleanup "Driver" :list
+             :on :todos :detail "driver-case")
+      "case-sensitive: \"Driver\" is not the excluded user")))
+
 (test al-unknown-event-swallowed
   "(record-usage \"admin\" :nope) returns nil and inserts nothing
 (the vocabulary guard, swallowed by the handler-case)."

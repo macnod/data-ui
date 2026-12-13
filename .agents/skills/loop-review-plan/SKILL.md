@@ -1,5 +1,5 @@
 ---
-description: "The planning driver's unattended review step (~/r/backlog-driver, launched by `driver wake`; the driver is the only caller — never load it by hand, load review-plan instead). For the canonical plan (kind Simple) of a backlog item of the production Data UI Backlog app (backlog.demo.data-ui.com) at 20 Planning: load review-plan and run it exactly, with the overrides below — the inputs come from the driver's message, the journal is read whole and the current pass is its window, Donnie's un-folded Notes are part of the ask, the first review after a fold is fresh, identity is AI_AGENT's, ground truth is the data-ui checkout of the current directory, and wherever the base skill would stop and ask Donnie it refuses and files nothing. Files one Review-kind journal note titled 'Review findings — N', counted over every pass. Success ends 'RESULT: ok <note id>', a refusal ends 'RESULT: refused <reason>'; the driver judges by the journal, never by that line."
+description: "The planning driver's unattended review step (~/r/backlog-driver, launched by `driver wake`; the driver is the only caller — never load it by hand, load review-plan instead). For the canonical plan (kind Simple or Synthesized) of a backlog item of the production Data UI Backlog app (backlog.demo.data-ui.com) at 20 Planning: load review-plan and run it exactly, with the overrides below — the inputs come from the driver's message, the journal is read whole and the current pass is its window, Donnie's un-folded Notes are part of the ask, the first review after a fold is fresh, identity is AI_AGENT's, ground truth is the data-ui checkout of the current directory, and wherever the base skill would stop and ask Donnie it refuses and files nothing. Files one Review-kind journal note titled 'Review findings — N', counted over every pass. Success ends 'RESULT: ok <note id>', a refusal ends 'RESULT: refused <reason>'; the driver judges by the journal, never by that line."
 name: loop-review-plan
 ---
 
@@ -9,7 +9,7 @@ The driver's review step, run unattended: one headless `opencode run` that `driv
 
 **Load `review-plan` and follow it, with these overrides.**
 
-## Overrides common to the three loop skills
+## Overrides common to the planning loop skills
 
 - **Inputs come from the message, not from Donnie.** The driver's message names the item title and the pass number. There is no in-session direction and nobody to ask.
 - **Identity is `AI_AGENT`'s.** `AI_AGENT` names the agent the driver launched this run as. Every wrapper call is `backlog --name "$AI_AGENT" …` — never the base skill's example `--name rose`, and never `--provider`/`--model` (whoami checks `--name` before `$AI_AGENT`, so a copied example files as Rose). The `author` in every payload, and the contributor the skill ensures, are the resolved agent's: its `whoami --name "$AI_AGENT"` line prints the `author`. `AI_AGENT` unset, empty, or naming no registered agent → refuse.

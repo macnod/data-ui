@@ -13,13 +13,11 @@
 ;; relationship, so a :target image field on :posts beside the
 ;; gallery would leave one of them reading the other's join.
 ;;
-;; :images takes uploads the way every demo image type does
-;; (modelbank, books, parts, scenebook): :file holds the picked file,
-;; :name is the :path t field behind the :file-path widget, and
-;; :image is a mirror of the name column (:column nil) that draws
-;; the thumbnail. The compiler rejects :widget :image on a :path t
-;; field (valid-path-field-widget): that form can send no path, so
-;; /api/upload fails.
+;; :images takes uploads through two fields, the way every demo image
+;; type does (modelbank, books, parts, scenebook): :file holds the
+;; picked file, and :name is the :path t leaf field with :widget :image
+;; and :directory-type :directories (folder select, editable filename,
+;; and thumbnail on one field — no mirror field).
 '(:title "Media Figures Test"
   :name "media-figures-test"
   :version "0.1"
@@ -56,18 +54,13 @@
       :views (:main (:tables (:images :users :posts))
               :users (:tables (:users)))
       :fields
-      (:image
-        (:type :text
-          :ui (:label "Image" :widget :image)
-          :source (:view :main :column :name :agg :first)
-          :column nil)
-        :file
+      (:file
         (:type :file
           :ui (:label "Select File" :widget :file)
           :validations (:required))
         :name
         (:type :text :identity t :path t
-          :ui (:label "File" :widget :file-path
+          :ui (:label "Image" :widget :image
                :directory-type :directories)
           :validations (:required)
           :source (:view :main :column :name :agg :first)

@@ -1,5 +1,5 @@
 // FilePath — folder select + editable filename for :path fields
-// (:widget :file-path).
+// (:widget :file-path, and :widget :image on :path t leaf fields).
 //
 // Splits one path string ("/docs/a.txt") into folder ("/docs/",
 // a directory path ending in "/") and filename ("a.txt"), joins

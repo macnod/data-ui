@@ -345,5 +345,23 @@ ok("filePayload: form-level 'hide-list' never rides data",
     assert.equal('hide-list' in out.data, false)
     assert.equal(out.pathField, 'name')
   })
+ok('filePayload: :path t :image extracts pathField and fileField',
+  () => {
+    const form = {
+      name: { label: 'Image', widget: 'image', path: true,
+              'directory-type': 'directories' },
+      file: { label: 'Select File', widget: 'file' },
+      post: { label: 'Post', widget: 'search-select' }
+    }
+    const file = fakeFile()
+    const out = regionFilePayload(form, 'post',
+      { name: '/hero.png', file, post: 'UUID-P' })
+    assert.equal(out.fileField, 'file')
+    assert.equal(out.fileValue, file)
+    assert.equal(out.pathField, 'name')
+    assert.equal('file' in out.data, false)
+    assert.deepEqual(out.data,
+      { name: '/hero.png', post: 'UUID-P' })
+  })
 
 console.log(`\n${passed} tests passed`)

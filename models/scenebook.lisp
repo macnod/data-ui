@@ -687,18 +687,13 @@
                              :scenes :characters :wardrobe
                              :makeup :hair)))
      :fields
-     (:image
-       (:type :text
-         :ui (:label "Image" :widget :image)
-         :source (:view :main :column :name :agg :first)
-         :column nil)
-      :file
+     (:file
        (:type :file
          :ui (:label "Select File" :widget :file)
          :validations (:required))
       :name
        (:type :text :identity t :path t :sortable t :searchable t
-         :ui (:label "File" :widget :file-path
+         :ui (:label "Image" :widget :image
               :directory-type :directories)
          :validations (:required)
          :source (:view :main :column :name :agg :first)
@@ -766,13 +761,13 @@
                   :agg :first)
          :source-all (:table :hair :column :style :agg :list)
          :column t))
-     ;; Filing workbench, not a gallery: thumbnail, name, and the
-     ;; seven targets as columns / chips.
-     :list-form (:fields (:image :name :appearance :actor :scene
+     ;; Filing workbench, not a gallery: image (thumbnail + name) and
+     ;; the seven targets as columns / chips.
+     :list-form (:fields (:name :appearance :actor :scene
                          :character :wardrobe :makeup :hair))
      :update-form (:fields (:name :appearance :actor :scene
                             :character :wardrobe :makeup :hair))
-     :view-form (:fields (:image :name :appearance :actor :scene
+     :view-form (:fields (:name :appearance :actor :scene
                          :character :wardrobe :makeup :hair))
      :add-form (:fields (:file :name :appearance :actor :scene
                          :character :wardrobe :makeup :hair)))

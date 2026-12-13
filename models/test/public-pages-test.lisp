@@ -46,18 +46,13 @@
       :views (:main (:tables (:images :users))
                :users (:tables (:users)))
       :fields
-      (:image
-        (:type :text
-          :ui (:label "Image" :widget :image)
-          :source (:view :main :column :name :agg :first)
-          :column nil)
-        :file
+      (:file
         (:type :file
           :ui (:label "Select File" :widget :file)
           :validations (:required))
         :name
         (:type :text :identity t :path t
-          :ui (:label "File" :widget :file-path
+          :ui (:label "Image" :widget :image
                :directory-type :directories)
           :validations (:required)
           :source (:view :main :column :name :agg :first)

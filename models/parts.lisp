@@ -38,12 +38,7 @@
        :default-sort (:name :asc)
        :views (:main (:tables (:files)))
        :fields
-       (:image
-         (:type :text
-           :ui (:label "Image" :widget :image)
-           :source (:view :main :column :name :agg :first)
-           :column nil)
-         :file 
+       (:file 
          ;; TODO: For :type :file, the validation :valid-file should exist
          ;;       The validation should allow for NIL, but should otherwise
          ;;       check that the file path is correct, that the directory
@@ -53,7 +48,7 @@
            :validations (:required))
          :name
          (:type :text :identity t :path t :sortable t :searchable t
-           :ui (:label "File" :widget :file-path
+           :ui (:label "Image" :widget :image
                  :directory-type :directories)
            :validations (:required)
            :source (:view :main :column :name :agg :first)

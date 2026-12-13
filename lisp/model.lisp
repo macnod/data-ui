@@ -3138,11 +3138,11 @@ though fe-fields overwrites it on the wire. Signals via report-ve otherwise."
         ":table must be a keyword, got ~s."
         ~table))))
 
-(defun valid-directory-type-value (ui)
+(defun valid-directory-type-value (ui &key image-upload-path-p)
   "Check :directory-type on :ui: a keyword, and only legal with :widget
-:file-path (the :options / :select precedent). Existence of the named type is
-checked in compile-field, which sees the model. Signals via report-ve / report-e
-otherwise."
+:file-path or :widget :image on a :path t leaf field (the :options / :select
+precedent). Existence of the named type is checked in compile-field, which sees
+the model. Signals via report-ve / report-e otherwise."
   (let ((directory-type (getf ui :directory-type :missing)))
     (unless (eq directory-type :missing)
       (unless (keywordp directory-type)
@@ -3150,10 +3150,11 @@ otherwise."
           ":directory-type must be a keyword, got ~s."
           ~directory-type))
       (let ((widget (getf ui :widget)))
-        (unless (eq widget :file-path)
+        (unless (or (eq widget :file-path)
+                  (and (eq widget :image) image-upload-path-p))
           (report-e "valid-directory-type-value"
-            ":directory-type is only valid with :widget :file-path, ~
-             got ~s"
+            ":directory-type is only valid with :widget :file-path or ~
+             :widget :image on a :path t leaf field, got ~s"
             ~widget))))))
 
 (defun valid-caption-value (field-key ui)
@@ -3320,18 +3321,19 @@ report-e on an unknown field."
            field ~s."
           ~field-key ~type-key ~row-field)))))
 
-(defun finalize-ui (field-key ui)
+(defun finalize-ui (field-key ui &key image-upload-path-p)
   "Compile-time gate for field :ui plists. Validates keys and widget values, then
 injects safe defaults:
   - :widget defaults to :textbox when missing
   - :label defaults to humanized field-key when missing
-  - :read-only defaults to t on :image / :image-list when missing
+  - :read-only defaults to t on :image-list and non-path :image when missing
 
 Rejects:
   - Dead keys (:render-as, :input-type, :form-control)
   - Unknown widget values
   - :read-only with non-boolean values
-  - :read-only nil on :image / :image-list (post-MVP)
+  - :read-only nil on :image-list or non-path :image (post-MVP)
+  - :read-only t on :image with IMAGE-UPLOAD-PATH-P true (takes uploads)
   - :help that is not a string, is blank, or rides :hide-label t"
   ;; Reject dead keys before anything else
   (valid-ui-keys ui)
@@ -3345,7 +3347,7 @@ Rejects:
   (valid-label-value ui)
   (valid-precision-value ui)
   (valid-table-value ui)
-  (valid-directory-type-value ui)
+  (valid-directory-type-value ui :image-upload-path-p image-upload-path-p)
   ;; :caption grammar (keyword, image widget). Runs before the widget
   ;; default is injected, and an image widget is only ever declared, so
   ;; the author's :widget is the one checked.
@@ -3388,19 +3390,30 @@ Rejects:
               (add-to-plist with-widget
                 (list :label (humanize-field-key field-key)))))
           (final-widget (getf with-label :widget)))
-    ;; Image read-only rules (existing logic)
-    (if (member final-widget '(:image :image-list))
-      (let ((ro (getf with-label :read-only :missing)))
-        (cond
-          ((eq ro :missing)
-            (add-to-plist with-label (list :read-only t)))
-          ((null ro)
-            (report-e "finalize-ui"
-              "Widget ~a is display-only for MVP; ~
-               :read-only nil is not allowed."
-              ~final-widget))
-          (t with-label)))
-      with-label)))
+    ;; Image read-only rules: a leaf :path t :image field takes uploads
+    ;; and is editable (rejecting explicit :read-only t, permitting nil
+    ;; or omitted); non-path :image and every :image-list stay
+    ;; display-only (:read-only t injected, :read-only nil rejected).
+    (cond
+      ((and (eq final-widget :image) image-upload-path-p)
+        (when (eq (getf with-label :read-only) t)
+          (report-e "finalize-ui"
+            ":widget :image on :path t field ~s takes uploads and ~
+             cannot be :read-only t."
+            ~field-key))
+        with-label)
+      ((member final-widget '(:image :image-list))
+        (let ((ro (getf with-label :read-only :missing)))
+          (cond
+            ((eq ro :missing)
+              (add-to-plist with-label (list :read-only t)))
+            ((null ro)
+              (report-e "finalize-ui"
+                "Widget ~a is display-only for MVP; ~
+                 :read-only nil is not allowed."
+                ~final-widget))
+            (t with-label))))
+      (t with-label))))
 
 (defun valid-join-table-agg (type-key field-key join-table source)
   ":private: M2M row-display :agg contract. On a field with :join-table set, the
@@ -3547,6 +3560,10 @@ type, the supplying type and the bad key."
               (has-target (getf def :target))
               (has-join-table (getf def :join-table))
               (widget (getf ui-val :widget))
+              (is-path (and (u:tree-get model type-key :fs-backed)
+                         (getf field-def :path)))
+              (image-upload-path-p (and is-path
+                                     (u:tree-get model type-key :is-leaf)))
               (source (valid-join-table-agg type-key new-field-key
                         has-join-table (getf new-def :source)))
               (other-side (when has-join-table
@@ -3608,17 +3625,21 @@ type, the supplying type and the bad key."
              field ~s of type ~s (a page is title and body; the ~
              title is the one heading)."
             ~new-field-key ~type-key))
-        ;; :file-path requires :directory-type naming an existing type (the
-        ;; frontend must not guess the folder source; the same model-scope
-        ;; existence check pattern as :enabled-when).
-        (let ((directory-type (getf ui-val :directory-type)))
-          (when (eq widget :file-path)
-            (unless directory-type
+        ;; :file-path and leaf :path t :image require :directory-type naming
+        ;; an existing type (the frontend must not guess the folder source;
+        ;; the same model-scope existence check pattern as :enabled-when).
+        ;; Guard the model lookup with keywordp so non-keyword values fall
+        ;; through to valid-directory-type-value with its keyword error.
+        (let ((directory-type (getf ui-val :directory-type :missing)))
+          (when (or (eq widget :file-path)
+                  (and (eq widget :image) image-upload-path-p))
+            (when (eq directory-type :missing)
               (report-e "compile-field"
-                ":widget :file-path requires :directory-type on ~
+                ":widget ~s requires :directory-type on ~
                  field ~s of type ~s."
-                ~new-field-key ~type-key))
-            (unless (getf model directory-type)
+                ~widget ~new-field-key ~type-key))
+            (when (and (keywordp directory-type)
+                    (not (getf model directory-type)))
               (report-e "compile-field"
                 ":directory-type ~s on field ~s of type ~s is not ~
                  a type in this model."
@@ -3761,12 +3782,15 @@ type, the supplying type and the bad key."
             (valid-caption-field model type-key new-field-key source
               caption-key)))
         (let* ((final-ui (when ui-val
-                           (finalize-ui new-field-key ui-val)))
+                           (finalize-ui new-field-key ui-val
+                             :image-upload-path-p image-upload-path-p)))
                 (final-def (if final-ui
                              (add-to-plist def (list :ui final-ui))
                              def)))
           (append final-def
             (add-to-plist new-def (list :source source))
+            (when is-path
+              (list :path t))
             (when is-button
               (list
                 :compiled-hook compiled-hook
@@ -4718,7 +4742,7 @@ single fact table F last, every real measure reads from F."
                       for field-def in (cdr fields) by #'cddr
                       for field-type = (getf field-def :type)
                       when (and (equal field-key :name)
-                             (equal field-type :text))
+                             (eq (or field-type :text) :text))
                       do (return field-key))))
             ;; Otherwise, determine if the count of non-base fields
             ;; is exactly 1...
@@ -4729,7 +4753,8 @@ single fact table F last, every real measure reads from F."
             ;; and, if so, check that the single field is of type :text
             (pf-3 (if pf-2 pf-2
                     (when (and (= (length user-fields) 1)
-                            (equal (u:tree-get fields (car user-fields) :type)
+                            (eq (or (u:tree-get fields (car user-fields) :type)
+                                  :text)
                               :text))
                       (car user-fields)))))
       (unless pf-3
@@ -4745,13 +4770,14 @@ single fact table F last, every real measure reads from F."
 
 (defun valid-path-field-widget (type-key type-def)
   ":private: The :path t field of TYPE-DEF (fields already compiled, so
-:widget is final) must not carry a display-only widget. An upload takes
-the stored path from that field's form part, and finalize-ui makes
-:image and :image-list :read-only t: such a form sends no path, and
-/api/upload fails. Signals report-e, naming :file-path as the widget
-the path field takes and the mirror field that shows the image
-instead."
+:widget is final) must hold a single editable path suitable for its tree
+role. :widget :image-list is always rejected because a :path t field
+stores one file path, never a list; :widget :image is legal on an
+fs-backed leaf type (where it renders the folder/filename controls beside
+a thumbnail) and rejected on non-leaf (directory) types, which are not
+uploaded image files. Signals report-e otherwise."
   (let* ((fields (getf type-def :fields))
+         (is-leaf (getf type-def :is-leaf))
          (path-key (loop
                      for field-key in fields by #'cddr
                      for field-def in (cdr fields) by #'cddr
@@ -4759,14 +4785,21 @@ instead."
                      do (return field-key))))
     (when path-key
       (let ((widget (u:tree-get fields path-key :ui :widget)))
-        (when (member widget '(:image :image-list))
-          (report-e "valid-path-field-widget"
-            "In type ~s, ~s is the :path t field and :widget ~s is ~
-             display-only: the form could not send the path an upload ~
-             needs. Give the path field :widget :file-path (with ~
-             :directory-type) and show the image on a mirror field, ~
-             whose :source reads the path column."
-            ~type-key ~path-key ~widget))))))
+        (cond
+          ((eq widget :image-list)
+            (report-e "valid-path-field-widget"
+              "In type ~s, ~s is the :path t field and cannot use ~
+               :widget :image-list (a path field holds a single file ~
+               path, never a list). Use :widget :image (with ~
+               :directory-type) for an image type or :widget :file-path ~
+               for generic files."
+              ~type-key ~path-key))
+          ((and (eq widget :image) (not is-leaf))
+            (report-e "valid-path-field-widget"
+              "In directory type ~s, ~s is the :path t field and ~
+               cannot use :widget :image (a directory is not an ~
+               uploaded image file). Use :widget :textbox."
+              ~type-key ~path-key)))))))
 
 (defun augment-update-form (type-def fields)
   "Ensure :update-form :fields includes status keys for any button fields it
@@ -6730,11 +6763,20 @@ legal. Signals report-e."
                               raw-fields))
           (augmented-fields (synthesize-status-fields type-key
                               validated-fields))
-          (augmented-model (if (eq augmented-fields validated-fields)
+          (tree (getf type-def :tree))
+          (is-leaf (getf type-def :is-leaf))
+          (parent-type (getf type-def :parent-type))
+          (fs-backed (getf type-def :fs-backed))
+          (marked-fields (progn
+                           (validate-tree model type-key tree is-leaf
+                             parent-type fs-backed)
+                           (mark-path-field type-key fs-backed
+                             augmented-fields)))
+          (augmented-model (if (eq marked-fields validated-fields)
                              model
                              (let* ((td (getf model type-key))
                                      (new-td (add-to-plist td
-                                               (list :fields augmented-fields))))
+                                               (list :fields marked-fields))))
                                (add-to-plist model
                                  (list type-key new-td)))))
           (fields (let ((compiled (compile-fields type-key
@@ -6746,16 +6788,10 @@ legal. Signals report-e."
                     (mark-suppressed-target-siblings augmented-model
                       type-key compiled)))
           (table-name (table-name type-key built-in))
-          (tree (getf type-def :tree))
-          (is-leaf (getf type-def :is-leaf))
-          (parent-type (getf type-def :parent-type))
-          (fs-backed (getf type-def :fs-backed))
           (roles (when (type-has-roles type-def)
                    (getf type-def :type-roles '("admin"))))
           (category (compute-category type-def)))
-    (validate-tree model type-key tree is-leaf parent-type fs-backed)
-    (let* ((fields-with-path (mark-path-field type-key fs-backed fields))
-            (user-setting (getf type-def :user-setting))
+    (let* ((user-setting (getf type-def :user-setting))
             (default-sort (getf type-def :default-sort))
             (augmented-def (augment-update-form type-def fields))
             ;; Expand :compose sugar into lifecycle hook forms
@@ -6783,7 +6819,7 @@ legal. Signals report-e."
                              :type-roles roles
                              :category category
                              :table-name table-name
-                             :fields fields-with-path
+                             :fields fields
                              :tree tree
                              :is-leaf is-leaf
                              :parent-type parent-type

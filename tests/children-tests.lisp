@@ -491,14 +491,10 @@ shapes; the parent posts type is in the plist)."
     (error-matches (blog-compile types)
       "not legal on tree / fs-backed type"
       "tree parent not caught")))
-  ;; fs-backed arm: not probeable from the compile surface today —
-  ;; mark-path-field runs on COMPILED fields and compile-field
-  ;; drops :path (not in the copied attrs), so an fs-backed probe
-  ;; dies in mark-path-field's "at least one field must be :path t"
-  ;; before the :children guard. The tree arm above covers the
-  ;; shared guard message; a true fs-backed probe waits on compiled
-  ;; :path survival (a mark-path-field ordering question, not this
-  ;; item's).
+  ;; fs-backed arm: compile-field now preserves :path t (mark-path-field
+  ;; runs ahead of compile-fields), and :fs-backed t requires :tree t via
+  ;; validate-tree, so the tree arm above already covers the shared
+  ;; :children guard message.
 
 (defun blog-sort-children-types (sort)
   "blog-types with posts' :children :sort set to SORT (omitted when nil)."

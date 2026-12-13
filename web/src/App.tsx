@@ -35,7 +35,9 @@ import { captionFor, fieldCaptions } from './imageCaptions'
 import type { ImageCaption } from './imageCaptions'
 import { isBrowserImage, fileBadge, firstImageIndex }
   from './fileKind'
+import { publicFileUrl } from './filePublicUrl'
 import { PageDescription } from './PageDescription'
+import { PagePublicLink } from './PagePublicLink'
 import { FieldHelp } from './FieldHelp'
 import { firstTextFieldControl } from './formFocus'
 import { composeReply, normalizeRoles, lastOffset,
@@ -99,9 +101,10 @@ interface Field {
   // registered boolean key (true only when the field declares
   // :not-null t). search-select gates its clear ✕ on this.
   'not-null'?: boolean
-  // :directory-type wire value (:widget :file-path only): the
-  // type whose rows fill the folder select. Keyword → downcased
-  // string (plist-to-json), e.g. "directories".
+  // :directory-type wire value (:widget :file-path, or :widget :image
+  // on a :path t leaf field): the type whose rows fill the folder
+  // select. Keyword → downcased string (plist-to-json), e.g.
+  // "directories".
   'directory-type'?: string
   // :filter-with wire value: "boolean" or "reference" (bare sugar)
   // or the kind/default plist form {"kind":"boolean","default":true}
@@ -140,11 +143,11 @@ interface Field {
 }
 
 // What a region field's render needs beyond the field itself:
-// the add-form (the file-path branch's sibling :widget :file
-// lookup), the field's allowed-values palette, the panel values
-// (the sibling file's File object), the panel's value setter, and
-// the password-confirm state (Region-owned, parallel to the
-// values).
+// the add-form (the file-path / editable image-path branch's sibling
+// :widget :file lookup), the field's allowed-values palette, the
+// panel values (the sibling file's File object), the panel's value
+// setter, and the password-confirm state (Region-owned, parallel to
+// the values).
 interface RegionFieldCtx {
   form: Record<string, Field>
   allowed: string[]
@@ -154,25 +157,45 @@ interface RegionFieldCtx {
   onConfirmChange: (key: string, v: string) => void
 }
 
+// Locate the sibling :widget :file field's File object (if picked)
+// and its basename for a :file-path or leaf :path t :image field.
+// At most one file field exists today (submitForm's find makes the
+// same assumption).
+function findSiblingFile(
+  form: Record<string, Field>,
+  values: Record<string, any>
+): { file: File | null, suggested: string } {
+  const fileFieldKey = formFieldKeys(form)
+    .find(k => form[k]?.['widget'] === 'file')
+  const raw = fileFieldKey ? values[fileFieldKey] : null
+  const file = raw instanceof File ? raw : null
+  // File.name is a basename per spec; strip any path anyway
+  // (defenses for browsers that include one).
+  const suggested = file
+    ? file.name.split('/').pop() || file.name
+    : ''
+  return { file, suggested }
+}
+
 // The Add/Reply panel's field renderer — the region's single
 // dispatch, in widget parity with the main Add form (plan 03's v1
 // alphabet widened by "Child region widget parity"). Every
 // widget fe-fields can emit on an add-form has a branch here:
 // hidden (nothing), read-only, markdown/textarea, select,
-// search-select, checkbox, checkbox-list, code, file, file-path,
-// password-new (with its confirm companion), and password-read;
-// stars and textbox/default fall back to renderFormField. The
-// branches live here and not in renderFormField because the
-// panel's onChange carries JSON values — null from a
-// search-select clear, a checkbox boolean, a checkbox-list array,
-// a File object — while renderFormField's is (v: string) => void,
-// the string-only boundary the main form's inline map also works
-// around. Each branch mirrors its main-form twin's markup and
-// semantics. image / image-list arrive :read-only t
-// (compiler-injected) and take the read-only branch, heading is
-// page-only, and buttons never ride an add-form — so anything
-// else reaching the fallback is vocabulary drift: *widgets* is
-// untouched and the fallback logs and says so.
+// search-select, checkbox, checkbox-list, code, file, file-path
+// (and editable :path t :image), password-new (with its confirm
+// companion), and password-read; stars and textbox/default fall back
+// to renderFormField. The branches live here and not in
+// renderFormField because the panel's onChange carries JSON values —
+// null from a search-select clear, a checkbox boolean, a
+// checkbox-list array, a File object — while renderFormField's is
+// (v: string) => void, the string-only boundary the main form's
+// inline map also works around. Each branch mirrors its main-form
+// twin's markup and semantics. Non-path image and every image-list
+// arrive :read-only t (compiler-injected) and take the read-only
+// branch, heading is page-only, and buttons never ride an add-form
+// — so anything else reaching the fallback is vocabulary drift:
+// *widgets* is untouched and the fallback logs and says so.
 function renderRegionField(
   fieldKey: string, field: Field, ctx: RegionFieldCtx
 ): React.ReactNode {
@@ -278,20 +301,14 @@ function renderRegionField(
       />
     )
   }
-  if (widget === 'file-path') {
-    // The suggested filename comes from the sibling :widget
-    // :file field's File object — the same formFieldKeys find
-    // the main form uses (at most one file field exists today).
-    const fileFieldKey = formFieldKeys(form)
-      .find(k => form[k]?.['widget'] === 'file')
-    const siblingFile = fileFieldKey
-      ? values[fileFieldKey] : null
-    const suggested = siblingFile instanceof File
-      // File.name is a basename per spec; strip any path anyway
-      // (defenses for browsers that include one)
-      ? siblingFile.name.split('/').pop() || siblingFile.name
-      : ''
-    return (
+  if (widget === 'file-path'
+      || (widget === 'image' && field.path === true)) {
+    // The suggested filename (and live preview file for :image)
+    // comes from the sibling :widget :file field's File object —
+    // the same helper the main form uses.
+    const { file: siblingFile, suggested } =
+      findSiblingFile(form, values)
+    const picker = (
       <FilePath
         directoryType={field['directory-type'] || ''}
         value={typeof value === 'string' ? value : ''}
@@ -299,6 +316,20 @@ function renderRegionField(
         suggestedName={suggested}
       />
     )
+    if (widget === 'image') {
+      return (
+        <div style={{
+          display: 'inline-flex', alignItems: 'center',
+          gap: '0.75rem', flexWrap: 'wrap', maxWidth: '100%'
+        }}>
+          {picker}
+          {siblingFile && (
+            <LocalFileThumb file={siblingFile} size={60} />
+          )}
+        </div>
+      )
+    }
+    return picker
   }
   if (widget === 'password-new') {
     // The value lives in the panel values; the confirmation box
@@ -997,14 +1028,34 @@ function Region({ spec, parentId, onShowAll }: {
                 {columnFieldKeys.map(f => {
                   const field = columnForm[f]
                   const text = cellText(rec[f], field)
+                  // The same copy control as the main list's path
+                  // cells: columnForm is the child type's own
+                  // list-form plists, so :path / :table ride along.
+                  const url = field.path === true
+                    ? publicFileUrl(field.table, rec[f]) : null
+                  const clampStyle: React.CSSProperties = {
+                    maxWidth: '22rem',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap'
+                  }
                   return (
                     <td
                       key={f}
+                      style={url !== null ? undefined : clampStyle}
                       title={text || undefined}
                     >
-                      {renderCellValue(
-                        rec[f], field,
-                        fieldCaptions(rec, field, f))}
+                      {url !== null
+                        ? (
+                          <PathCellContent url={url}>
+                            {renderCellValue(
+                              rec[f], field,
+                              fieldCaptions(rec, field, f))}
+                          </PathCellContent>
+                        )
+                        : renderCellValue(
+                            rec[f], field,
+                            fieldCaptions(rec, field, f))}
                     </td>
                   )
                 })}
@@ -1795,13 +1846,114 @@ function CellChip({ value, active, nav, onFilter, onOpen,
   )
 }
 
+// The copy control on a file row's list cell (item "Copy file URL
+// (H)"): the guest-facing /p/files/<type>/<path> URL, ready to
+// paste into Markdown — the only image source the public walker
+// renders inline. A self-contained <button> (inside
+// INTERACTIVE_SELECTOR, like CellChip) following the copyBestLink
+// discipline: the availability guard, the try / catch, a token ref
+// fencing the pending writeText, and the 'copied' | 'failed'
+// confirmation clearing on its 2000 ms timer. One addition the
+// App-level pattern does not cover: the main list's rows key by
+// idx, so sorting, paging, filtering, searching, or switching tabs
+// reuses this instance without unmounting it — the reset effect
+// keyed on the target URL (clear timer, bump token, reset state)
+// plus the unmount cleanup keep row A's confirmation from bleeding
+// onto row B. The cell gates on publicFileUrl !== null, so the url
+// prop is a string and writeText typechecks.
+function CopyFileUrlButton({ url }: { url: string }) {
+  const [state, setState] =
+    useState<'copied' | 'failed' | null>(null)
+  const timer = useRef<ReturnType<
+    typeof setTimeout> | null>(null)
+  const token = useRef(0)
+  useEffect(() => {
+    return () => {
+      if (timer.current) clearTimeout(timer.current)
+      token.current++
+      setState(null)
+    }
+  }, [url])
+  const label = state === 'copied' ? 'Copied'
+    : state === 'failed' ? 'Copy failed' : 'Copy URL'
+  const onClick = () => {
+    const mine = ++token.current
+    if (timer.current) clearTimeout(timer.current)
+    const finish = (s: 'copied' | 'failed') => {
+      if (token.current !== mine) return
+      setState(s)
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = setTimeout(() => {
+        if (token.current === mine) setState(null)
+      }, 2000)
+    }
+    try {
+      if (navigator.clipboard == null
+          || typeof navigator.clipboard.writeText
+            !== 'function') {
+        finish('failed')
+        return
+      }
+      navigator.clipboard.writeText(url)
+        .then(() => finish('copied'))
+        .catch(() => finish('failed'))
+    } catch {
+      finish('failed')
+    }
+  }
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title="Copy file URL — paste into Markdown"
+      aria-label="Copy file URL — paste into Markdown"
+      style={{ flexShrink: 0 }}>
+      <LinkIcon />
+      {label}
+    </button>
+  )
+}
+
+// The file-path cell's content: the clamped text and the copy
+// button side by side in a flex wrapper. The wrapper carries the
+// maxWidth because the tables use the default table-layout: auto
+// (index.css declares none): under it a max-width on an
+// overflow: visible <td> does not constrain a white-space: nowrap
+// descendant, so the 22rem cap has to sit on the element that
+// sizes the row's content, or a long path stretches the column
+// instead of eliding. The text keeps the cell's one-line clamp;
+// the hover tooltip rides on the <td>.
+function PathCellContent({ url, children }: {
+  url: string, children: React.ReactNode
+}) {
+  return (
+    <span style={{
+      display: 'flex',
+      alignItems: 'center',
+      gap: '0.35em',
+      maxWidth: '22rem'
+    }}>
+      <span style={{
+        minWidth: 0,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap'
+      }}>
+        {children}
+      </span>
+      <CopyFileUrlButton url={url} />
+    </span>
+  )
+}
+
 function ImagePreview({
-  type, path, captions
+  type, path, captions, showLabel = true
 }: {
   type: string
   path: string
   // The record's "<field>-captions" sibling, handed to the lightbox.
   captions?: ImageCaption[]
+  showLabel?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const name = basename(path)
@@ -1817,7 +1969,7 @@ function ImagePreview({
         }}
       >
         <FileThumb type={type} path={path} size={60} alt={name}
-          label />
+          label={showLabel} />
       </div>
       {open && (
         // The inline arrows' identity churn is load-bearing: it
@@ -2067,6 +2219,45 @@ function FileThumb({ type, path, size, alt, label }: {
       )}
     </>
   )
+}
+
+// Live preview for a newly picked File on an upload form: draws an
+// object URL when the browser can render the file as an image, else
+// falls back to FileTile. Revokes the object URL on change/unmount.
+function LocalFileThumb({
+  file, size = 60
+}: {
+  file: File
+  size?: number
+}) {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setFailed(false)
+    if (!isBrowserImage(file.name)) {
+      setObjectUrl(null)
+      return
+    }
+    const url = URL.createObjectURL(file)
+    setObjectUrl(url)
+    return () => URL.revokeObjectURL(url)
+  }, [file])
+
+  if (objectUrl && !failed) {
+    return (
+      <img
+        src={objectUrl}
+        alt={file.name}
+        onError={() => setFailed(true)}
+        style={{
+          width: `${size}px`, height: `${size}px`,
+          objectFit: 'cover', display: 'block', flexShrink: 0
+        }}
+      />
+    )
+  }
+  return <FileTile path={file.name} size={size} alt={file.name} />
 }
 
 function ImageModal({
@@ -2475,6 +2666,22 @@ function renderReadOnlyField(
     const path = typeof value === 'string' ? value : ''
     if (!path) {
       return <div style={{ color: 'var(--muted-2)' }}>—</div>
+    }
+    if (field.path === true) {
+      return (
+        <div style={{
+          display: 'inline-flex', alignItems: 'center',
+          gap: '0.75rem', flexWrap: 'wrap', maxWidth: '100%'
+        }}>
+          <ImagePreview
+            type={field.table || ''} path={path}
+            captions={fieldCaptions(ctx?.record, field,
+              ctx?.fieldKey)}
+            showLabel={false}
+          />
+          <span style={{ overflowWrap: 'anywhere' }}>{path}</span>
+        </div>
+      )
     }
     return (
       <ImagePreview
@@ -6186,7 +6393,10 @@ function App() {
             no Add, no recordId write. No widget skip of the page's
             own: every page-legal widget has a read-only render,
             and the widgets the view-mode branch skips are already
-            compile errors on a page field. */}
+            compile errors on a page field. When the page record
+            carries a nonempty `public-url` wire key, PagePublicLink
+            renders right-aligned on its own row above the body in
+            the same measure. */}
         {shellTypeInfo?.pageType && (() => {
           const meta = data?.result
           const sameType = meta?.['type-key'] === type
@@ -6237,38 +6447,46 @@ function App() {
               ? 'page-body-toc-gutter' : ''
           ].filter(Boolean).join(' ')
           return (
-            <div className={anyLabelShown
-              ? pageBodyClass
-              : pageBodyClass + ' form-no-labels'}>
-              {formFieldKeys(viewForm).map(f => {
-                const fieldMeta = viewForm[f]
-                // The heading renders bare — no FieldRow: FieldRow
-                // always emits both columns, the .field-label
-                // gutter survives :hide-label t (it only blanks the
-                // label text), and an <h2> inside the value column
-                // would be the property sheet with a bigger font.
-                // Every other field keeps its row.
-                if (fieldMeta['widget'] === 'heading') {
+            <>
+              {hasPublicUrl(rec['public-url']) && (
+                <div className="page-body"
+                  style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <PagePublicLink url={rec['public-url']} />
+                </div>
+              )}
+              <div className={anyLabelShown
+                ? pageBodyClass
+                : pageBodyClass + ' form-no-labels'}>
+                {formFieldKeys(viewForm).map(f => {
+                  const fieldMeta = viewForm[f]
+                  // The heading renders bare — no FieldRow: FieldRow
+                  // always emits both columns, the .field-label
+                  // gutter survives :hide-label t (it only blanks the
+                  // label text), and an <h2> inside the value column
+                  // would be the property sheet with a bigger font.
+                  // Every other field keeps its row.
+                  if (fieldMeta['widget'] === 'heading') {
+                    return (
+                      <Fragment key={f}>
+                        {renderReadOnlyField(fieldMeta, rec[f], {
+                          fieldKey: f, record: rec,
+                          viewTypeList: [], isViewForm: true, open: null,
+                          headingStyle
+                        })}
+                      </Fragment>
+                    )
+                  }
                   return (
-                    <Fragment key={f}>
+                    <FieldRow key={f} field={fieldMeta}>
                       {renderReadOnlyField(fieldMeta, rec[f], {
                         fieldKey: f, record: rec,
-                        viewTypeList: [], isViewForm: true, open: null,
-                        headingStyle
+                        viewTypeList: [], isViewForm: true, open: null
                       })}
-                    </Fragment>
+                    </FieldRow>
                   )
-                }
-                return (
-                  <FieldRow key={f} field={fieldMeta}>
-                    {renderReadOnlyField(fieldMeta, rec[f], {
-                      fieldKey: f, record: rec,
-                      viewTypeList: [], isViewForm: true, open: null
-                    })}
-                  </FieldRow>
-                )
-              })}
-            </div>
+                })}
+              </div>
+            </>
           )
         })()}
         {/* recordError surface, no-data/error shell (step 18):
@@ -7213,46 +7431,64 @@ function App() {
               )
             }
 
-            if (fieldMeta['widget'] === 'file-path') {
-              // Folder select + editable filename. Lives beside
-              // the file branch (not inside renderFormField):
-              // the suggested filename comes from the sibling
-              // :widget :file field's File object, which only
-              // this form map can see. At most one file field
-              // exists today (submitForm's find makes the same
-              // assumption).
-              const fileFieldKey = formFieldKeys(
-                isEditMode
-                  ? (data.result[openFormName] || {})
-                  : (data.result['add-form'] || {})
-              ).find(k => {
-                const meta = isEditMode
-                  ? (data.result[openFormName] || {})[k]
-                  : (data.result['add-form'] || {})[k]
-                return meta?.['widget'] === 'file'
-              })
-              const siblingFile = fileFieldKey
-                ? formValues[fileFieldKey] : null
-              const suggested = siblingFile instanceof File
-                // File.name is a basename per spec; strip any
-                // path anyway ( defenses for browsers that
-                // include one)
-                ? siblingFile.name.split('/').pop()
-                  || siblingFile.name
-                : ''
+            if (fieldMeta['widget'] === 'file-path'
+                || (fieldMeta['widget'] === 'image'
+                    && fieldMeta.path === true)) {
+              // Folder select + editable filename (plus thumbnail for
+              // :widget :image on a :path t leaf field). Lives beside
+              // the file branch (not inside renderFormField): the
+              // suggested filename and live preview file come from the
+              // sibling :widget :file field's File object, which only
+              // this form map can see. At most one file field exists
+              // today (submitForm's find makes the same assumption).
+              const activeFormDef = isEditMode
+                ? (data.result[openFormName] || {})
+                : (data.result['add-form'] || {})
+              const { file: siblingFile, suggested } =
+                findSiblingFile(activeFormDef, formValues)
+              const picker = (
+                <FilePath
+                  directoryType={
+                    fieldMeta['directory-type'] || ''}
+                  value={
+                    typeof formValues[f] === 'string'
+                      ? formValues[f] : ''}
+                  onChange={v =>
+                    setFormValues(prev => ({ ...prev, [f]: v }))
+                  }
+                  suggestedName={suggested}
+                />
+              )
+              if (fieldMeta['widget'] === 'image') {
+                const storedPath = typeof editRecord?.[f] === 'string'
+                  ? editRecord[f] : ''
+                const thumb = siblingFile
+                  ? <LocalFileThumb file={siblingFile} size={60} />
+                  : (isEditMode && storedPath)
+                    ? (
+                      <ImagePreview
+                        type={fieldMeta.table || ''}
+                        path={storedPath}
+                        captions={fieldCaptions(
+                          editRecord, fieldMeta, f)}
+                      />
+                    )
+                    : null
+                return (
+                  <FieldRow key={f} field={fieldMeta}>
+                    <div style={{
+                      display: 'inline-flex', alignItems: 'center',
+                      gap: '0.75rem', flexWrap: 'wrap', maxWidth: '100%'
+                    }}>
+                      {picker}
+                      {thumb}
+                    </div>
+                  </FieldRow>
+                )
+              }
               return (
                 <FieldRow key={f} field={fieldMeta}>
-                  <FilePath
-                    directoryType={
-                      fieldMeta['directory-type'] || ''}
-                    value={
-                      typeof formValues[f] === 'string'
-                        ? formValues[f] : ''}
-                    onChange={v =>
-                      setFormValues({ ...formValues, [f]: v })
-                    }
-                    suggestedName={suggested}
-                  />
+                  {picker}
                 </FieldRow>
               )
             }
@@ -7693,9 +7929,23 @@ function App() {
                   } : undefined
                 const tip =
                   clamp ? cellText(rec[f], field) : ''
+                // The copy control's target (item "Copy file URL
+                // (H)"): the :path t marker — the same one the
+                // folder picker and the region file payload read —
+                // names a file-path field; publicFileUrl's
+                // directory guard keeps directory rows
+                // control-less (the route 404s them). NULL for
+                // every other field: no control, the clamp stays
+                // as today. When the wrapper renders, the four raw
+                // clamp properties come off the <td> (the wrapper
+                // carries the 22rem cap itself, under the tables'
+                // table-layout: auto).
+                const url = field.path === true
+                  ? publicFileUrl(field.table, rec[f]) : null
                 return (
                   <td
-                    key={f} style={cellStyle}
+                    key={f}
+                    style={url !== null ? undefined : cellStyle}
                     title={tip || undefined}
                   >
                     {meta && meta.m2m && Array.isArray(rec[f])
@@ -7748,6 +7998,14 @@ function App() {
                               f, refVal)}
                           />
                         </span>
+                      )
+                      : url !== null
+                      ? (
+                        <PathCellContent url={url}>
+                          {renderCellValue(
+                            rec[f], field,
+                            fieldCaptions(rec, field, f))}
+                        </PathCellContent>
                       )
                       : renderCellValue(
                           rec[f], field,

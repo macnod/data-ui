@@ -44,4 +44,26 @@
       :list-form (:fields t)
       :update-form (:fields t)
       :view-form (:fields t)
+      :add-form (:fields t))
+    :images
+    (:table t
+      :create :auto :update :auto :delete :auto :display t
+      :tree t :is-leaf t :parent-type :directories :fs-backed t
+      :type-roles ("fp-users")
+      :views (:main (:tables (:images)))
+      :fields
+      (:name
+        (:type :text :identity t :path t
+          :ui (:label "Image" :widget :image
+               :directory-type :directories)
+          :validations (:required)
+          :source (:view :main :column :name :agg :first)
+          :column t :not-null t :unique t)
+        :file
+        (:type :file
+          :ui (:label "Select File" :widget :file)
+          :validations (:required)))
+      :list-form (:fields t)
+      :update-form (:fields t)
+      :view-form (:fields t)
       :add-form (:fields t))))

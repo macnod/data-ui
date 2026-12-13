@@ -1262,6 +1262,17 @@ would strand every later test)."
     (explain! results)
     (when collect results)))
 
+(defun run-public-pages-page-tests (&optional collect)
+  "Public /p/ rendering for :page t types (C) on the seeded
+public-pages-page-test fixture (pp-page-seed and public-pages-page-suite
+live in tests/public-pages-tests.lisp)."
+  (load (u:join-paths *package-root* "tests" "public-pages-tests.lisp"))
+  (let ((results
+          (with-model "public-pages-page-test" #'pp-page-seed
+            (run 'public-pages-page-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-public-pages-media-tests (&optional collect)
   "Media figures (E) on the seeded media-figures-test fixture:
 figures with captions, gallery order, file cards, the preview
@@ -1596,6 +1607,7 @@ groups."
                    ("public-pages" . run-public-pages-tests)
                    ("public-pages-empty"
                                      . run-public-pages-empty-tests)
+                   ("public-pages-page" . run-public-pages-page-tests)
                    ("public-pages-media" . run-public-pages-media-tests)
                    ("public-metadata" . run-public-metadata-tests)
                    ("fk-eq"          . run-fk-eq-tests)

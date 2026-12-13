@@ -566,6 +566,11 @@ tests assert the default chrome."
 (defun pp-md (source)
   (markdown-html source))
 
+(defun pp-anchor-count (html)
+  "How many anchors HTML holds — a link inside a link label leaves
+one."
+  (pp-media-count "<a " html))
+
 (test pp-md-tables-and-structure
   (let ((html (pp-md "| a | b |
 |---|:-:|
@@ -773,6 +778,264 @@ plain
   (let ((html (pp-md "~~struck~~")))
     (is (search "~~struck~~" html))
     (is (null (search "<del>" html)))))
+
+(test pp-md-link-label-markup
+  ;; markup inside a link label renders inside the anchor
+  (let* ((md "[**bold** and *em* and `code`](https://example.com/x)")
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://example.com/x\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<strong>bold</strong> and <em>em</em> and"
+                  " <code>code</code></a>")
+                html)))
+  ;; an internal link: the same, and no target / rel
+  (let ((html (pp-md "[see **this**](/p/posts/abc \"T\")")))
+    (is (search
+          "<a href=\"/p/posts/abc\" title=\"T\">see <strong>this</strong></a>"
+          html)))
+  ;; a reference-style label
+  (let* ((md "see [ref **bold**][r1] here
+
+[r1]: https://ref.example \"Title\"")
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://ref.example\" title=\"Title\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "ref <strong>bold</strong></a>")
+                html)))
+  ;; an image inside a label is an <img> inside the anchor
+  (let* ((md "[![alt *x*](/p/files/images/x.png)](https://example.com)")
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://example.com\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<img src=\"/p/files/images/x.png\" alt=\"alt x\"></a>")
+                html)))
+  ;; an external image inside a label is still only its alt text
+  (let* ((md "[![pic](https://example.com/x.png)](https://example.com)")
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://example.com\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "pic</a>")
+                html))
+    (is (null (search "<img" html))))
+  ;; a link nested in a label is demoted: one anchor, the outer one
+  (let ((html (pp-md "[**[b](https://x.example)**](https://y.example)")))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<strong>b</strong></a>")
+                html))
+    (is (= 1 (pp-anchor-count html)))))
+
+(test pp-md-link-label-stays-escaped
+  ;; raw HTML in a label is visible source, escaped once
+  (let* ((md "[<script>alert(1)</script>](https://example.com)")
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://example.com\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "&lt;script&gt;alert(1)&lt;/script&gt;</a>")
+                html))
+    (is (null (search "<script" html))))
+  ;; quotes, a tag and an entity: escaped once, like text outside a
+  ;; link; the title is still an escaped attribute
+  (let ((html (pp-md "[a \"q\" <y> &amp; z](https://example.com \"T <i>\")")))
+    (is (search (concatenate 'string
+                  "<a href=\"https://example.com\" title=\"T &lt;i&gt;\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "a &quot;q&quot; &lt;y&gt; &amp; z</a>")
+                html)))
+  ;; a dropped source still prints the label as text, markup intact
+  (let ((html (pp-md "[**bold** x](javascript:alert(1))")))
+    (is (search "<strong>bold</strong> x" html))
+    (is (null (search "<a " html)))))
+
+(test pp-link-label-markup-page-and-feed
+  ;; the record page and the feed render the body through the same
+  ;; walker: both carry the anchor with its emphasis
+  (let* ((id (pp-post "Link label post" :roles '("public")
+                :body "A [**bold** label](https://example.com/x)."))
+         (anchor (concatenate 'string
+                   "<a href=\"https://example.com/x\""
+                   " target=\"_blank\" rel=\"noopener noreferrer\">"
+                   "<strong>bold</strong> label</a>")))
+    (unwind-protect
+        (progn
+          (is (search anchor
+                      (render-record-document :posts id
+                        :origin *pp-origin*)))
+          (is (search anchor
+                      (render-feed :posts :origin *pp-origin*))))
+      (be-delete :posts id "admin"))))
+
+(test pp-md-nested-link-demoted
+  ;; The label of a link holds no second anchor: a link written inside
+  ;; it prints as one does when its own URL is dropped.
+  ;; an autolink in a label: its URL as text, one anchor
+  (let ((html (pp-md "[see <https://x.example>](https://y.example)")))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "see https://x.example</a>")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; an email autolink in a label: one anchor, the address as text.
+  ;; Whatever the :mailto arm prints before the address for a dropped
+  ;; URL is that arm's business, so the checks start at the address
+  (let ((html (pp-md "[mail <a@b.example>](https://y.example)")))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">mail ")
+                html))
+    (is (search "a@b.example</a>" html))
+    (is (null (search "href=\"mailto:" html)))
+    (is (= 1 (pp-anchor-count html))))
+  ;; emphasis
+  (let ((html (pp-md "[*[b](https://x.example)*](https://y.example)")))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<em>b</em></a>")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; a reference link in emphasis: demoted, its title gone with it
+  (let* ((md "[*[b][r1]*](https://y.example)
+
+[r1]: https://x.example \"Title\"")
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<em>b</em></a>")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; an unresolved reference is no link: its brackets stay
+  (let ((html (pp-md "[**[b][nope]**](https://y.example)")))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<strong>[b]</strong></a>")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; the outer link as a reference with a title
+  (let* ((md "[**[b](https://x.example)**][r1]
+
+[r1]: https://y.example \"Title\"")
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\" title=\"Title\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<strong>b</strong></a>")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; strong and emphasis in one label
+  (let ((html (pp-md "[***[b](https://x.example)***](https://y.example)")))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<strong><em>b</em></strong></a>")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; the demoted link's own label keeps its markup
+  (let ((html (pp-md "[**[b *c*](https://x.example)**](https://y.example)")))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<strong>b <em>c</em></strong></a>")
+                html)))
+  ;; two autolinks in one label: still one anchor
+  (let* ((md "[<https://a.example> and <https://b.example>](https://y.example)")
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "https://a.example and https://b.example</a>")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; an image inside a demoted link keeps its <img>
+  (let* ((md (concatenate 'string
+                "[**[b ![i](/p/files/images/x.png)](https://x.example)**"
+                "](https://y.example)"))
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<strong>b <img src=\"/p/files/images/x.png\" alt=\"i\">"
+                  "</strong></a>")
+                html))
+    (is (= 1 (pp-anchor-count html)))))
+
+(test pp-md-nested-link-leaves-the-rest
+  ;; an unresolved reference outside a link is not nested: the link in
+  ;; its label stays live
+  (let ((html (pp-md "[*[b](https://x.example)*][nope]")))
+    (is (search (concatenate 'string
+                  "[<em><a href=\"https://x.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "b</a></em>]")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; brackets the parser keeps literal: an ordinary link, unchanged
+  (let ((html (pp-md "[see [b](https://x.example)](https://y.example)")))
+    (is (search (concatenate 'string
+                  "[see <a href=\"https://x.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "b</a>](https://y.example)")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; a dropped outer source prints its label as text: no anchor
+  ;; outside, so nothing nests and the inner link stays live
+  (let ((html (pp-md "[**[b](https://x.example)**](javascript:alert(1))")))
+    (is (search (concatenate 'string
+                  "<strong><a href=\"https://x.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "b</a></strong>")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; the same for an outer reference that resolves to nothing
+  (let ((html (pp-md "[**[b](https://x.example)**][nope]")))
+    (is (search (concatenate 'string
+                  "[<strong><a href=\"https://x.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "b</a></strong>]")
+                html))
+    (is (= 1 (pp-anchor-count html))))
+  ;; a link inside an image's alt is plain alt text
+  (let* ((md (concatenate 'string
+                "[![a **[b](https://x.example)** c](/p/files/images/x.png)]"
+                "(https://y.example)"))
+         (html (pp-md md)))
+    (is (search (concatenate 'string
+                  "<a href=\"https://y.example\""
+                  " target=\"_blank\" rel=\"noopener noreferrer\">"
+                  "<img src=\"/p/files/images/x.png\" alt=\"a b c\"></a>")
+                html))
+    (is (= 1 (pp-anchor-count html)))))
+
+(test pp-nested-link-page-and-feed
+  ;; the record page and the feed render the body through the same
+  ;; walker: one anchor, the outer one, and the inner URL on neither
+  (let* ((id (pp-post "Nested link post" :roles '("public")
+                 :body (concatenate 'string
+                         "A [**[b](https://x.example)**]"
+                         "(https://y.example) label.")))
+         (anchor (concatenate 'string
+                   "<a href=\"https://y.example\""
+                   " target=\"_blank\" rel=\"noopener noreferrer\">"
+                   "<strong>b</strong></a>")))
+    (unwind-protect
+        (progn
+          (let ((html (render-record-document :posts id
+                        :origin *pp-origin*)))
+            (is (search anchor html))
+            (is (null (search "https://x.example" html))))
+          (let ((xml (render-feed :posts :origin *pp-origin*)))
+            (is (search anchor xml))
+            (is (null (search "https://x.example" xml)))))
+      (be-delete :posts id "admin"))))
 
 ;;
 ;; Empty-state matrix rows (b) and (c) run in their own model
@@ -1900,3 +2163,368 @@ file cards, the preview image, and pdf on the public file route")
       (is (equal 200 (getf h :code)))
       (is (equal "application/pdf" (pp-http-header h "Content-Type")))
       (is (zerop (length (getf h :body)))))))
+
+;;
+;; Page types under /p/ (item C) — on the seeded
+;; public-pages-page-test fixture (run-public-pages-page-tests).
+;;
+
+(defparameter *pp-page-long-url*
+  (concatenate 'string
+    "https://example.test/"
+    (make-string 159 :initial-element #\a))
+  "A 180-character unbroken URL for the wide-content tests.")
+
+(defun pp-page-seed ()
+  "Seed the public-pages-page-test fixture with four :pages rows
+(home, about, colophon, script — leaving contact unwritten) and one
+public :posts row carrying wide content (a 180-character URL, a
+five-column table of unbroken 20-character tokens, a two-column short
+table, and a two-column table inside a bullet list item). Returns a
+plist of inserted ids."
+  (let* ((home
+           (be-insert :pages
+             (list :slug "home"
+               :title "Welcome to the test site"
+               :body (format nil
+                       "Read [link](/p/about/).~%~%<script>alert(1)</script>"))
+             "admin"))
+         (about
+           (be-insert :pages
+             (list :slug "about"
+               :title "About us"
+               :body "We **build** apps.")
+             "admin"))
+         (colophon
+           (be-insert :pages
+             (list :slug "colophon"
+               :title "How this site is made"
+               :rating 4
+               :notes (format nil "line one~%line two")
+               :body "Built with *Data UI*."
+               :snippet "(defun f () 1)"
+               :level "advanced"
+               :published :true)
+             "admin"))
+         (script
+           (be-insert :pages
+             (list :slug "script"
+               :title "Script"
+               :body "SECRET-SCRIPT-BODY")
+             "admin"))
+         (tok (lambda (c) (make-string 20 :initial-element c)))
+         (post-body
+           (format nil
+             "Long link: ~a~%~%~
+| ~a | ~a | ~a | ~a | ~a |~%~
+|---|---|---|---|---|~%~
+| ~a | ~a | ~a | ~a | ~a |~%~%~
+| A | B |~%~
+|---|---|~%~
+| 1 | 2 |~%~%~
+- List item with a table:~%~%    | X | Y |~%    |---|---|~%    | 3 | 4 |"
+             *pp-page-long-url*
+             (funcall tok #\A) (funcall tok #\B) (funcall tok #\C)
+             (funcall tok #\D) (funcall tok #\E)
+             (funcall tok #\f) (funcall tok #\g) (funcall tok #\h)
+             (funcall tok #\i) (funcall tok #\j)))
+         (post
+           (be-insert :posts
+             (list :title "Wide post" :body post-body)
+             "admin" :roles '("public"))))
+    (list :home home :about about :colophon colophon
+      :script script :post post)))
+
+(def-suite public-pages-page-suite
+  :description "Public /p/ rendering for :page t types (C)")
+
+(in-suite public-pages-page-suite)
+
+(test pp-page-eligibility
+  (is-false (public-type-p :about))
+  (is-true (public-type-p :posts))
+  (is-true (public-page-type-p :about))
+  (is-true (public-page-type-p :contact))
+  (is-false (public-page-type-p :posts))
+  (is-false (public-page-type-p :script))
+  (let ((*top-level-settings*
+          (list* :guest-allowed nil *top-level-settings*)))
+    (is (null (public-page-types)))
+    (is (null (render-page-document :about :origin *pp-origin*))))
+  (unwind-protect
+      (progn
+        (a:remove-resource-role *rbac* (type-resource-name :about) "public")
+        (is (null (render-page-document :about :origin *pp-origin*)))
+        (is (equal 404 (first (pp-route :get "/p/about/")))))
+    (a:add-resource-role *rbac* (type-resource-name :about) "public")))
+
+(test pp-page-read
+  (let ((home (guest-page-record :home)))
+    (is-true home)
+    (is (equal "Welcome to the test site"
+          (getf (getf home :record) :title)))
+    (is (search "[link](/p/about/)" (getf (getf home :record) :body))))
+  (is (null (guest-page-record :contact)))
+  (is (null (guest-page-record :script)))
+  (is (null (guest-page-record :posts))))
+
+(test pp-page-body
+  (let ((home (render-root-document :origin *pp-origin*)))
+    (is (search "<h1>Welcome to the test site</h1>" home))
+    (is (search "<a href=\"/p/about/\">link</a>" home))
+    (is (search "&lt;script&gt;alert(1)&lt;/script&gt;" home))
+    (is (null (search "class=\"meta\"" home))))
+  (let* ((col (render-page-document :colophon :origin *pp-origin*))
+         (dl1 (search "<dl class=\"fields\">" col))
+         (md (search "<p>Built with <em>Data UI</em>.</p>" col))
+         (dl2 (and md (search "<dl class=\"fields\">" col :start2 md))))
+    (is (search "<article><h1>Colophon</h1>" col))
+    (is (search "<dt>Title</dt><dd>How this site is made</dd>" col))
+    (is (search "<dt>Rating</dt><dd>4</dd>" col))
+    (is (search (format nil "<dt>Notes</dt><dd class=\"prewrap\">line one~%line two</dd>")
+          col))
+    (is (search "<dt></dt><dd><pre><code>(defun f () 1)</code></pre></dd>"
+          col))
+    (is (search "<dt>Level</dt><dd>advanced</dd>" col))
+    (is (search "<dt>Published</dt><dd>Yes</dd>" col))
+    (is-true (and dl1 md dl2 (< dl1 md dl2))))
+  (is (search "dl.fields dd{margin:0;min-width:0;overflow-wrap:anywhere}"
+        +public-style+))
+  (is (search "dl.fields dd.prewrap{white-space:pre-wrap}" +public-style+))
+  (is (search "dl.fields pre{margin:0}" +public-style+))
+  (is (search "pre{background:#f5f5f5;border:1px solid #eee;padding:.75rem;overflow-x:auto}"
+        +public-style+))
+  (let ((col-id (getf *fixture* :colophon)))
+    (unwind-protect
+        (progn
+          (be-update :pages col-id (list :notes "") "admin")
+          (let ((col (render-page-document :colophon :origin *pp-origin*)))
+            (is (null (search "<dt>Notes</dt>" col)))
+            (is (null (search "class=\"prewrap\"" col)))))
+      (be-update :pages col-id
+        (list :notes (format nil "line one~%line two")) "admin"))))
+
+(test pp-page-heading-slot
+  (let ((id (be-insert :styling
+              (list :name "heading"
+                :value "<span style=\"color: #900; font-size: 2.4rem\">X</span>")
+              "admin")))
+    (unwind-protect
+        (let* ((html (render-page-document :about :origin *pp-origin*))
+               (pos (search "<h1 style=\"" html)))
+          (is-true pos)
+          (when pos
+            (let ((end (search "</h1>" html :start2 pos)))
+              (is-true end)
+              (when end
+                (let ((tag (subseq html pos end)))
+                  (is (search "color: #900" tag))
+                  (is (search "font-size: 2.4rem" tag)))))))
+      (be-delete :styling id "admin")))
+  (is (null (styling-first-style nil)))
+  (is (null (styling-first-style "")))
+  (is (null (styling-first-style "<span>X</span>")))
+  (is (null (styling-first-style "<span style=\"  \">X</span>")))
+  (is (null (styling-first-style "<script>")))
+  (is (equal "color: #900"
+        (styling-first-style
+          "<span style=\"color: #900\">X</span><span style=\"color: #009\">Y</span>"))))
+
+(test pp-page-head
+  (let* ((html (render-page-document :about :origin *pp-origin*))
+         (ld (pp-media-json-ld html)))
+    (is (search "<title>About us – Public Pages Page Test</title>" html))
+    (is (search "<link rel=\"canonical\" href=\"http://public-pages.test/p/about/\">"
+          html))
+    (is (search "property=\"og:type\" content=\"website\"" html))
+    (is (search "<meta name=\"description\" content=\"We build apps.\">" html))
+    (is (search "property=\"og:site_name\" content=\"Public Pages Page Test\""
+          html))
+    (is (= 1 (pp-media-count "<script" html)))
+    (is (search "<script type=\"application/ld+json\">" html))
+    (is-true ld)
+    (when ld
+      (is (equal "WebPage" (gethash "@type" ld)))
+      (is (equal "About us" (gethash "name" ld)))
+      (is (equal "http://public-pages.test/p/about/" (gethash "url" ld)))
+      (is (equal "We build apps." (gethash "description" ld))))
+    (is (null (search "article:" html)))
+    (is (null (search "rel=\"alternate\"" html)))
+    (is (null (search "og:image" html)))))
+
+(test pp-page-viewport
+  (let* ((post-id (getf *fixture* :post))
+         (docs (list (render-root-document :origin *pp-origin*)
+                 (render-page-document :about :origin *pp-origin*)
+                 (render-type-index :posts :origin *pp-origin*)
+                 (render-record-document :posts post-id :origin *pp-origin*)))
+         (prefix "<head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>"))
+    (dolist (doc docs)
+      (is (search prefix doc))
+      (is (= 1 (pp-media-count "<meta name=\"viewport\"" doc))))
+    (let ((r (pp-route :get "/p/contact/")))
+      (is (equal 404 (first r)))
+      (is (null (search "name=\"viewport\"" (third r)))))))
+
+(test pp-page-wide-content
+  (is (search "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#ffffff;color:#1a1a1a;line-height:1.6;overflow-wrap:anywhere}"
+        +public-style+))
+  (is (search ".table-scroll{overflow-x:auto;overflow-wrap:normal}"
+        +public-style+))
+  (is (search "table{border-collapse:collapse;width:100%;margin-top:1rem}"
+        +public-style+))
+  (is (search ":is(main,article)>.table-scroll{display:flex;width:calc(100vw - 2rem);margin-left:calc(50% - 50vw + 1rem)}"
+        +public-style+))
+  (is (search ":is(main,article)>.table-scroll>table{flex:0 0 44rem;width:auto;max-width:100%;margin-left:auto;margin-right:auto}"
+        +public-style+))
+  (let ((tbl (markdown-html "| a | b |
+|---|:-:|
+| 1 | 2 |")))
+    (is (u:starts-with tbl "<div class=\"table-scroll\"><table>"))
+    (is (u:ends-with tbl "</table></div>")))
+  (let ((html (render-record-document :posts (getf *fixture* :post)
+                :origin *pp-origin*)))
+    (is (= 3 (pp-media-count "<div class=\"table-scroll\"><table>" html)))
+    (is (= 3 (pp-media-count "</table></div>" html)))
+    (is (search (format nil "<p>Long link: ~a</p>" *pp-page-long-url*) html))))
+
+(test pp-page-root
+  (is (equal (render-root-document :origin *pp-origin*)
+        (render-page-document :home :origin *pp-origin*)))
+  (let ((*top-level-settings*
+          (list* :landing-page :contact *top-level-settings*)))
+    (let ((root (render-root-document :origin *pp-origin*)))
+      (is (equal root (render-root-index :origin *pp-origin*)))
+      (is (null (search "Contact" root))))
+    (dolist (path '("/p/contact" "/p/contact/"))
+      (let ((r (pp-route :get path)))
+        (is (equal 301 (first r)))
+        (is (equal "/p/" (pp-header (second r) "Location")))))
+    (let ((r (pp-route :get "/p/")))
+      (is (equal 200 (first r)))
+      (is (eq :html (fourth r)))
+      (is (equal (third r) (render-root-index :origin *pp-origin*))))
+    (let ((r (pp-route :get "/p/home")))
+      (is (equal 301 (first r)))
+      (is (equal "/p/home/" (pp-header (second r) "Location")))))
+  (let ((*top-level-settings*
+          (list* :landing-page :posts *top-level-settings*)))
+    (let* ((root (render-root-document :origin *pp-origin*))
+           (p-posts (search "/p/posts/" root))
+           (p-home (search "/p/home/" root))
+           (p-about (search "/p/about/" root))
+           (p-col (search "/p/colophon/" root)))
+      (is (equal root (render-root-index :origin *pp-origin*)))
+      (is-true (and p-posts p-home p-about p-col
+                 (< p-posts p-home p-about p-col))))))
+
+(test pp-page-footer-and-sitemap
+  (let* ((posts-html (render-type-index :posts :origin *pp-origin*))
+         (footer-pos (search "<footer class=\"site\">" posts-html))
+         (footer (and footer-pos (subseq posts-html footer-pos))))
+    (is-true footer)
+    (when footer
+      (is (search "<a href=\"/p/\">Home</a>" footer))
+      (is (search "<a href=\"/p/about/\">About</a>" footer))
+      (is (null (search "Contact" footer)))
+      (is (null (search "Script" footer)))))
+  (let ((sm (render-sitemap :origin *pp-origin*)))
+    (is (= 1 (pp-media-count
+               "<loc>http://public-pages.test/p/</loc>" sm)))
+    (is (search "<url><loc>http://public-pages.test/p/about/</loc></url>"
+          sm))
+    (is (search "<url><loc>http://public-pages.test/p/colophon/</loc></url>"
+          sm))
+    (is (null (search "/p/contact/" sm)))
+    (is (null (search "/p/home/" sm)))
+    (is (null (search "/p/script/" sm)))))
+
+(test pp-page-routes
+  (let ((r (pp-route :get "/p/about/")))
+    (is (equal 200 (first r)))
+    (is (eq :html (fourth r)))
+    (is (equal (render-page-document :about :origin *pp-origin*)
+          (third r)))
+    (is (equal "public, max-age=60"
+          (pp-header (second r) "Cache-Control")))
+    (is-true (pp-header (second r) "Content-Security-Policy")))
+  (let ((r (pp-route :get "/p/about")))
+    (is (equal 301 (first r)))
+    (is (equal "/p/about/" (pp-header (second r) "Location"))))
+  (dolist (path '("/p/home" "/p/home/"))
+    (let ((r (pp-route :get path)))
+      (is (equal 301 (first r)))
+      (is (equal "/p/" (pp-header (second r) "Location")))))
+  (let ((r (pp-route :get "/p/contact")))
+    (is (equal 301 (first r)))
+    (is (equal "/p/contact/" (pp-header (second r) "Location"))))
+  (let ((r (pp-route :get "/p/contact/")))
+    (is (equal 404 (first r)))
+    (is (equal "no-store" (pp-header (second r) "Cache-Control")))
+    (is (eq :text (fourth r)))
+    (is (null (search "<!DOCTYPE" (third r)))))
+  (let ((about-id (getf *fixture* :about)))
+    (dolist (path (list "/p/script" "/p/script/"
+                    (format nil "/p/about/~a" about-id)
+                    (format nil "/p/about/~a/" about-id)
+                    "/p/about/rss.xml" "/p/nope/"))
+      (let ((r (pp-route :get path)))
+        (is (equal 404 (first r)) "~a" path)
+        (is (null (search "SECRET-SCRIPT-BODY" (third r))) "~a" path))))
+  (is (null (search "SECRET-SCRIPT-BODY"
+              (render-root-document :origin *pp-origin*))))
+  (is (null (search "SECRET-SCRIPT-BODY"
+              (render-sitemap :origin *pp-origin*)))))
+
+(test pp-page-wire
+  (let ((*public-origin* *pp-origin*))
+    (let* ((about-rec (first (getf (be-list :about "admin") :records)))
+           (home-rec (first (getf (be-list :home "admin") :records)))
+           (script-rec (first (getf (be-list :script "admin") :records)))
+           (contact-recs (getf (be-list :contact "admin") :records))
+           (post-rec (first (getf (be-list :posts "admin") :records))))
+      (is (equal "http://public-pages.test/p/about/"
+            (getf about-rec :public-url)))
+      (is (equal "http://public-pages.test/p/"
+            (getf home-rec :public-url)))
+      (is (not (member :public-url (u:plist-keys script-rec))))
+      (is (null contact-recs))
+      (is (equal (format nil "http://public-pages.test/p/posts/~a"
+                   (getf *fixture* :post))
+            (getf post-rec :public-url))))
+    (let ((*top-level-settings*
+            (list* :guest-allowed nil *top-level-settings*)))
+      (let ((about-rec (first (getf (be-list :about "admin") :records)))
+            (home-rec (first (getf (be-list :home "admin") :records))))
+        (is (not (member :public-url (u:plist-keys about-rec))))
+        (is (not (member :public-url (u:plist-keys home-rec))))))))
+
+(defun pp-http-no-redirect (path)
+  "Like pp-http, with :redirect nil so a 301 response is inspected
+directly rather than followed by drakma."
+  (multiple-value-bind (body code response-headers)
+    (dr:http-request
+      (format nil "http://~a:~a~a" *http-host* *http-port* path)
+      :method :get
+      :redirect nil
+      :decode-content nil
+      :preserve-uri t)
+    (list :body body :code code
+      :headers (loop for h in response-headers
+                 collect (cons (car h) (cdr h))))))
+
+(test pp-page-http
+  (let ((r (pp-http "/p/")))
+    (is (equal 200 (getf r :code)))
+    (is (equal "text/html; charset=utf-8"
+          (pp-http-header r "Content-Type")))
+    (is-true (pp-http-header r "Content-Security-Policy"))
+    (is (equal (render-root-document) (pp-http-text r))))
+  (let ((r (pp-http-no-redirect "/p/about")))
+    (is (equal 301 (getf r :code)))
+    (is (equal "/p/about/" (pp-http-header r "Location"))))
+  (let ((r (pp-http "/p/about/")))
+    (is (equal 200 (getf r :code))))
+  (let ((r (pp-http "/p/contact/")))
+    (is (equal 404 (getf r :code)))
+    (is (equal "no-store" (pp-http-header r "Cache-Control")))))

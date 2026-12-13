@@ -5265,11 +5265,22 @@ inside the handler-case, logged, and returned nil. Models with
 :usage (:state :off) stop at the top: the state gate returns nil
 before any work — no insert, no dedup read, no sweep, no error (the
 log is off, not broken); the unknown-event report-e fires only when
-logging is on. After a successful insert, calls usage-sweep-maybe
+logging is on. The machine account \"driver\" (the backlog planning
+driver's polling identity) stops at the top as well: a trimmed
+username equal to \"driver\" — case-sensitive — returns nil before
+any work — no insert, no dedup read, no sweep; hard-coded for MVP,
+per-app configurability is a post-MVP item. After a successful
+insert, calls usage-sweep-maybe
 (throttled to *usage-sweep-interval-seconds*, batched to
 *usage-sweep-batch* per cut, errors swallowed) and still returns the
 new row's uuid."
   (when (eq (model-usage-state) :off)
+    (return-from record-usage nil))
+  ;; The backlog planning driver's machine account: its continuous
+  ;; polling would flood the log with low-value rows. Hard-coded
+  ;; for MVP; per-app configurability is a post-MVP item.
+  (when (and (stringp user-name)
+             (string= (u:trim user-name) "driver"))
     (return-from record-usage nil))
   (handler-case
     (let* ((event-s (and (or (keywordp event) (stringp event))
