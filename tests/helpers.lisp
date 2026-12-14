@@ -745,6 +745,14 @@ idempotent so repeated calls for the same user are safe."
     (explain! results)
     (when collect results)))
 
+(defun run-identity-wire-tests (&optional collect)
+  "The :identity wire flag tests (identity-wire-tests.lisp).
+Compile-time only — like run-form-fields-tests, no model fixture
+and no database: the suite binds *compiled-model* itself."
+  (let ((results (run 'identity-wire-suite)))
+    (explain! results)
+    (when collect results)))
+
 (defun run-compose-tests (&optional collect)
   "Compose-string lifecycle hook and data-effect contract tests.
 Unit tests run bare (no model needed). Behavioral tests share a
@@ -1175,6 +1183,19 @@ behavior probes on the timestamp-override-test fixture."
     (explain! results)
     (when collect results)))
 
+(defun run-date-time-tests (&optional collect)
+  ":date-time widget tests: compile probes (no model needed) plus
+wire and write-path probes on the date-time-test fixture."
+  (let ((results
+          (append
+            ;; Compile probes (pure compile-model, no DB)
+            (run 'date-time-compile)
+            ;; Wire + behavior (needs the fixture and a live DB)
+            (with-model "date-time-test" nil
+              (run 'date-time-wire)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-hide-list-tests (&optional collect)
   ":hide-list tests: compile acceptance / rejection probes (no
 model needed) plus wire emission and backend read checks on the
@@ -1542,6 +1563,19 @@ their hooks at compile time."
     (explain! results)
     (when collect results)))
 
+(defun run-backlog-files-tests (&optional collect)
+  "Backlog file attachments suite (item \"Files and attachments for the
+backlog model\"): fs-backed :files leaf beside :item-files M2M joiner,
+captioned :image-list on :items, fan-out deduplication, guest metadata
+and bytes boundary, and valid-file-meta role checks on the
+backlog-files-test fixture."
+  (load (u:join-paths *package-root* "tests" "backlog-files-tests.lisp"))
+  (let ((results
+          (with-model "backlog-files-test" nil
+            (run 'backlog-files-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-tests ()
   "Run all test suites and print a consolidated summary at the end.
 Each run-* helper is called with collect t so its result objects
@@ -1605,30 +1639,29 @@ groups."
                    ("record-permalink" . run-record-permalink-tests)
                    ("chip-navigation" . run-chip-navigation-tests)
                    ("public-pages" . run-public-pages-tests)
-                   ("public-pages-empty"
-                                     . run-public-pages-empty-tests)
+                   ("public-pages-empty" . run-public-pages-empty-tests)
                    ("public-pages-page" . run-public-pages-page-tests)
                    ("public-pages-media" . run-public-pages-media-tests)
                    ("public-metadata" . run-public-metadata-tests)
                    ("fk-eq"          . run-fk-eq-tests)
                    ("children"       . run-children-tests)
                    ("action-log"     . run-action-log-tests)
-                   ("api-type-roles-access"
-                                     . run-api-type-roles-access-tests)
+                   ("api-type-roles-access" . run-api-type-roles-access-tests)
                    ("model-text"    . run-model-text-tests)
                    ("styling"       . run-styling-tests)
-                    ("deploy-incoming" . run-deploy-incoming-tests)
+                   ("deploy-incoming" . run-deploy-incoming-tests)
                    ("target-sort"   . run-target-sort-tests)
                    ("fk-dedup"      . run-fk-dedup-tests)
                    ("wire-null"     . run-wire-null-tests)
                    ("render-cost"   . run-render-cost-tests)
                    ("rest"          . run-rest-tests)
                    ("reset-tables"  . run-reset-tables-tests)
-                   ("request-serialization"
-                                     . run-request-serialization-tests)
+                   ("request-serialization" . run-request-serialization-tests)
                    ("id-array"      . run-id-array-tests)
-                   ("insert-unknown-key"
-                                     . run-insert-unknown-key-tests))
+                   ("insert-unknown-key" . run-insert-unknown-key-tests)
+                   ("identity-wire"  . run-identity-wire-tests)
+                   ("backlog-files" . run-backlog-files-tests)
+                   ("date-time"     . run-date-time-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

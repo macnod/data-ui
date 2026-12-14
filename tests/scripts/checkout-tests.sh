@@ -75,8 +75,21 @@ t() {
     CURRENT="$name"; TOTAL=$((TOTAL+1))
     setup_harness
     : > "$H/fails.current"; : > "$H/skips"
+    rm -f "$H/completed"
     echo "== $name"
-    ( "test_$name" "$@" ) || true
+    local sub_st=0
+    (
+        "test_$name" "$@"
+        _sub_rc=$?
+        : > "$H/completed"
+        exit "$_sub_rc"
+    )
+    sub_st=$?
+    if [[ ! -e "$H/completed" ]]; then
+        fail "test body died before completing (exit ${sub_st})"
+    elif (( sub_st != 0 )) && [[ ! -s "$H/fails.current" ]]; then
+        fail "test body exited nonzero (${sub_st}) without recording a failure"
+    fi
     if [[ -s "$H/fails.current" ]]; then
         FAILED=$((FAILED+1))
         sed 's/^/    FAIL: /' "$H/fails.current"
@@ -538,6 +551,16 @@ case "$mode" in
             [[ -d "$STUB/k8s/secret/${sname}" ]] && exit 0
             exit 1
         fi
+        if [[ "$*" == *"get deploy"* ]]; then
+            ns=$(echo "$*" | grep -oP '(?:^| )-n \K\S+')
+            dep=$(echo "$*" | grep -oP 'get deploy \K\S+')
+            f="$STUB/k8s/deploy/${ns}/${dep}"
+            [[ -f "$f" ]] || exit 1
+            if [[ "$*" == *"SWANK_PORT"* ]]; then
+                cat "$f"
+            fi
+            exit 0
+        fi
         exit 0 ;;
     apply)
         [[ -f "$STUB/kubectl-apply-fails" ]] && exit 1
@@ -904,8 +927,8 @@ fi
 # harness root, so a remote-side deploy's update_local_projects can
 # never reach the operator's real ~/.roswell clones.
 export ROS_LOG="${ROS_LOG:-$STUB/ros-remote.log}"
-exec env -i PATH="$PATH" HOME="$HOME" TERM="${TERM:-xterm}" \
-     TMPDIR="${TMPDIR:-/tmp}" STUB="$STUB" ROS_LOG="$ROS_LOG" \
+exec env -i PATH="$PATH" HOME="${STUB_REMOTE_HOME:-$HOME}" TERM="${TERM:-xterm}" \
+     TMPDIR="${TMPDIR:-/tmp}" STUB="$STUB" ROS_LOG="$ROS_LOG" STUB_SSH_REMOTE=1 \
      UPDATE_LOCAL_PROJECTS_ROOT="${UPDATE_LOCAL_PROJECTS_ROOT:-${STUB%/stub}/local-projects}" \
      bash -c "$cmd"
 EOF
@@ -953,7 +976,9 @@ u="${pos[0]}"
 # callers and the script both say "dataui@books"; list-units matches
 # dataui@*.service files).
 case "$u" in *.service|*.timer|*.socket|*.target) ;; *) u="${u}.service" ;; esac
-sf="$STUB/systemd-units/$u"
+sd_dir="$STUB/systemd-units"
+[[ "${STUB_SSH_REMOTE:-}" == "1" && -d "$STUB/systemd-units-remote" ]] && sd_dir="$STUB/systemd-units-remote"
+sf="$sd_dir/$u"
 read -r en ac inv < <(cat "$sf" 2>/dev/null || echo missing unknown unknown)
 case "$cmd" in
     is-enabled)
@@ -1029,13 +1054,15 @@ case "$cmd" in
         exit 0 ;;
     list-units)
         pattern="${pos[0]}"
-        for f in "$STUB"/systemd-units/*; do
+        for f in "$sd_dir"/*; do
+            [[ -e "$f" ]] || continue
             unit=$(basename "$f")
             # ${pattern%@*} cannot recover the base ('dataui@*.service'
             # would yield 'dataui', never 'dataui@') — test the pattern
             # shape directly instead.
             [[ "$unit" == "$pattern" \
-               || ( "$pattern" == dataui@* && "$unit" == dataui@*.service ) ]] || continue
+               || ( "$pattern" == dataui@* && "$unit" == dataui@*.service ) \
+               || ( "$pattern" == dataui-swank-* && "$unit" == $pattern ) ]] || continue
             read -r e2 a2 i2 < "$f"
             echo "$unit loaded $a2 $a2 Data UI unit"
         done
@@ -1181,8 +1208,11 @@ EOF
 
     _write_stub "$bin/ss" <<'EOF'
 #!/bin/bash
-# ss stub: prints a listener line for every marker in $STUB/ss/.
-for f in "$STUB"/ss/*; do
+# ss stub: prints a listener line for every marker in $STUB/ss/
+# (or $STUB/ss-remote/ when running on the simulated remote side).
+ss_dir="$STUB/ss"
+[[ "${STUB_SSH_REMOTE:-}" == "1" ]] && ss_dir="$STUB/ss-remote"
+for f in "$ss_dir"/*; do
     [[ -e "$f" ]] || continue
     echo "LISTEN 0 128 127.0.0.1:$(basename "$f") users:((\"fake\"))"
 done
@@ -2504,21 +2534,7 @@ item_fixture() { # the standard item for a test: an item with its settings file
     ITEM_ENV="$ITEM_FOLDER/run/profile.env"
 }
 
-unfinished() { # the first statement of a test body
-    # A test subshell that dies (set -u on an unbound variable, a
-    # signal) records nothing, and the framework counts it as passed.
-    # The line goes into the failure file first and `finished` takes it
-    # out again, so a body that does not reach its end fails.
-    echo "FAIL: the test body died before its last statement" >> "$H/fails.current"
-}
-
-finished() { # the last statement of a test body
-    grep -v 'the test body died before its last statement' "$H/fails.current" > "$H/fails.guard"
-    mv "$H/fails.guard" "$H/fails.current"
-}
-
 test_item_ports_profile_create_skips_item_ports() {
-    unfinished
     make_staging_clone
     # An item's settings file holding the six ports the profile
     # allocator would otherwise take first, and a profile holding the
@@ -2539,11 +2555,9 @@ test_item_ports_profile_create_skips_item_ports() {
     assert_eq "$(item_env_value "$probe" HTTP_PORT)" "8086" "past the item's two HTTP ports and the profile's"
     assert_eq "$(item_env_value "$probe" SWANK_PORT)" "4015" "past the item's two Swank ports and the profile's"
     assert_eq "$(item_env_value "$probe" DB_PORT)" "5450" "past the item's two DB ports and the profile's"
-    finished
 }
 
 test_item_create_allocates_and_writes_once() {
-    unfinished
     # (One local a statement: bash expands every word of a `local`
     # before any of its assignments, so a later word cannot read an
     # earlier one.)
@@ -2642,11 +2656,9 @@ test_item_create_allocates_and_writes_once() {
     # a symlink where the item folder should be
     ln -s "$folder" "$H/driver/simple-plan-sg/linked"
     expect_die "is a symlink; refused" run_cli item create "simple-plan-sg_linked"
-    finished
 }
 
 test_item_start_creates_then_enables_once() {
-    unfinished
     make_item_folder simple-plan-sg fix-eq
     local name="simple-plan-sg_fix-eq"
     local unit="dataui-item@${name}"
@@ -2698,11 +2710,9 @@ test_item_start_creates_then_enables_once() {
     out=$(run_item_cli "$name" item start --from 2>&1); st=$?
     (( st != 0 )) || fail "--from without a value must fail"
     assert_contains "$out" "--from requires a value"
-    finished
 }
 
 test_item_stop_disables_and_downs_both_projects() {
-    unfinished
     item_fixture
     local out st
     sd_set_unit "$ITEM_UNIT" enabled active
@@ -2741,11 +2751,9 @@ test_item_stop_disables_and_downs_both_projects() {
     assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user disable --now $ITEM_UNIT"
     assert_contains "$(cat "$STUB/docker.log")" "docker rm -f pg-data-ui-item-$ITEM_NAME pg-data-ui-item-test-$ITEM_NAME"
     assert_not_contains "$(cat "$STUB/docker.log")" "compose"
-    finished
 }
 
 test_item_serve_hands_ros_the_contract() {
-    unfinished
     item_fixture
     local call out envfile
     : > "$STUB/ros.log"; : > "$STUB/npm.log"; : > "$STUB/docker.log"; : > "$STUB/psql.log"
@@ -2813,11 +2821,9 @@ test_item_serve_hands_ros_the_contract() {
     # without a settings file the unit's process dies naming item start
     rm "$ITEM_ENV"
     expect_die "item start" run_item_cli "$ITEM_NAME" item serve
-    finished
 }
 
 test_item_status_model_and_restart() {
-    unfinished
     item_fixture
     local out st before
     # not yet answering: non-zero, and the state says so
@@ -2884,11 +2890,9 @@ test_item_status_model_and_restart() {
     # a settings file missing a key is refused, never made up
     sed -i '/^TEST_DB_PORT=/d' "$ITEM_ENV"
     expect_die "missing required key: TEST_DB_PORT" run_item_cli "$ITEM_NAME" item status
-    finished
 }
 
 test_item_which_names_the_item() {
-    unfinished
     local name="simple-plan-sg_fix-eq" folder clone marker three out st
     local title='Fix "the" \ é'
     local id="5225e069-f532-4383-ad96-ee5b791590eb"
@@ -2956,11 +2960,9 @@ ITEM_ID=${id}" "the three lines, then the marker's title and id, on one line eac
     mkdir -p "$H/work/simple-plan-sg/fix-eq/run"
     : > "$H/work/simple-plan-sg/fix-eq/run/profile.env"
     expect_die "Not an item folder under" run_clone_cli "$outside" item which
-    finished
 }
 
 test_item_clone_is_detected_by_three_signals() {
-    unfinished
     local clone="$H/work/simple-plan-sg/fix-eq/repo" beside="$H/work/simple-plan-sg/fix-eq/run"
     # 1. the path: <DATA_UI_DRIVER_ROOT>/<config>/<slug>/repo, with
     # neither file beside it
@@ -2987,11 +2989,9 @@ test_item_clone_is_detected_by_three_signals() {
     assert_contains "$LAST_OK_OUTPUT" "Building frontend"
     # a name outside an item's clone names no item
     expect_die "Invalid item" run_cli item status nounderscore
-    finished
 }
 
 test_item_clone_dev_verbs_use_the_item() {
-    unfinished
     make_staging_clone
     item_fixture
     local out st envfile dlog pair
@@ -3097,11 +3097,9 @@ test_item_clone_dev_verbs_use_the_item() {
     expect_die "dev: address names the development database" run_item_cli "$ITEM_NAME" snapshot save x dev:todos
     assert_eq "$(cat "$STUB/docker.log")" "" "no database is started for any of them"
     assert_eq "$(git -C "$ITEM_REPO" status --porcelain --untracked-files=all)" "" "the clone stays clean"
-    finished
 }
 
 test_item_verbs_refuse_a_non_owner() {
-    unfinished
     # The item folder belongs to the user the planning driver runs as,
     # and its app, its databases and its suite are that user's alone: a
     # caller who is not the owner — root included — is refused before
@@ -3151,11 +3149,9 @@ test_item_verbs_refuse_a_non_owner() {
     : > "$STUB/systemctl.log"
     expect_ok run_item_cli "$ITEM_NAME" item restart
     assert_contains "$(cat "$STUB/systemctl.log")" "systemctl --user restart $ITEM_UNIT"
-    finished
 }
 
 test_item_status_answers_a_member() {
-    unfinished
     # A member of the owner's group reads the 640 settings file and
     # connects by TCP, so item status and psql answer them where they
     # stand. They ask no unit — `systemctl --user` would reach the
@@ -3190,11 +3186,9 @@ test_item_status_answers_a_member() {
     # and in none of it was a unit or a container asked of the caller's manager
     assert_eq "$(cat "$STUB/systemctl.log")" "" "no unit is asked"
     assert_eq "$(cat "$STUB/docker.log")" "" "no container is touched"
-    finished
 }
 
 test_item_snapshot_itm_address() {
-    unfinished
     item_fixture
     local P="$H/state/snapshots" out st
     mkdir -p "$P"
@@ -3255,7 +3249,6 @@ test_item_snapshot_itm_address() {
     # the slot's name is a legal snapshot name
     expect_ok run_item_cli "$ITEM_NAME" snapshot drop "itm-$ITEM_NAME-prerestore"
     assert_no_file "$P/itm-$ITEM_NAME-prerestore.dump"
-    finished
 }
 
 # ---------------------------------------------------------------------------
@@ -5377,6 +5370,7 @@ test_recover_backlog_hourly_expiry_and_fallback() {
     s3_seed_object evo-x2/backlog/daily/prd-backlog-20261119-0300.dump d3
     s3_seed_object evo-x2/backlog/daily/prd-backlog-20261119-0300.files.tar.gz t3
     s3_seed_object evo-x2/backlog/daily/prd-backlog-20261119-0300.meta m3
+    local POOL="$H/state/snapshots"
     local out
     out=$(run_backlog_backup recover --check) || fail "recover --check failed: $out"
     assert_contains "$out" "prd-backlog-20261119-1100" "newest-incomplete falls back to the older complete triple"
@@ -5815,6 +5809,89 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Harness self-test
+# ---------------------------------------------------------------------------
+
+test_harness_counts_dying_body_as_failed() {
+    # Exercise the real t() runner in a nested subshell (overriding
+    # setup_harness to a bare temp dir so probes do not re-seed git
+    # fixtures). Redirect 2>&1 inside $( ... ) so probe-induced
+    # unbound-variable lines stay captured in $out and never appear
+    # in the outer suite's output.
+    local out fail_die_sec probe_root="$H/harness-probe"
+    mkdir -p "$probe_root"
+    out=$( (
+        TEST_FILTERS=()
+        TOTAL=0; PASSED=0; FAILED=0; SKIPPED=0
+        unset _HARNESS_PROBE_UNBOUND
+        setup_harness() { H=$(mktemp -d "$probe_root/case.XXXXXX"); }
+        test_probe_pass() { assert_eq 1 1; }
+        test_probe_unbound() { echo "$_HARNESS_PROBE_UNBOUND"; }
+        test_probe_signal() { kill -TERM "$BASHPID"; }
+        test_probe_exit_zero() { exit 0; }
+        test_probe_exit_one() { exit 1; }
+        test_probe_set_e() { set -e; false; }
+        test_probe_nonzero_return() { return 7; }
+        test_probe_skip() { skip_test "expected skip"; return 0; }
+        test_probe_skip_then_die() {
+            skip_test "would skip"
+            echo "$_HARNESS_PROBE_UNBOUND"
+        }
+        test_probe_fail_then_die() {
+            fail "first failure"
+            echo "$_HARNESS_PROBE_UNBOUND"
+        }
+        test_probe_fail_then_return() {
+            fail "only failure"
+            return 1
+        }
+        t probe_pass
+        t probe_unbound
+        t probe_signal
+        t probe_exit_zero
+        t probe_exit_one
+        t probe_set_e
+        t probe_nonzero_return
+        t probe_skip
+        t probe_skip_then_die
+        t probe_fail_then_die
+        t probe_fail_then_return
+        echo "SUMMARY: passed=$PASSED failed=$FAILED" \
+             "skipped=$SKIPPED total=$TOTAL"
+    ) 2>&1 )
+    assert_contains "$out" \
+        "SUMMARY: passed=1 failed=9 skipped=1 total=10" \
+        "1 pass, 9 failures, 1 skip"
+    assert_contains "$out" \
+        "test body died before completing (exit 1)" \
+        "unbound / exit 1 / set -e deaths record exit 1"
+    assert_contains "$out" \
+        "test body died before completing (exit 143)" \
+        "SIGTERM death records exit 143"
+    assert_contains "$out" \
+        "test body died before completing (exit 0)" \
+        "explicit exit 0 mid-body is caught as incomplete"
+    assert_contains "$out" \
+        "test body exited nonzero (7) without recording a failure" \
+        "clean return with nonzero status and no fail() is caught"
+    fail_die_sec=$(sed -n \
+        '/^== probe_fail_then_die$/,/^== probe_fail_then_return$/p' \
+        <<<"$out")
+    assert_contains "$fail_die_sec" "first failure" \
+        "earlier failure survives when a test later dies"
+    assert_contains "$fail_die_sec" \
+        "test body died before completing (exit 1)" \
+        "premature death is also reported after an earlier failure"
+    assert_contains "$out" "only failure" \
+        "fail followed by return 1 keeps its real message"
+    assert_not_contains "$out" \
+        "exited nonzero (1) without recording a failure" \
+        "fail followed by nonzero return gets no duplicate line"
+    assert_not_contains "$out" "skipped (SKIP: would skip)" \
+        "skip_test followed by death fails instead of skipping"
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -5825,6 +5902,244 @@ EOF
 # form ("${@:-}") collapsed "no args" into a one-empty-string array
 # whose empty substring matched EVERY test — silently disabling
 # filtering.
+test_swank_production_only_refusal() {
+    export HOME="$H"
+    write_site_marker prod-2
+    local shape
+    for shape in "swank start prod-2 todos" "swank stop prod-2 todos" "swank list"; do
+        : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"; : > "$STUB/systemctl.log"
+        expect_die "swank is a workstation verb" run_prod2 $shape
+        assert_eq "$(cat "$STUB/ssh.log" "$STUB/kubectl.log" "$STUB/systemctl.log" 2>/dev/null | wc -l)" "0" \
+            "no stub calls on production-only refusal: ${shape}"
+    done
+}
+
+test_swank_one_hop_start_happy_path() {
+    export HOME="$H"
+    write_site_marker evo-x2
+    mkdir -p "$STUB/k8s/deploy/dataui-todos"
+    echo "4005" > "$STUB/k8s/deploy/dataui-todos/dataui-todos"
+    : > "$STUB/ssh.log"; : > "$STUB/systemctl.log"
+
+    local out
+    out=$(CLI_DATA_UI_STATE="$H/state" run_cli swank start evo-x2 todos 2>&1) || fail "one-hop swank start failed: $out"
+    assert_contains "$out" "M-x slime-connect RET 127.0.0.1 RET 4005" "slime-connect hint printed"
+
+    local unit_file="$H/.config/systemd/user/dataui-swank-forward-todos-4005.service"
+    [[ -f "$unit_file" ]] || fail "expected local forward unit file at ${unit_file}"
+    assert_contains "$(cat "$unit_file")" "port-forward deploy/dataui-todos 4005:4005 --address 127.0.0.1" \
+        "unit ExecStart has kubectl port-forward"
+    assert_contains "$(cat "$STUB/systemctl.log")" "--user start dataui-swank-forward-todos-4005.service" \
+        "systemctl --user start logged"
+    assert_eq "$(wc -l < "$STUB/ssh.log")" "0" "one-hop start makes zero ssh calls"
+}
+
+test_swank_duplicate_start_and_hyphenated_model() {
+    export HOME="$H"
+    write_site_marker evo-x2
+    mkdir -p "$H/.config/systemd/user" "$STUB/k8s/deploy/dataui-todos" "$STUB/k8s/deploy/dataui-scene"
+    echo "4005" > "$STUB/k8s/deploy/dataui-todos/dataui-todos"
+    echo "4005" > "$STUB/k8s/deploy/dataui-scene/dataui-scene"
+
+    # Pre-seed existing one-hop forward for todos
+    echo "[Service]" > "$H/.config/systemd/user/dataui-swank-forward-todos-4005.service"
+    : > "$STUB/systemctl.log"
+    expect_die "Swank tunnel already exists for evo-x2/todos" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank start evo-x2 todos 4006
+    [[ ! -f "$H/.config/systemd/user/dataui-swank-forward-todos-4006.service" ]] \
+        || fail "duplicate one-hop start must not write second unit"
+    assert_eq "$(wc -l < "$STUB/systemctl.log")" "0" "duplicate one-hop start calls no systemctl"
+
+    # Pre-seed existing two-hop tunnel for prod-2/todos
+    cat > "$H/.config/systemd/user/dataui-swank-tunnel-prod-2-todos.service" <<'EOF'
+[Service]
+ExecStart=/usr/bin/ssh -N -L 4005:127.0.0.1:4005 -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes prod-2
+EOF
+    : > "$STUB/systemctl.log"
+    expect_die "Swank tunnel already exists for prod-2/todos" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank start prod-2 todos 4006
+    assert_eq "$(wc -l < "$STUB/systemctl.log")" "0" "duplicate two-hop start calls no systemctl"
+
+    # Hyphenated model non-collision: scene-book exists, starting scene on 4006 must succeed
+    echo "[Service]" > "$H/.config/systemd/user/dataui-swank-forward-scene-book-4005.service"
+    local out
+    out=$(CLI_DATA_UI_STATE="$H/state" run_cli swank start evo-x2 scene 4006 2>&1) \
+        || fail "hyphenated-model one-hop start failed: $out"
+    [[ -f "$H/.config/systemd/user/dataui-swank-forward-scene-4006.service" ]] \
+        || fail "expected scene forward unit"
+    [[ -f "$H/.config/systemd/user/dataui-swank-forward-scene-book-4005.service" ]] \
+        || fail "scene-book forward unit must remain untouched"
+}
+
+test_swank_two_hop_start_happy_path() {
+    export HOME="$H"
+    export STUB_REMOTE_HOME="$H/remote-home"
+    write_site_marker evo-x2
+    mkdir -p "$STUB/systemd-units-remote" "$STUB/k8s/deploy/dataui-todos"
+    echo "4005" > "$STUB/k8s/deploy/dataui-todos/dataui-todos"
+    : > "$STUB/ssh.log"; : > "$STUB/systemctl.log"
+
+    local out
+    out=$(CLI_DATA_UI_STATE="$H/state" run_cli swank start prod-2 todos 4006 2>&1) \
+        || fail "two-hop swank start failed: $out"
+    assert_contains "$out" "M-x slime-connect RET 127.0.0.1 RET 4006" "two-hop slime-connect hint printed"
+
+    local rem_unit="$H/remote-home/.config/systemd/user/dataui-swank-forward-todos-4006.service"
+    local loc_unit="$H/.config/systemd/user/dataui-swank-tunnel-prod-2-todos.service"
+    [[ -f "$rem_unit" ]] || fail "expected remote forward unit at ${rem_unit}"
+    [[ -f "$loc_unit" ]] || fail "expected local tunnel unit at ${loc_unit}"
+    assert_contains "$(cat "$rem_unit")" "port-forward deploy/dataui-todos 4006:4005 --address 127.0.0.1" \
+        "remote forward unit ExecStart"
+    assert_contains "$(cat "$loc_unit")" "-N -L 4006:127.0.0.1:4006 -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes prod-2" \
+        "local tunnel unit ExecStart"
+    assert_contains "$(cat "$STUB/systemd-units-remote/dataui-swank-forward-todos-4006.service")" "active" \
+        "remote unit active in systemd-units-remote"
+    assert_contains "$(cat "$STUB/systemd-units/dataui-swank-tunnel-prod-2-todos.service")" "active" \
+        "local tunnel unit active in systemd-units"
+    assert_contains "$(cat "$STUB/ssh.log")" 'kubectl\ -n\ dataui-todos\ get\ deploy\ dataui-todos' \
+        "remote kubectl preflight logged in ssh.log"
+    assert_contains "$(cat "$STUB/ssh.log")" 'systemctl\ --user\ start\ dataui-swank-forward-todos-4006.service' \
+        "remote systemctl start logged in ssh.log"
+}
+
+test_swank_port_collisions() {
+    export HOME="$H"
+    export STUB_REMOTE_HOME="$H/remote-home"
+    write_site_marker evo-x2
+    mkdir -p "$STUB/ss" "$STUB/ss-remote" "$STUB/systemd-units-remote" "$STUB/k8s/deploy/dataui-todos"
+    echo "4005" > "$STUB/k8s/deploy/dataui-todos/dataui-todos"
+
+    # Local port collision
+    touch "$STUB/ss/4005"
+    : > "$STUB/systemctl.log"
+    expect_die "Local port 4005 is already in use" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank start evo-x2 todos 4005
+    assert_eq "$(wc -l < "$STUB/systemctl.log")" "0" "local collision writes no units"
+    rm -f "$STUB/ss/4005"
+
+    # Remote port collision (local clean)
+    touch "$STUB/ss-remote/4006"
+    : > "$STUB/systemctl.log"
+    expect_die "Remote port 4006 is already in use on prod-2" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank start prod-2 todos 4006
+    [[ ! -f "$H/remote-home/.config/systemd/user/dataui-swank-forward-todos-4006.service" ]] \
+        || fail "remote collision must not write remote unit"
+    [[ ! -f "$H/.config/systemd/user/dataui-swank-tunnel-prod-2-todos.service" ]] \
+        || fail "remote collision must not write local unit"
+}
+
+test_swank_preflight_repl_nil_and_missing_deploy() {
+    export HOME="$H"
+    write_site_marker evo-x2
+    mkdir -p "$STUB/k8s/deploy/dataui-todos"
+    : > "$STUB/k8s/deploy/dataui-todos/dataui-todos"
+
+    # :repl nil (empty SWANK_PORT)
+    expect_die "model todos has :repl nil" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank start evo-x2 todos
+
+    # Missing deployment
+    expect_die "Deployment dataui-nosuch not found" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank start evo-x2 nosuch
+}
+
+test_swank_stop_one_hop_and_two_hop() {
+    export HOME="$H"
+    export STUB_REMOTE_HOME="$H/remote-home"
+    write_site_marker evo-x2
+    mkdir -p "$H/.config/systemd/user" "$H/remote-home/.config/systemd/user" "$STUB/systemd-units-remote"
+
+    # One-hop hyphenated non-collision: only scene-book exists; stopping scene must die and leave scene-book
+    echo "[Service]" > "$H/.config/systemd/user/dataui-swank-forward-scene-book-4005.service"
+    echo "disabled active inv1" > "$STUB/systemd-units/dataui-swank-forward-scene-book-4005.service"
+    expect_die "no tunnel for evo-x2/scene" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank stop evo-x2 scene
+    [[ -f "$H/.config/systemd/user/dataui-swank-forward-scene-book-4005.service" ]] \
+        || fail "scene-book unit must remain after failed scene stop"
+
+    # Seed scene too; stopping scene removes only scene
+    echo "[Service]" > "$H/.config/systemd/user/dataui-swank-forward-scene-4006.service"
+    echo "disabled active inv2" > "$STUB/systemd-units/dataui-swank-forward-scene-4006.service"
+    : > "$STUB/systemctl.log"
+    CLI_DATA_UI_STATE="$H/state" run_cli swank stop evo-x2 scene >/dev/null \
+        || fail "one-hop stop scene failed"
+    [[ ! -f "$H/.config/systemd/user/dataui-swank-forward-scene-4006.service" ]] \
+        || fail "scene unit should be removed"
+    [[ -f "$H/.config/systemd/user/dataui-swank-forward-scene-book-4005.service" ]] \
+        || fail "scene-book unit should remain"
+    assert_contains "$(cat "$STUB/systemctl.log")" "--user stop dataui-swank-forward-scene-4006.service" \
+        "one-hop stop logged systemctl stop"
+
+    # Two-hop stop with local tunnel unit stops/removes exact remote forward, leaving another port untouched
+    cat > "$H/.config/systemd/user/dataui-swank-tunnel-prod-2-todos.service" <<'EOF'
+[Service]
+ExecStart=/usr/bin/ssh -N -L 4006:127.0.0.1:4006 -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes prod-2
+EOF
+    echo "disabled active inv3" > "$STUB/systemd-units/dataui-swank-tunnel-prod-2-todos.service"
+    echo "[Service]" > "$H/remote-home/.config/systemd/user/dataui-swank-forward-todos-4006.service"
+    echo "disabled active inv4" > "$STUB/systemd-units-remote/dataui-swank-forward-todos-4006.service"
+    echo "[Service]" > "$H/remote-home/.config/systemd/user/dataui-swank-forward-todos-4009.service"
+    echo "disabled active inv5" > "$STUB/systemd-units-remote/dataui-swank-forward-todos-4009.service"
+
+    CLI_DATA_UI_STATE="$H/state" run_cli swank stop prod-2 todos >/dev/null \
+        || fail "two-hop stop prod-2 todos failed"
+    [[ ! -f "$H/.config/systemd/user/dataui-swank-tunnel-prod-2-todos.service" ]] \
+        || fail "local tunnel unit should be removed"
+    [[ ! -f "$H/remote-home/.config/systemd/user/dataui-swank-forward-todos-4006.service" ]] \
+        || fail "matched remote forward unit should be removed"
+    assert_contains "$(cat "$STUB/systemd-units-remote/dataui-swank-forward-todos-4006.service")" "inactive" \
+        "matched remote forward unit stopped"
+    [[ -f "$H/remote-home/.config/systemd/user/dataui-swank-forward-todos-4009.service" ]] \
+        || fail "other-port remote forward unit must remain untouched"
+    assert_contains "$(cat "$STUB/systemd-units-remote/dataui-swank-forward-todos-4009.service")" "active" \
+        "other-port remote forward unit must stay active"
+
+    # Two-hop stop with NO local tunnel unit when remote forward exists: refuse & leave untouched
+    expect_die "dataui-swank-forward-todos-4009.service" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank stop prod-2 todos
+    [[ -f "$H/remote-home/.config/systemd/user/dataui-swank-forward-todos-4009.service" ]] \
+        || fail "remote forward unit must not be removed without local tunnel unit"
+    assert_contains "$(cat "$STUB/systemd-units-remote/dataui-swank-forward-todos-4009.service")" "active" \
+        "remote forward unit must stay active without local tunnel unit"
+
+    # Nothing found on two-hop
+    expect_die "no tunnel for prod-2/nosuch" \
+        env CLI_DATA_UI_STATE="$H/state" run_cli swank stop prod-2 nosuch
+}
+
+test_swank_list_one_hop_two_hop_and_unpaired() {
+    export HOME="$H"
+    export STUB_REMOTE_HOME="$H/remote-home"
+    write_site_marker evo-x2
+    mkdir -p "$H/.config/systemd/user" "$STUB/systemd-units-remote"
+
+    # Local one-hop forward (todos on 4005)
+    echo "[Service]" > "$H/.config/systemd/user/dataui-swank-forward-todos-4005.service"
+    echo "disabled active inv1" > "$STUB/systemd-units/dataui-swank-forward-todos-4005.service"
+
+    # Local two-hop tunnel + paired remote forward (hyphenated site prod-2, hyphenated model scene-book)
+    cat > "$H/.config/systemd/user/dataui-swank-tunnel-prod-2-scene-book.service" <<'EOF'
+[Service]
+ExecStart=/usr/bin/ssh -N -L 4006:127.0.0.1:4006 -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes prod-2
+EOF
+    echo "disabled active inv2" > "$STUB/systemd-units/dataui-swank-tunnel-prod-2-scene-book.service"
+    echo "disabled active inv3" > "$STUB/systemd-units-remote/dataui-swank-forward-scene-book-4006.service"
+
+    # Unpaired remote forward (backlog on 4007)
+    echo "disabled active inv4" > "$STUB/systemd-units-remote/dataui-swank-forward-backlog-4007.service"
+
+    local out
+    out=$(CLI_DATA_UI_STATE="$H/state" run_cli swank list 2>&1) || fail "swank list failed: $out"
+    assert_contains "$out" "evo-x2" "one-hop site from local_site"
+    assert_contains "$out" "todos" "one-hop model present"
+    assert_contains "$out" "4005" "one-hop port present"
+    assert_contains "$out" "prod-2" "two-hop hyphenated site present"
+    assert_contains "$out" "scene-book" "two-hop hyphenated model present"
+    assert_contains "$out" "4006" "two-hop port present"
+    assert_contains "$out" "backlog" "unpaired remote forward model present"
+    assert_contains "$out" "absent" "unpaired remote forward shows local absent"
+}
+
 _filters="${TEST_FILTERS:-}"
 TEST_FILTERS=()
 if (( $# > 0 )); then
@@ -6042,6 +6357,16 @@ main() {
     t host_quicklisp_pin_mirrors_dockerfile
     t ci_quicklisp_pin_mirrors_dockerfile
     t host_nvme_by_id_keeps_the_vol_prefix
+    t harness_counts_dying_body_as_failed
+
+    t swank_production_only_refusal
+    t swank_one_hop_start_happy_path
+    t swank_duplicate_start_and_hyphenated_model
+    t swank_two_hop_start_happy_path
+    t swank_port_collisions
+    t swank_preflight_repl_nil_and_missing_deploy
+    t swank_stop_one_hop_and_two_hop
+    t swank_list_one_hop_two_hop_and_unpaired
 
     echo
     echo "=========================================="

@@ -33,7 +33,7 @@
 ;;
 '(:title "Data UI Backlog"
   :name "backlog"
-  :version "0.3"
+  :version "0.4"
   :domain "backlog.demo.data-ui.com"
   :domain-stg "backlog-stg.demo.data-ui.com"
   ;; WARNING: :repl must be nil in production
@@ -59,7 +59,8 @@
      :default-sort (:queue-slot :asc)
      :views (:main (:tables (:items :item-tags :tags
                             :item-contributors :authors
-                            :states :plans :agent-configs))
+                            :states :plans :agent-configs
+                            :item-files :files))
              :tags (:tables (:tags))
              :states (:tables (:states))
              :authors (:tables (:authors)))
@@ -123,6 +124,11 @@
          :source (:view :main :table :plans :column :title :agg :distinct)
          :source-all (:table :plans :column :title :agg :list)
          :join-table :item-plans)
+      :files
+       (:type :list :validations (:join-items-exist)
+         :ui (:label "Files" :widget :image-list :caption :caption)
+         :source (:view :main :table :files :column :name :agg :distinct)
+         :join-table :item-files)
       :created-at
        (:ui (:label "Created" :widget :textbox :read-only t)
          :sortable t)
@@ -431,6 +437,48 @@
      :update-form (:fields t)
      :view-form (:fields t) :add-form (:fields t))
 
+   :files
+   (:table t
+     :create :auto :update :auto :delete :auto :display t
+     :tree t :is-leaf t :parent-type :directories :fs-backed t
+     :type-roles ("backlog-agents" "contributors")
+     :default-sort (:name :asc)
+     :views (:main (:tables (:files :item-files :items)))
+     :fields
+     (:file
+       (:type :file
+         :ui (:label "Select File" :widget :file)
+         :validations (:required))
+      :name
+       (:type :text :identity t :path t :sortable t :searchable t
+         :ui (:label "File" :widget :image
+              :directory-type :directories
+              :caption :caption)
+         :validations (:required)
+         :source (:view :main :column :name :agg :first)
+         :column t :not-null t :unique t)
+      :caption
+       (:type :text :sortable t :searchable t
+         :ui (:label "Caption" :widget :textbox)
+         :source (:view :main :column :caption :agg :first)
+         :column t)
+      :description
+       (:type :text
+         :ui (:label "Description" :widget :markdown)
+         :source (:view :main :column :description :agg :first)
+         :column t)
+      :items
+       (:type :list
+         :validations (:join-items-exist)
+         :ui (:label "Items" :widget :checkbox-list)
+         :source (:view :main :table :items :column :title :agg :distinct)
+         :source-all (:table :items :column :title :agg :list)
+         :join-table :item-files))
+     :list-form (:fields (:name :caption :items :created-at :updated-at))
+     :update-form (:fields (:file :name :caption :description :items))
+     :view-form (:fields t)
+     :add-form (:fields (:file :name :caption :description :items)))
+
    :driver
    (:page t
      :of :pages
@@ -484,6 +532,24 @@
      :list-form (:fields t) :update-form (:fields t)
      :view-form (:fields t) :add-form (:fields t))
 
+   :directories
+   (:table t
+     :create :auto :update :auto :delete :auto :display t
+     :category :system
+     :tree t :is-leaf nil :parent-type :directories :fs-backed t
+     :type-roles ("backlog-agents" "contributors")
+     :default-sort (:name :asc)
+     :views (:main (:tables (:directories)))
+     :fields
+     (:name
+       (:type :text :identity t :path t :searchable t :sortable t
+         :ui (:label "Directory" :widget :textbox)
+         :validations (:required)
+         :source (:view :main :column :name :agg :first)
+         :column t :not-null t :unique t))
+     :list-form (:fields t) :update-form (:fields t)
+     :view-form (:fields t) :add-form (:fields t))
+
    ;; Joiners (internal).
 
    :item-tags
@@ -502,4 +568,10 @@
    (:table t :is-joiner t :internal t
      :fields
      (:reference (:target :items)
-       :reference (:target :authors)))))
+       :reference (:target :authors)))
+
+   :item-files
+   (:table t :is-joiner t :internal t
+     :fields
+     (:reference (:target :items)
+       :reference (:target :files)))))

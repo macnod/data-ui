@@ -9,6 +9,7 @@ This document explains everything about how Data UI deployment works: the big pi
 - [The Big Picture](#the-big-picture)
 - [Source Environments: Four Checkouts](#source-environments-four-checkouts)
 - [Quick Start](#quick-start)
+- [From Scratch to Production: End-to-End Walkthrough](#from-scratch-to-production-end-to-end-walkthrough)
 - [What `deploy` Actually Does, Step by Step](#what-deploy-actually-does-step-by-step)
 - [Selection, Locks, and Rollback](#selection-locks-and-rollback)
 - [The Build Context: a Curated Archive](#the-build-context-a-curated-archive)
@@ -74,7 +75,7 @@ That's it. The output ends with:
       NodePort:  http://172.18.0.2:30303
       Swank:     kubectl -n dataui-todos port-forward deploy/dataui-todos 4005:4005
 
-Open the domain, log in as `admin` with the password from [Secrets](#secrets-and-how-to-get-the-admin-password), and you are looking at your deployed application. If you've been developing against the dev REPL and want the app *with its data* in production, see [First deploy of an app you've been developing](#first-deploy-of-an-app-youve-been-developing) below.
+Open the domain, log in as `admin` with the password from [Secrets](#secrets-and-how-to-get-the-admin-password), and you are looking at your deployed application. If you've been developing against the dev REPL and want the app *with its data* in production, see [First deploy of an app you've been developing](#first-deploy-of-an-app-youve-been-developing) below. Starting from a blank file instead of an existing model? Follow [From Scratch to Production: End-to-End Walkthrough](#from-scratch-to-production-end-to-end-walkthrough).
 
 Requirements:
 
@@ -138,6 +139,176 @@ Update is `staging update` again — it rebuilds the frontend and restarts every
 #### Persistent demos
 
 Same verbs with `demo` in place of `e-demo`, same machinery — the only difference is class: no nightly reset, and the golden stays a manual safety copy. `demo reset <profile>` restores the golden on demand. Model Bank is the persistent-class example.
+
+## From Scratch to Production: End-to-End Walkthrough
+
+This walkthrough takes a brand-new application from an empty file through local development to a live production deployment. Every step is listed first as a checklist, then expanded under its own heading below.
+
+1. [Write the model](#1-write-the-model)
+2. [Save the model to disk](#2-save-the-model-to-disk)
+3. [Start the dev REPL and database](#3-start-the-dev-repl-and-database)
+4. [Load the model in the REPL](#4-load-the-model-in-the-repl)
+5. [Test the app in your browser](#5-test-the-app-in-your-browser)
+6. [Save a dev snapshot (optional)](#6-save-a-dev-snapshot-optional)
+7. [Check production settings and choose a delivery path](#7-check-production-settings-and-choose-a-delivery-path)
+8. [Dry-run the deploy (optional)](#8-dry-run-the-deploy-optional)
+9. [Deploy to production](#9-deploy-to-production)
+10. [Restore the dev snapshot into production (optional)](#10-restore-the-dev-snapshot-into-production-optional)
+11. [Log in with the production admin password](#11-log-in-with-the-production-admin-password)
+12. [Set up off-site S3 backups (if the data matters)](#12-set-up-off-site-s3-backups-if-the-data-matters)
+
+### 1. Write the model
+
+Author the model plist following [`docs/model-reference.md`](model-reference.md). Start with optional `;` header comments (purpose, author, created date, prompt), followed by a single bare quoted plist `'(:title ... :types ...)` — no `defparameter`, no `#` reader macros or block comments, and nothing after the closing paren (`read-model-text` enforces a closed lexical grammar).
+
+Required top-level keys:
+
+- `:title` — display title string.
+- `:name` — identifier matching `^[a-z][-a-z0-9]*` (`profile` and `profile-*` are reserved; must match the file name and the operand passed to `deploy`).
+- `:version` — version string (for example `"0.1"`).
+- `:domain` — production FQDN. Using `<name>.demo.data-ui.com` reuses the existing `*.demo.data-ui.com` wildcard DNS and TLS certificate with zero DNS or TLS setup. House convention: also set `:domain-stg "<name>-stg.demo.data-ui.com"` explicitly if you may expose the model in staging later.
+- `:types` — your type definitions (`:table`, `:type-roles`, `:fields`, `:list-form` / `:add-form` / `:update-form` / `:view-form`, and so on).
+
+Set `:repl nil` (or omit it) for production; add optional keys such as `:guest-allowed`, `:guest-auto`, `:landing-page`, or `:new-roles` as needed.
+
+### 2. Save the model to disk
+
+Save the file under `~/common-lisp/data-ui/` in one of two locations depending on whether the model belongs in git:
+
+- **Committed (canonical) model:** `models/<name>.lisp`.
+- **Local-only / private (VIP) model (not committed):** `models/local/<name>.lisp`. The `models/local/` directory is gitignored, and both dev's `(set-model "<name>")` and CLI helpers check `models/<name>.lisp` first and then `models/local/<name>.lisp` automatically.
+
+Verify parenthesis balance before loading (in Emacs or with `(ai-check-parens "<path>")`).
+
+### 3. Start the dev REPL and database
+
+From the development checkout:
+
+    cd ~/common-lisp/data-ui
+    scripts/data-ui repl
+
+This starts a throwaway PostgreSQL container on port `5444`, builds the React frontend (`web/dist`), loads Data UI in the `:data-ui` package, and starts Swank on port `4010`. From Emacs, attach with `M-x slime-connect` to `127.0.0.1` port `4010` (and run `(in-package :data-ui)` if Slime lands in `CL-USER`).
+
+### 4. Load the model in the REPL
+
+Load the model by its bare name — no directory path and no `.lisp` extension:
+
+    (set-model "<name>")
+
+*Tip while iterating:* `set-model` drops the currently loaded model's tables before it compiles. If you already have dev data loaded and want to validate edits without losing existing tables on a compile error, dry-compile the model first:
+
+    (compile-model
+      (getf (cadr (read-model-text
+                    (u:slurp (resolve-model-path "<name>"))))
+            :types))
+
+### 5. Test the app in your browser
+
+Open `http://127.0.0.1:8081` and sign in with the static dev credentials: `admin` / `admin-password-1`. Exercise your types, forms, validations, RBAC roles, and any seed records or file uploads.
+
+### 6. Save a dev snapshot (optional)
+
+If you want your dev records and uploaded files to carry over to production, snapshot them before exiting the REPL — the dev `5444` database container and its volume are removed automatically when `scripts/data-ui repl` exits:
+
+    scripts/data-ui snapshot save dev-<name> dev:<name>
+
+Run this while the dev REPL is still running (or pass `FORCE=1` if it is stopped). See [`docs/snapshots.md`](snapshots.md) for snapshot naming and address details.
+
+### 7. Check production settings and choose a delivery path
+
+Confirm that `:repl` is `nil` (or omitted), `:name` matches the CLI operand you will pass to `deploy`, and `:domain` names the target production host.
+
+Remember that `scripts/data-ui deploy` never builds from your development checkout — it fetches and fast-forwards `/data/data-ui/repos/production` first (see [Source Environments: Four Checkouts](#source-environments-four-checkouts)). Choose the delivery path that matches where you saved the file:
+
+- **Committed model (`models/<name>.lisp`):** commit the model on `master` in `~/common-lisp/data-ui`, push to `private/master`, and publish to `public/master` (the default production deploy source):
+
+      scripts/publish-data-ui "Add <name> model"
+
+  If you are deploying to `evo-x2` and do not want to publish to the public repository yet, you can skip `publish-data-ui` and pass `--from private/master` to `deploy` in step 9. (Deploys to `prod-2` pull `public` over anonymous HTTPS, so committed models destined for `prod-2` must be published to `public/master`.)
+- **Local-only model (`models/local/<name>.lisp`, or any regular non-symlink file ≤ 1 MiB):** leave the file uncommitted and pass it with `MODEL_FILE=...` in steps 8 and 9. Make sure no canonical `models/<name>.lisp` with the same name exists upstream — the deploy refuses collisions (see [VIP Deploys](#vip-deploys-handoff-promotion-recovery)).
+
+### 8. Dry-run the deploy (optional)
+
+Verify compilation, manifests, and model identity before tagging, building a Docker image, or mutating the cluster:
+
+    # Committed model:
+    DRY_RUN=1 scripts/data-ui deploy <name>
+
+    # Local-only model:
+    DRY_RUN=1 MODEL_FILE=models/local/<name>.lisp scripts/data-ui deploy <name>
+
+Note that `DRY_RUN=1` is not side-effect-free: it still fetches and fast-forwards the production clone, compiles the model against the throwaway database, and writes deploy state, while skipping git tagging, image build, and cluster mutation (see [Dry Runs](#dry-runs)).
+
+### 9. Deploy to production
+
+#### Deploying to `evo-x2` (default)
+
+On `evo-x2`, the `*.demo.data-ui.com` wildcard DNS record and Let's Encrypt wildcard certificate already cover `<name>.demo.data-ui.com` automatically:
+
+    # Committed model (from public/master):
+    scripts/data-ui deploy <name>
+
+    # Committed model (from private/master only):
+    scripts/data-ui deploy <name> --from private/master
+
+    # Local-only model:
+    MODEL_FILE=models/local/<name>.lisp scripts/data-ui deploy <name>
+
+This compiles the model against a throwaway database, builds the Docker image, imports it into k3d, applies the Kubernetes manifests in namespace `dataui-<name>`, configures HAProxy routing, runs both `/health` gates, and (for `MODEL_FILE`) promotes a stable copy to `/data/data-ui/repos/production/models/local/<name>.lisp`.
+
+#### Deploying to `prod-2` (EC2, for sensitive apps)
+
+On `prod-2`, DNS is explicit and ECR requires a per-app repository (see [Two Production Sites](#two-production-sites)):
+
+1. First time only (with an administrator `AWS_PROFILE`): create the app's ECR repository and widen the Route 53 IAM condition for its domain:
+
+       ops/prod-2-aws.sh add-app <name> <domain>
+
+2. Deploy unpublished via the SSH forwarder (committed models must be on `public/master`):
+
+       DEPLOY_HOST=prod-2 scripts/data-ui deploy <name>
+
+   Or, for a local-only model:
+
+       DEPLOY_HOST=prod-2 MODEL_FILE=models/local/<name>.lisp \
+           scripts/data-ui deploy <name>
+
+3. Log into `prod-2` and publish DNS (verifies pinned health, upserts the per-app Route 53 A record, and records the publication in the site manifest):
+
+       scripts/data-ui cutover <name>
+
+4. Add a per-name DNS override for `<domain>` → `prod-2`'s Elastic IP on your home router and in `evo-x2`'s `/etc/hosts` so the home LAN resolves `<domain>` to `prod-2` rather than `evo-x2`.
+
+#### Custom domain outside `*.demo.data-ui.com`
+
+If `:domain` uses another domain family, point DNS at the deploy host and issue a TLS certificate lineage with `TLS_DOMAIN=<base-domain> deploy/setup-tls.sh` after attaching the Route 53 IAM policy (see [Another domain family on the same host](#another-domain-family-on-the-same-host)).
+
+### 10. Restore the dev snapshot into production (optional)
+
+A fresh production deploy starts with an empty database (RBAC seeded, no user rows). To bring over the dev snapshot saved in step 6, run on the deploy host (`prd:` snapshots are deploy-host-only):
+
+    scripts/data-ui snapshot restore dev-<name> prd:<name>
+
+Uploaded files ride along in the snapshot's files archive, the restore automatically re-stamps the production instance's own admin password hash, and the automatic post-restore orphan sweep runs at the end. Optionally save a known-good production baseline snapshot right afterward:
+
+    scripts/data-ui snapshot save prd-<name> prd:<name>
+
+### 11. Log in with the production admin password
+
+Production generates a unique admin password on first deploy (never the dev password). Retrieve it on the deploy host:
+
+    grep ADMIN_PASSWORD /data/data-ui/deploy/<name>/secrets.env
+
+Or read it directly from the cluster Secret (the canonical source of truth; see [Secrets](#secrets-and-how-to-get-the-admin-password)):
+
+    kubectl get secret -n dataui-<name> dataui-<name>-secrets \
+        -o jsonpath='{.data.admin-password}' | base64 -d; echo
+
+Open `https://<domain>` and log in as `admin` with that password.
+
+### 12. Set up off-site S3 backups (if the data matters)
+
+Nothing in `deploy` creates a backup timer automatically. If the production app's data must survive host loss, copy and adapt `ops/backlog-backup` or `ops/scenebook-backup` for `<name>`, symlink it into `~/bin/`, add S3 lifecycle rules for its key prefixes, and start its systemd timers (see [Production Backups: Off-Site on S3](#production-backups-off-site-on-s3)).
 
 ## What `deploy` Actually Does, Step by Step
 
@@ -736,7 +907,14 @@ A dry run is **not side-effect-free**: it still fetches and fast-forwards the pr
 
 ## Connecting a REPL to the Live App
 
-If the model was deployed with `:repl t`, the container runs a Swank server on port 4005, reachable *only* through Kubernetes port forwarding (it is never exposed via Service, NodePort, or HAProxy):
+If the model was deployed with `:repl t`, the container runs a Swank server on port 4005, reachable *only* through Kubernetes port forwarding (it is never exposed via Service, NodePort, or HAProxy). From a workstation (never on a production-only host such as `prod-2`), use the `swank` verbs (see [cli.md](cli.md#swank)):
+
+    scripts/data-ui swank start evo-x2 todos            # one-hop on evo-x2, default port 4005
+    scripts/data-ui swank start prod-2 backlog 4006     # two-hop over ssh (requires a prod-2 ssh Host alias)
+    scripts/data-ui swank list                          # inspect local and remote unit states
+    scripts/data-ui swank stop prod-2 backlog           # tear down local and remote units
+
+`swank start` pre-flights deployment existence, `SWANK_PORT` (`:repl t`), and port availability on both ends, manages the `kubectl port-forward` and (for remote sites) `ssh -N -L` hops as systemd user units (`Restart=on-failure`, started not enabled), and prints the Emacs connect line (`M-x slime-connect RET 127.0.0.1 RET <port>`). For a manual fallback on the deploy host itself:
 
     kubectl -n dataui-todos port-forward deploy/dataui-todos 4005:4005
 

@@ -14,8 +14,10 @@ import type { ChipClick } from './chipNav'
 import { columnsStorageKey, deleteColumnStorageKey,
          parseHiddenColumns, visibleListFields,
          supportsColumnVisibility } from './columns'
+import { rowLabel } from './rowLabel'
 import FilePath from './FilePath'
 import SearchSelect from './SearchSelect'
+import DateTimePicker from './DateTimePicker'
 import LinkIcon from './LinkIcon'
 import { parseHash, parseQueryString, canonicalize,
          buildUrlState, urlStatesEqual, writeUrl,
@@ -101,6 +103,13 @@ interface Field {
   // registered boolean key (true only when the field declares
   // :not-null t). search-select gates its clear ✕ on this.
   'not-null'?: boolean
+  // :identity wire value (fe-fields): JSON boolean via the
+  // registered boolean key (true only when the field declares
+  // :identity t — the model's own human-meaningful identifier
+  // marker). rowLabel's first rung names rows with it; emitted
+  // on every form field entry of every form, never absent,
+  // never [] (registered boolean).
+  identity?: boolean
   // :directory-type wire value (:widget :file-path, or :widget :image
   // on a :path t leaf field): the type whose rows fill the folder
   // select. Keyword → downcased string (plist-to-json), e.g.
@@ -184,7 +193,8 @@ function findSiblingFile(
 // hidden (nothing), read-only, markdown/textarea, select,
 // search-select, checkbox, checkbox-list, code, file, file-path
 // (and editable :path t :image), password-new (with its confirm
-// companion), and password-read; stars and textbox/default fall back
+// companion), and password-read; stars, date-time (a string on both
+// sides, like textbox), and textbox/default fall back
 // to renderFormField. The branches live here and not in
 // renderFormField because the panel's onChange carries JSON values —
 // null from a search-select clear, a checkbox boolean, a
@@ -1999,7 +2009,7 @@ const WIDGET_VOCABULARY = new Set([
   'textbox', 'textarea', 'code', 'markdown', 'stars', 'checkbox',
   'checkbox-list', 'select', 'search-select', 'file', 'file-path',
   'password-new', 'password-read', 'button', 'hidden', 'image',
-  'image-list', 'heading'
+  'image-list', 'heading', 'date-time'
 ])
 
 // Two-column property-sheet row for every field in the View/Edit
@@ -2096,6 +2106,23 @@ function renderFormField(
         value={num}
         interactive={true}
         onChange={onChange}
+      />
+    )
+  }
+
+  if (widget === 'date-time') {
+    // :type :timestamp picker (the compiler enforces the pairing):
+    // a trigger over a panel holding the native datetime-local
+    // input and an OK / Cancel footer. DateTimePicker owns the
+    // draft and the two shapes (dateTime.ts) — zone-naive, what
+    // is picked is what is stored — and reports a wire-shaped
+    // string like textbox, so form state and every submit path
+    // stay as they are.
+    return (
+      <DateTimePicker
+        value={value}
+        onChange={onChange}
+        label={field.label}
       />
     )
   }
@@ -4498,7 +4525,7 @@ function App() {
     // Form values for hooks that read typed input (e.g. :change-password
     // reads :current-password / :new-password). Whitelist: string-valued
     // fields the form schema knows (password-new, password-read,
-    // textbox, textarea, select, code), with untouched passwords
+    // textbox, textarea, select, code, date-time), with untouched passwords
     // normalized to '' — never the raw formValues spread (File
     // objects, array-valued roles, and status companions are not
     // JSON-representable form data).
@@ -4506,7 +4533,7 @@ function App() {
     for (const f of formFieldKeys(formDef)) {
       const w = formDef[f]['widget']
       if (!['password-new', 'password-read', 'textbox', 'textarea',
-            'select', 'code'].includes(w)) continue
+            'select', 'code', 'date-time'].includes(w)) continue
       const v = formValues[f]
       actionData[f] = (typeof v === 'string') ? v : ''
     }
@@ -4869,10 +4896,18 @@ function App() {
     if (selectedIds.length === 0 || deleting != null) return
 
     const toDelete = records.filter((r: any) => selectedIds.includes(r.id))
-    const nameField = listFields.includes('name') ? 'name' : listFields[0]
-    const nameOf = (r: any) =>
-      typeof r[nameField] === 'string' && r[nameField] !== ''
-        ? r[nameField] : r.id
+    // Per-row label ladder (rowLabel.ts): identity field →
+    // title → name → first readable text column → id — instead
+    // of the old listFields[0] heuristic, which read whatever
+    // key the wire form happened to lead with (a timestamp on
+    // types that redeclare them). The optional chaining is
+    // required, not stylistic: the `if (!data || ...)` guard
+    // that narrows `data` sits lexically after this closure, so
+    // inside it `data` keeps its declared ListResponse | null
+    // type (TS18047 without the ?.). At runtime the delete
+    // button only renders past the guard; rowLabel's
+    // undefined-form rung covers it regardless.
+    const nameOf = (r: any) => rowLabel(data?.result['list-form'], r)
     const names = toDelete.map(nameOf).join(', ')
 
     if (!confirm(`Delete ${names}?`)) return
@@ -4981,7 +5016,7 @@ function App() {
 
   // ---- Column visibility (Columns control) ----
   // Handlers close over the render-derived values, the same
-  // posture as deleteSelected (it closes over listFields):
+  // posture as deleteSelected (it closes over the fetch state):
   // each writes localStorage and bumps the invalidator; the
   // next render re-reads the store. No key until modelName
   // is known — writes no-op pre-login.

@@ -397,6 +397,19 @@ traffic
     connection rate, request rate) and flags clients near or over the limits.
     Requires sudo.
 
+swank start <production-site> <model> [<local-port>]
+swank stop <production-site> <model>
+swank list
+    Manage Swank tunnels from a workstation to production deploys so
+    M-x slime-connect reaches a live deployed image on either site.
+    Workstation-only: refuses on production-only hosts (SITE_PRODUCTION_ONLY).
+    Local port defaults to 4005. When <production-site> equals this host's
+    local_site, creates one local systemd user unit (kubectl port-forward);
+    otherwise creates a remote kubectl port-forward user unit on the target
+    site plus a local ssh tunnel user unit (requires a working ssh Host alias
+    matching <production-site>). Units are started, not enabled, and are the
+    only state.
+
 snapshot save <name> <src-address>
          restore <name> <dst-address>
          sweep-orphans <dst-address>
@@ -3833,8 +3846,8 @@ function deploy_selected {
     # the cluster Secret (see docs/deployment.md).
     echo "  Admin:     admin / ${ADMIN_PASSWORD}"
     if [[ "$REPL" == "true" ]]; then
-        echo "  Swank:     kubectl -n ${NAMESPACE} port-forward" \
-             "deploy/dataui-${NAME} 4005:4005"
+        echo "  Swank:     scripts/data-ui swank start $(local_site) ${NAME}"
+        echo "             (manual: kubectl -n ${NAMESPACE} port-forward deploy/dataui-${NAME} 4005:4005)"
     fi
 }
 
@@ -7965,6 +7978,406 @@ function staging_modelbank_orphans {
     exit 1
 }
 
+#
+# Swank tunnel verbs (workstation-only, production deploys)
+#
+
+function swank_refuse_on_production_site {
+    if [[ -n "${SITE_PRODUCTION_ONLY:-}" ]]; then
+        die "swank is a workstation verb; it never runs on a production host."
+    fi
+}
+
+function swank_valid_site {
+    local site="$1"
+    [[ "$site" =~ ^[a-z][a-z0-9-]*$ ]] \
+        || die "Invalid production site '${site}': must match ^[a-z][a-z0-9-]*\$."
+}
+
+function swank_valid_port {
+    local port="$1"
+    [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )) \
+        || die "Invalid local port '${port}': must be an integer between 1 and 65535."
+}
+
+function swank_resolve_site {
+    local site="$1"
+    swank_valid_site "$site"
+    if [[ "$site" == "$(local_site)" ]]; then
+        SWANK_HOPS=1
+        return 0
+    fi
+    SWANK_HOPS=2
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$site" "true" >/dev/null 2>&1; then
+        local extra=""
+        if [[ "$site" == "prod-2" ]]; then
+            extra=" (prod-2 ssh is home-/32-gated; run 'ops/prod-2-aws.sh ssh-allow' if your IP changed)"
+        fi
+        die "Cannot reach '${site}' via ssh.${extra}"
+    fi
+}
+
+function swank_port_listening_local {
+    local port="$1"
+    ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}\$"
+}
+
+function swank_port_listening_remote {
+    local site="$1" port="$2"
+    ssh "$site" 'ss -ltn 2>/dev/null' | awk '{print $4}' | grep -qE "[:.]${port}\$"
+}
+
+function swank_preflight {
+    local hops="$1" site="$2" model="$3"
+    local ns="dataui-${model}" dep="dataui-${model}"
+    local jp='{.spec.template.spec.containers[0].env[?(@.name=="SWANK_PORT")].value}'
+    local swank_env=""
+    if (( hops == 1 )); then
+        kubectl -n "$ns" get deploy "$dep" >/dev/null 2>&1 \
+            || die "Deployment ${dep} not found in namespace ${ns} on ${site}."
+        swank_env=$(kubectl -n "$ns" get deploy "$dep" -o "jsonpath=${jp}" 2>/dev/null || true)
+    else
+        ssh "$site" "kubectl -n ${ns} get deploy ${dep}" >/dev/null 2>&1 \
+            || die "Deployment ${dep} not found in namespace ${ns} on ${site}."
+        swank_env=$(ssh "$site" "kubectl -n ${ns} get deploy ${dep} -o 'jsonpath=${jp}'" 2>/dev/null || true)
+    fi
+    if [[ -z "$swank_env" ]]; then
+        die "model ${model} has :repl nil — redeploy with :repl t to swank into it"
+    fi
+}
+
+function swank_kubectl_path {
+    local hops="$1" site="$2"
+    local kbin=""
+    if (( hops == 1 )); then
+        kbin=$(command -v kubectl 2>/dev/null || true)
+        [[ -n "$kbin" ]] || die "kubectl not found in PATH."
+    else
+        kbin=$(ssh "$site" 'command -v kubectl' 2>/dev/null || true)
+        [[ -n "$kbin" ]] || die "kubectl not found in PATH on ${site}."
+    fi
+    printf '%s\n' "$kbin"
+}
+
+function swank_render_forward_unit {
+    local model="$1" port="$2" kubectl_bin="$3" kubeconfig_val="${4:-}"
+    cat <<EOF
+[Unit]
+Description=Data UI Swank kubectl port-forward for ${model} on port ${port}
+
+[Service]
+Type=simple
+EOF
+    if [[ -n "$kubeconfig_val" ]]; then
+        printf 'Environment=KUBECONFIG=%s\n' "$kubeconfig_val"
+    fi
+    cat <<EOF
+ExecStart=${kubectl_bin} -n dataui-${model} port-forward deploy/dataui-${model} ${port}:4005 --address 127.0.0.1
+Restart=on-failure
+RestartSec=5s
+EOF
+}
+
+function swank_render_tunnel_unit {
+    local site="$1" model="$2" port="$3" ssh_bin="$4"
+    cat <<EOF
+[Unit]
+Description=Data UI Swank ssh tunnel to ${site} for ${model} on port ${port}
+
+[Service]
+Type=simple
+ExecStart=${ssh_bin} -N -L ${port}:127.0.0.1:${port} -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes ${site}
+Restart=on-failure
+RestartSec=5s
+EOF
+}
+
+function swank_write_unit {
+    local hops="$1" site="$2" unit="$3" content="$4"
+    if (( hops == 1 )); then
+        mkdir -p "$HOME/.config/systemd/user"
+        printf '%s\n' "$content" > "$HOME/.config/systemd/user/${unit}"
+    else
+        local tmpf rc=0
+        tmpf=$(mktemp)
+        printf '%s\n' "$content" > "$tmpf"
+        ssh "$site" "mkdir -p ~/.config/systemd/user && cat > ~/.config/systemd/user/${unit}" < "$tmpf" || rc=$?
+        rm -f "$tmpf"
+        return "$rc"
+    fi
+}
+
+function swank_user_systemctl {
+    local hops="$1" site="$2"
+    shift 2
+    if (( hops == 1 )); then
+        systemctl --user "$@"
+    else
+        ssh "$site" "systemctl --user $*"
+    fi
+}
+
+function swank_parse_forward_unit {
+    local unit="$1"
+    [[ "$unit" == dataui-swank-forward-*.service ]] || return 1
+    local body="${unit#dataui-swank-forward-}"
+    body="${body%.service}"
+    [[ "$body" == *-* ]] || return 1
+    local port="${body##*-}"
+    local model="${body%-*}"
+    [[ -n "$model" && "$port" =~ ^[0-9]+$ ]] || return 1
+    printf '%s %s\n' "$model" "$port"
+}
+
+function swank_find_local_forward {
+    local want_model="$1"
+    local dir="$HOME/.config/systemd/user"
+    local f base parsed m p
+    for f in "$dir"/dataui-swank-forward-*.service; do
+        [[ -f "$f" ]] || continue
+        base=$(basename "$f")
+        parsed=$(swank_parse_forward_unit "$base") || continue
+        read -r m p <<< "$parsed"
+        if [[ "$m" == "$want_model" ]]; then
+            printf '%s %s\n' "$base" "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+function swank_parse_tunnel_unit {
+    local unit_path="$1"
+    [[ -f "$unit_path" ]] || return 1
+    local base site port model
+    base=$(basename "$unit_path")
+    [[ "$base" == dataui-swank-tunnel-*.service ]] || return 1
+    site=$(awk '/^ExecStart=/{print $NF; exit}' "$unit_path")
+    port=$(grep -oE -- '-L [0-9]+:' "$unit_path" | head -n1 | sed -E 's/-L ([0-9]+):/\1/')
+    [[ -n "$site" && "$port" =~ ^[0-9]+$ ]] || return 1
+    local prefix="dataui-swank-tunnel-${site}-"
+    [[ "$base" == "${prefix}"*.service ]] || return 1
+    model="${base#${prefix}}"
+    model="${model%.service}"
+    [[ -n "$model" ]] || return 1
+    printf '%s %s %s\n' "$site" "$model" "$port"
+}
+
+function swank_start {
+    local site="$1" model="$2" port="${3:-4005}"
+    swank_refuse_on_production_site
+    valid_model_operand "$model"
+    swank_valid_port "$port"
+    swank_resolve_site "$site"
+
+    local unit_dir="$HOME/.config/systemd/user"
+    local tun_unit="dataui-swank-tunnel-${site}-${model}.service"
+    local fwd_unit="dataui-swank-forward-${model}-${port}.service"
+
+    if (( SWANK_HOPS == 1 )); then
+        local existing ex_unit ex_port
+        if existing=$(swank_find_local_forward "$model"); then
+            read -r ex_unit ex_port <<< "$existing"
+            die "Swank tunnel already exists for ${site}/${model} (${ex_unit}, port ${ex_port}). Stop it first with: $SCRIPT_NAME swank stop ${site} ${model}"
+        fi
+    else
+        if [[ -f "${unit_dir}/${tun_unit}" ]]; then
+            local parsed _s _m ex_port=""
+            if parsed=$(swank_parse_tunnel_unit "${unit_dir}/${tun_unit}"); then
+                read -r _s _m ex_port <<< "$parsed"
+            fi
+            die "Swank tunnel already exists for ${site}/${model} (${tun_unit}${ex_port:+, port ${ex_port}}). Stop it first with: $SCRIPT_NAME swank stop ${site} ${model}"
+        fi
+    fi
+
+    if swank_port_listening_local "$port"; then
+        die "Local port ${port} is already in use on $(local_site). Pass a different port: $SCRIPT_NAME swank start ${site} ${model} <port>"
+    fi
+    if (( SWANK_HOPS == 2 )); then
+        if swank_port_listening_remote "$site" "$port"; then
+            die "Remote port ${port} is already in use on ${site}. Pass a different port: $SCRIPT_NAME swank start ${site} ${model} <port>"
+        fi
+    fi
+
+    swank_preflight "$SWANK_HOPS" "$site" "$model"
+
+    local kubectl_bin content
+    kubectl_bin=$(swank_kubectl_path "$SWANK_HOPS" "$site")
+
+    if (( SWANK_HOPS == 1 )); then
+        content=$(swank_render_forward_unit "$model" "$port" "$kubectl_bin" "${KUBECONFIG:-}")
+        swank_write_unit 1 "$site" "$fwd_unit" "$content" \
+            || die "Failed to write local unit ${fwd_unit}."
+        swank_user_systemctl 1 "$site" daemon-reload \
+            || die "Failed to reload local systemd user daemon after writing ${fwd_unit}. Clean up with: $SCRIPT_NAME swank stop ${site} ${model}"
+        swank_user_systemctl 1 "$site" start "$fwd_unit" \
+            || die "Failed to start ${fwd_unit}. Check: journalctl --user -u ${fwd_unit} -n 20. Clean up with: $SCRIPT_NAME swank stop ${site} ${model}"
+        swank_user_systemctl 1 "$site" is-active --quiet "$fwd_unit" \
+            || die "Unit ${fwd_unit} is not active after start. Check: journalctl --user -u ${fwd_unit} -n 20. Clean up with: $SCRIPT_NAME swank stop ${site} ${model}"
+    else
+        local remote_kubeconfig cleanup_remote ssh_bin tun_content
+        remote_kubeconfig=$(ssh "$site" 'printf "%s" "${KUBECONFIG:-}"' 2>/dev/null || true)
+        cleanup_remote="ssh ${site} \"systemctl --user stop ${fwd_unit} && rm -f ~/.config/systemd/user/${fwd_unit} && systemctl --user daemon-reload\""
+        content=$(swank_render_forward_unit "$model" "$port" "$kubectl_bin" "$remote_kubeconfig")
+        swank_write_unit 2 "$site" "$fwd_unit" "$content" \
+            || die "Failed to write remote unit ${fwd_unit} on ${site}."
+        swank_user_systemctl 2 "$site" daemon-reload \
+            || die "Failed to reload systemd user daemon on ${site} after writing ${fwd_unit}. Clean up with: ${cleanup_remote}"
+        swank_user_systemctl 2 "$site" start "$fwd_unit" \
+            || die "Failed to start remote unit ${fwd_unit} on ${site}. Check: ssh ${site} \"journalctl --user -u ${fwd_unit} -n 20\". Clean up with: ${cleanup_remote}"
+        swank_user_systemctl 2 "$site" is-active --quiet "$fwd_unit" \
+            || die "Remote unit ${fwd_unit} on ${site} is not active after start. Check: ssh ${site} \"journalctl --user -u ${fwd_unit} -n 20\". Clean up with: ${cleanup_remote}"
+
+        ssh_bin=$(command -v ssh 2>/dev/null || echo ssh)
+        tun_content=$(swank_render_tunnel_unit "$site" "$model" "$port" "$ssh_bin")
+        swank_write_unit 1 "$site" "$tun_unit" "$tun_content" \
+            || die "Failed to write local tunnel unit ${tun_unit} (remote ${fwd_unit} is running on ${site}). Clean up remote with: ${cleanup_remote}"
+        swank_user_systemctl 1 "$site" daemon-reload \
+            || die "Failed to reload local systemd user daemon (both ${tun_unit} and remote ${fwd_unit} exist). Clean up with: $SCRIPT_NAME swank stop ${site} ${model}"
+        swank_user_systemctl 1 "$site" start "$tun_unit" \
+            || die "Failed to start local tunnel unit ${tun_unit} (remote ${fwd_unit} is running on ${site}). Check: journalctl --user -u ${tun_unit} -n 20. Clean up with: $SCRIPT_NAME swank stop ${site} ${model}"
+        swank_user_systemctl 1 "$site" is-active --quiet "$tun_unit" \
+            || die "Local tunnel unit ${tun_unit} is not active after start (remote ${fwd_unit} is running on ${site}). Check: journalctl --user -u ${tun_unit} -n 20. Clean up with: $SCRIPT_NAME swank stop ${site} ${model}"
+    fi
+
+    echo "M-x slime-connect RET 127.0.0.1 RET ${port}"
+}
+
+function swank_stop {
+    local site="$1" model="$2"
+    swank_refuse_on_production_site
+    valid_model_operand "$model"
+    swank_resolve_site "$site"
+
+    local unit_dir="$HOME/.config/systemd/user"
+
+    if (( SWANK_HOPS == 1 )); then
+        local existing fwd_unit port
+        existing=$(swank_find_local_forward "$model") \
+            || die "no tunnel for ${site}/${model}"
+        read -r fwd_unit port <<< "$existing"
+        swank_user_systemctl 1 "$site" stop "$fwd_unit" || true
+        rm -f "${unit_dir}/${fwd_unit}"
+        swank_user_systemctl 1 "$site" daemon-reload
+        echo "Stopped swank tunnel for ${site}/${model} (port ${port})."
+    else
+        local tun_unit="dataui-swank-tunnel-${site}-${model}.service"
+        local tun_path="${unit_dir}/${tun_unit}"
+        if [[ -f "$tun_path" ]]; then
+            local parsed _s _m port fwd_unit
+            parsed=$(swank_parse_tunnel_unit "$tun_path") \
+                || die "Could not parse local tunnel unit ${tun_unit}."
+            read -r _s _m port <<< "$parsed"
+            fwd_unit="dataui-swank-forward-${model}-${port}.service"
+            swank_user_systemctl 1 "$site" stop "$tun_unit" || true
+            rm -f "$tun_path"
+            swank_user_systemctl 1 "$site" daemon-reload
+            swank_user_systemctl 2 "$site" stop "$fwd_unit" || true
+            ssh "$site" "rm -f ~/.config/systemd/user/${fwd_unit}"
+            swank_user_systemctl 2 "$site" daemon-reload
+            echo "Stopped swank tunnel for ${site}/${model} (port ${port})."
+        else
+            local remote_lines line runit parsed rm_m rm_p
+            local -a matches=()
+            remote_lines=$(ssh "$site" 'systemctl --user list-units --all "dataui-swank-forward-*" --no-legend' 2>/dev/null || true)
+            while IFS= read -r line; do
+                [[ -n "$line" ]] || continue
+                runit=$(awk '{print $1}' <<< "$line")
+                parsed=$(swank_parse_forward_unit "$runit") || continue
+                read -r rm_m rm_p <<< "$parsed"
+                if [[ "$rm_m" == "$model" ]]; then
+                    matches+=("$runit")
+                fi
+            done <<< "$remote_lines"
+            if (( ${#matches[@]} > 0 )); then
+                local u cmds=""
+                for u in "${matches[@]}"; do
+                    cmds+="  ssh ${site} \"systemctl --user stop ${u} && rm -f ~/.config/systemd/user/${u} && systemctl --user daemon-reload\""$'\n'
+                done
+                die "No local tunnel unit for ${site}/${model} on this workstation, but remote forward unit(s) exist on ${site}: ${matches[*]}. Refusing to remove remote units without a local tunnel unit (they may belong to another workstation). If you know it is an orphan, clean up with:"$'\n'"${cmds}"
+            fi
+            die "no tunnel for ${site}/${model}"
+        fi
+    fi
+}
+
+function swank_list {
+    swank_refuse_on_production_site
+    local unit_dir="$HOME/.config/systemd/user"
+    local this_site
+    this_site=$(local_site)
+
+    local -a one_hop_rows=()
+    local -a two_hop_tunnels=()
+    local -A remote_sites=()
+    local -A remote_state=()
+    local -A remote_paired=()
+
+    local f base parsed m p s lstate
+    for f in "$unit_dir"/dataui-swank-forward-*.service; do
+        [[ -f "$f" ]] || continue
+        base=$(basename "$f")
+        parsed=$(swank_parse_forward_unit "$base") || continue
+        read -r m p <<< "$parsed"
+        lstate=$(systemctl --user is-active "$base" 2>/dev/null || true)
+        [[ -n "$lstate" ]] || lstate="unknown"
+        one_hop_rows+=("${this_site}|${m}|${p}|${lstate}|—")
+    done
+
+    for f in "$unit_dir"/dataui-swank-tunnel-*.service; do
+        [[ -f "$f" ]] || continue
+        base=$(basename "$f")
+        parsed=$(swank_parse_tunnel_unit "$f") || continue
+        read -r s m p <<< "$parsed"
+        lstate=$(systemctl --user is-active "$base" 2>/dev/null || true)
+        [[ -n "$lstate" ]] || lstate="unknown"
+        two_hop_tunnels+=("${s}|${m}|${p}|${lstate}")
+        remote_sites["$s"]=1
+    done
+
+    local rsite remote_lines line runit ractive
+    for rsite in "${!remote_sites[@]}"; do
+        remote_lines=$(ssh "$rsite" 'systemctl --user list-units --all "dataui-swank-forward-*" --no-legend' 2>/dev/null || true)
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            read -r runit _ ractive _ <<< "$line"
+            parsed=$(swank_parse_forward_unit "$runit") || continue
+            read -r m p <<< "$parsed"
+            remote_state["${rsite}|${m}|${p}"]="${ractive:-unknown}"
+        done <<< "$remote_lines"
+    done
+
+    local -a all_rows=()
+    local row
+    for row in "${one_hop_rows[@]}"; do
+        all_rows+=("$row")
+    done
+    for row in "${two_hop_tunnels[@]}"; do
+        IFS='|' read -r s m p lstate <<< "$row"
+        local key="${s}|${m}|${p}"
+        local rstate="${remote_state[$key]:-absent}"
+        remote_paired["$key"]=1
+        all_rows+=("${s}|${m}|${p}|${lstate}|${rstate}")
+    done
+    local key
+    for key in "${!remote_state[@]}"; do
+        [[ -n "${remote_paired[$key]:-}" ]] && continue
+        IFS='|' read -r s m p <<< "$key"
+        all_rows+=("${s}|${m}|${p}|absent|${remote_state[$key]}")
+    done
+
+    if (( ${#all_rows[@]} == 0 )); then
+        echo "No swank tunnels."
+        return 0
+    fi
+
+    printf '%-14s %-20s %-6s %-10s %s\n' "SITE" "MODEL" "PORT" "LOCAL" "REMOTE"
+    for row in "${all_rows[@]}"; do
+        IFS='|' read -r s m p lstate rstate <<< "$row"
+        printf '%-14s %-20s %-6s %-10s %s\n' "$s" "$m" "$p" "$lstate" "$rstate"
+    done
+}
+
 function production_only_refuses {
     # True (returns 0) for exactly the argv shapes a SITE_PRODUCTION_ONLY
     # host must refuse at the public boundary — the staging-routable
@@ -8385,6 +8798,36 @@ case "$ACTION" in
         ;;
     traffic)
         traffic
+        ;;
+    swank)
+        cd "$(canonical_checkout_root)" 2>/dev/null || true
+        swank_refuse_on_production_site
+        sub="${2:-}"
+        case "$sub" in
+            start)
+                [[ -n "${3:-}" && -n "${4:-}" ]] \
+                    || die "swank start needs a production site and a model: '$SCRIPT_NAME swank start <production-site> <model> [<local-port>]'."
+                [[ -z "${6:-}" ]] \
+                    || die "swank start takes at most three arguments (production-site, model, optional local-port)."
+                swank_start "$3" "$4" "${5:-4005}"
+                ;;
+            stop)
+                [[ -n "${3:-}" && -n "${4:-}" ]] \
+                    || die "swank stop needs a production site and a model: '$SCRIPT_NAME swank stop <production-site> <model>'."
+                [[ -z "${5:-}" ]] \
+                    || die "swank stop takes exactly two arguments (production-site, model)."
+                swank_stop "$3" "$4"
+                ;;
+            list)
+                [[ -z "${3:-}" ]] \
+                    || die "swank list takes no arguments."
+                swank_list
+                ;;
+            *)
+                usage >&2
+                exit 1
+                ;;
+        esac
         ;;
     snapshot)
         # stg: addresses may have routed here (the staging checkout);

@@ -973,6 +973,18 @@ a normal field and unaffected."
                          :path path
                          :table table
                          :not-null (getf field-def :not-null)
+                         ;; :identity rides the leading plist
+                         ;; unconditionally, like :not-null: a
+                         ;; registered JSON boolean, so every field
+                         ;; entry of every form answers it — true
+                         ;; where the field declares :identity t,
+                         ;; false elsewhere, never [] (the nil
+                         ;; trap). The frontend's row-naming ladder
+                         ;; (web/src/rowLabel.ts) walks it to pick
+                         ;; the human-meaningful identifier. Not a
+                         ;; *ui-keys* member, so the :ui spread can
+                         ;; never collide with it.
+                         :identity (getf field-def :identity)
                          :sortable (getf field-def :sortable)
                          :searchable (getf field-def :searchable))
                          ;; Two relation keys ride the leading

@@ -1947,11 +1947,11 @@ compiled type-def is in hand.")
 (defparameter *widgets*
   '(:textbox :textarea :code :markdown :stars :checkbox :checkbox-list :select
      :search-select :file :file-path :password-new :password-read
-     :button :hidden :image :image-list :heading)
+     :button :hidden :image :image-list :heading :date-time)
   "Allowed values for the :widget key on a field :ui plist. The
-master gate is membership only — :heading is page-only in v1, and
-that rule lives in compile-field (page fields never reach it; see
-*page-widgets*).")
+master gate is membership only — :heading is page-only in v1 and
+:date-time is timestamp-only, and both rules live in compile-field
+(page fields never reach it; see *page-widgets*).")
 
 (defparameter *ui-keys*
   '(:label :widget :read-only :hide-label :help :precision :options :table
@@ -3706,6 +3706,16 @@ type, the supplying type and the bad key."
               ":widget :markdown is not valid on :target (FK) ~
                fields; field ~s of type ~s."
               ~new-field-key ~type-key)))
+        ;; :widget :date-time edits the shape a :type :timestamp column
+        ;; stores, and nothing else has that shape (the :markdown rule's
+        ;; form). Injected timestamps pass once their override declares
+        ;; the widget (valid-default-field-override).
+        (when (eq widget :date-time)
+          (unless (eq field-type :timestamp)
+            (report-e "compile-field"
+              ":widget :date-time is only valid on :type :timestamp ~
+               fields; field ~s of type ~s has :type ~s."
+              ~new-field-key ~type-key ~field-type)))
         ;; :filter-with is kind-dispatched here. :boolean requires :type
         ;; :boolean and :column t; :reference requires :target and rejects
         ;; :join-table (M2M chip filtering is automatic).  The value rule itself
@@ -6656,7 +6666,7 @@ reshapes the injection's contract and is a compile error.
 :sortable nil is rejected outright (add-to-plist merges with
 (or new old), so nil cannot beat the injected t; the :false
 spelling arrives with Model value vocabulary). :ui must carry
-:read-only t and :widget :textbox (or omit :widget — finalize-ui
+:read-only t and :widget :textbox or :date-time (or omit :widget — finalize-ui
 fills it): the field is :base-field and never writable, so an
 editable widget would submit a value the write path drops.
 An explicit :widget nil is rejected like any other widget
@@ -6695,10 +6705,10 @@ it as omission). Signals report-e."
     ;; as "omitted" (finalize-ui would fill :textbox silently).
     (when (member :widget (u:plist-keys ui))
       (let ((widget (getf ui :widget)))
-        (unless (eq widget :textbox)
+        (unless (member widget '(:textbox :date-time))
           (report-e "valid-default-field-override"
             ":widget on injected timestamp ~s of type ~s must be ~
-             :textbox or omitted; got ~s."
+             :textbox, :date-time, or omitted; got ~s."
             ~field-key ~type-key ~widget))))
     (unless (eq (getf ui :read-only) t)
       (report-e "valid-default-field-override"

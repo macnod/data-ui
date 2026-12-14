@@ -305,6 +305,30 @@ Shows HAProxy's per-IP rate-limit counters (concurrent connections, connection r
 
     scripts/data-ui traffic
 
+#### `swank`
+
+Manages Swank tunnels from a workstation to production deploys so `M-x slime-connect` reaches a live deployed image on either production site (see [deployment.md](deployment.md#connecting-a-repl-to-the-live-app)).
+
+Subcommands:
+
+- `start <production-site> <model> [<local-port>]` — Start a Swank tunnel to `<model>` on `<production-site>` (default local port `4005`) and print the `M-x slime-connect` line
+- `stop <production-site> <model>` — Stop and remove the tunnel unit(s) for `<production-site>` + `<model>` (port is read from this workstation's local unit)
+- `list` — List active and inactive Swank tunnel units with both local and remote states
+
+Behavior and rules:
+
+- **Workstation-only:** refuses on production-only hosts (`SITE_PRODUCTION_ONLY`, e.g. `prod-2`). Everything is ssh-push from the workstation; sites hold only the transient systemd user units.
+- **One-hop vs two-hop:** when `<production-site>` equals this host's `local_site`, creates a single local systemd user unit (`dataui-swank-forward-<model>-<port>.service`) running `kubectl port-forward`. Otherwise creates a remote `kubectl port-forward` user unit on `<production-site>` plus a local ssh tunnel unit (`dataui-swank-tunnel-<site>-<model>.service`). Two-hop requires a working `ssh` Host alias matching `<production-site>`.
+- **Started, not enabled:** units live in `~/.config/systemd/user/`, use `Restart=on-failure`, and are started rather than enabled so they survive terminal disconnects but do not resurrect after reboot. Units are the only state.
+- **Pre-flight and refusals:** refuses on duplicate local tunnels for the same `<site>` + `<model>`, on local or remote live-listener port collisions (`ss -ltn`), on a missing deployment, or when the deployment lacks `SWANK_PORT` (`:repl nil`). On two-hop `stop`, if no local tunnel unit exists on this workstation, never removes a remote forward unit (it may belong to another workstation) — instead names any matching remote units and prints the explicit cleanup command.
+
+**Examples:**
+
+    scripts/data-ui swank start evo-x2 scenebook
+    scripts/data-ui swank start prod-2 backlog 4006
+    scripts/data-ui swank list
+    scripts/data-ui swank stop prod-2 backlog
+
 #### `snapshot`
 
 Saves or restores a snapshot between explicit environments. A snapshot is a portable artifact in one shared pool — not "a profile's memory" — aimed wherever the command says.

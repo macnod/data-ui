@@ -579,7 +579,7 @@ Under `:fields`, each entry is `field-key` → plist (except joiner `:reference`
 | `:default` | Default value. Booleans: `:true`/`:false`. Timestamps: `:now`. UUID: `:generate-uuid` |
 | `:not-null` | DDL `NOT NULL`. Optional on `:target` fields (see [Foreign keys](#foreign-keys-target)) |
 | `:unique` | DDL `UNIQUE` |
-| `:identity` | Natural-key participant. See [Identity fields](#identity-fields) |
+| `:identity` | Natural-key participant; rides the wire as a per-field `identity` boolean on every form. See [Identity fields](#identity-fields) |
 | `:compose` | Format string for server-side field composition. See [`:compose`](#compose) |
 | `:required` | Legacy: if truthy, compiler prepends `#'v-required`. Prefer `:validations (:required)` |
 | `:validations` | list of validation hook forms |
@@ -608,7 +608,7 @@ Under `:fields`, each entry is `field-key` → plist (except joiner `:reference`
 | `:integer` | `:number` | `integer` | |
 | `:boolean` | `:boolean` | `boolean` | values `:true` / `:false` |
 | `:uuid` | `:text` | `uuid` | |
-| `:timestamp` | `:text` | `timestamp` | |
+| `:timestamp` | `:text` | `timestamp` | zone-naive `YYYY-MM-DDTHH:MM:SS`; seconds required on write; the form widget is `:widget :date-time` |
 | `:list` | `:list` | _(none)_ | virtual M2M list via `:join-table` |
 | `:file` | `:text` | _(none)_ | upload token flow; excluded from list-form |
 | `:button` | `:button` | _(none)_ | control only; requires `:action` |
@@ -676,7 +676,7 @@ The `:ui` plist is passed through to the frontend **verbatim** (plus a few keys 
 | Subkey | Values / meaning |
 |--------|------------------|
 | `:label` | display label string (auto-generated from field key if omitted) |
-| `:widget` | `:textbox` \| `:textarea` \| `:code` \| `:markdown` \| `:stars` \| `:select` \| `:search-select` \| `:file` \| `:file-path` \| `:checkbox` \| `:checkbox-list` \| `:password-new` \| `:password-read` \| `:hidden` \| `:button` \| `:image` \| `:image-list` \| `:heading` |
+| `:widget` | `:textbox` \| `:textarea` \| `:code` \| `:markdown` \| `:stars` \| `:select` \| `:search-select` \| `:file` \| `:file-path` \| `:checkbox` \| `:checkbox-list` \| `:password-new` \| `:password-read` \| `:hidden` \| `:button` \| `:image` \| `:image-list` \| `:heading` \| `:date-time` |
 | `:read-only` | boolean (`t` / `nil`); renders display variant instead of editor |
 | `:hide-label` | boolean (`t` / `nil`, default shown); suppresses the field label on Add, Edit, and View forms when the value is self-evident (a blog body needs no "Body" heading). Legal on any widget. List column headers always show the label. Wire form `"hide-label": true` (an explicit `nil` serializes `false`, not `[]`) |
 | `:help` | non-blank string of markdown; help text rendered beside the field label on Add / Edit / View forms via a click-to-toggle "?" button (collapsed by default; inline code for option names, bullets for choices; Esc and click-outside close the panel). Compile error together with `:hide-label t` — the icon anchors to the label. Legal on every widget, including inert cases: `:widget :hidden` fields never reach the wire and help on a rollup field never renders (rollups have no add/update form and list headers ignore it) — both are legal, documented, not rejected. List column headers ignore `:help` (the list-form payload still carries it, verbatim passthrough). Wire form `"help": "<markdown>"` |
@@ -704,6 +704,7 @@ Widget semantics:
 - `:search-select`: searchable single-select picker for `:target` fields — the single-select twin of `:checkbox-list`'s search, with the same selected-above / search / unselected-below anatomy; radios (mutually exclusive options, the selected section capped at one row) in place of checkboxes. Opt-in for large target tables (`:select` stays the default rendering). Client-side filter over the same `allowed-values` palette `:select` consumes (v1; server-side palettes are post-MVP). The current selection always renders in full above the list as a checked option row (even when absent from the palette); search box at ≥10 options; scroll box capped at 100 rendered rows with a "N more — type to narrow" hint. Picking an option below moves it to the top row and drops the old selection back into the list. Clicking the checked option (or its ✕) clears the value **only when the field is nullable**: `fe-fields` emits `:not-null` as a JSON boolean, and clearing submits JSON `null`, which arrives as Lisp `nil` and writes SQL NULL (`resolve-reference-id`). Required (`:not-null t`) targets get no clear path at all, same as today's `<select>`. Requires `:target` (compile error otherwise); static `:options` is **not** legal here (the `:options` + `:search-select` combination signals in `valid-options-value` — static lists stay `:select`).
 - `:file`: multipart file picker on an fs-backed leaf type (`POST /api/upload` → `file-token` → `POST /api/insert`), paired with the type's `:path t` field (`:widget :image` for image types, `:widget :file-path` for generic file types). Picking a file prefills the paired `:path t` field's editable filename box with the file's basename and, when that field uses `:widget :image`, drives its live local thumbnail preview before upload
 - `:file-path`: folder select + editable filename for the `:path t` field of a generic (non-image) fs-backed leaf type such as `models/file-server.lisp` (for image types, put `:widget :image` directly on the `:path t` field instead; see [Types that take uploads](#tree-and-filesystem-backed-types)). Splits the stored path at the last `/` (folder = everything up to and including it, filename = the remainder), joins them back on every change, and submits the same one-string value a `:textbox` submits — the API is unchanged. Folder options come from `/api/list` on the `:directory-type` type (default `/`, always offered); the filename is prefilled from the basename of the sibling `:widget :file` field's picked file and stays editable. Requires `:ui (:widget :file-path :directory-type <type>)`; see `:directory-type` above
+- `:date-time`: date-time picker for a `:type :timestamp` field — legal only there (compile error otherwise). A trigger shows the stored value; clicking it opens a panel with the native `<input type="datetime-local" step="1">` over an **OK** / **Cancel** footer. The input edits a draft: **OK** applies it and Enter in the input is OK; **Cancel** (or Escape) drops it; any other close — a click outside the panel, the trigger again — keeps a finished pick but never clears, so a pick is not lost by going straight to the form's Submit. Emptying the input and pressing OK is the one way to clear the field, which on Edit submits `null` (clear-to-NULL on a nullable field; a `:not-null` timestamp is rejected server-side). Zone-naive: the picked wall-clock time is stored verbatim as `YYYY-MM-DDTHH:MM:SS` and the stored value is what the picker shows again; no conversion to or from browser-local time, exactly as if the same string were typed into a `:textbox`. The native control's own value omits zero seconds, so the frontend pads `:00` before submitting — the backend requires seconds and rejects a minute-only value. Add and Edit forms, main form and region panels alike. Read-only fields, View mode, and list cells show the raw wire string, as `:textbox` does
 - `:password-new`: masked input + confirmation box for creating / replacing a stored secret; on edit forms an untouched (blank) value means "keep current password"; `autoComplete="new-password"`
 - `:password-read`: single masked box for typing an *existing* secret that is not stored by this form (e.g. settings Current Password); no confirmation, no placeholder, `autoComplete="current-password"`
 - `:button`: action button (update form only)
@@ -759,7 +760,7 @@ Notes:
 
 ### Identity fields
 
-`:identity t` marks natural-key participants. Behavior depends on **how the type is used**:
+`:identity t` marks natural-key participants. It also rides the wire: every form field entry the API serves (list-form, add-form, update-form, view-form) carries `identity` — `true` on declared identity fields, `false` on every other field — and the frontend uses it as its first rung when naming a row (delete confirmations, failure banners); see `docs/rest.md` → `GET /api/list`. Backend behavior depends on **how the type is used**:
 
 | Use | Multiple `:identity t` fields? | Mechanism |
 |-----|--------------------------------|-----------|
@@ -924,7 +925,7 @@ Wire: the spec rides `be-rec`'s `:view-form` payload beside `:fields` (never `re
 
 The string pair — never a sort plist, which would serialize as `{"field":"dir"}` (the `json-sort-echo` trap) — is what 03's region fetch builds its `fk-eq` tuple and request sort from. The compiled def keeps the author spec verbatim (omitted `:sort` stays omitted); normalization happens at attach time only. Between 02 and 03 the key is inert by design: nothing consumes it until the region renderer lands.
 
-Panel widgets: the region's Add/Reply panel renders every widget `fe-fields` can emit on an add-form with the main Add form's markup and semantics — `select`, `search-select`, `checkbox`, `checkbox-list`, `code`, `file` + `file-path` or `:path t` `:image` (the two-phase upload: `POST /api/upload` for a `file-token`, then `POST /api/insert` carrying it, with a live local preview on `:image`), `password-new` with its confirm box, `password-read`, beside the original `hidden`, read-only, `markdown` / `textarea`, `stars`, and `textbox`. That is the panel's **widget** alphabet — a different alphabet from the region **spec** alphabet above (`:type` / `:via` / `:sort`), which it does not change.
+Panel widgets: the region's Add/Reply panel renders every widget `fe-fields` can emit on an add-form with the main Add form's markup and semantics — `select`, `search-select`, `checkbox`, `checkbox-list`, `code`, `file` + `file-path` or `:path t` `:image` (the two-phase upload: `POST /api/upload` for a `file-token`, then `POST /api/insert` carrying it, with a live local preview on `:image`), `password-new` with its confirm box, `password-read`, beside the original `hidden`, read-only, `markdown` / `textarea`, `stars`, `date-time`, and `textbox`. That is the panel's **widget** alphabet — a different alphabet from the region **spec** alphabet above (`:type` / `:via` / `:sort`), which it does not change.
 
 ---
 
@@ -1448,7 +1449,7 @@ A field never reaches the wire without a `:ui` widget, so naming `:created-at` i
 :created-at (:ui (:label "Posted" :widget :textbox :read-only t))
 ```
 
-The author plist merges over the injected def (author keys win). Legal keys are exactly `:ui` and `:sortable`; anything structural (`:type`, `:default`, `:not-null`, `:update`, `:source`, …) is a compile error — the injection's contract cannot be reshaped. `:ui` is required, must carry `:read-only t` (the field is never writable; an editable widget would drop the edit on save), and `:widget` must be `:textbox` or omitted (a hidden field never reaches the wire; the date-time picker is a future item). A redeclaration without `:ui` is a compile error. `:sortable` need not be declared (the injected default is `t`); a `:sortable t` restated *inside an otherwise valid override* is a legal no-op, but an explicit `:sortable nil` is a compile error until "Model value vocabulary" lands the `:false` spelling. Duplicate redeclarations of the same injected key signal a compile error (no silent first-wins). Base-type `:fields` overlays remain `:type-roles`-only — presenting `:users`' timestamps is a separate question.
+The author plist merges over the injected def (author keys win). Legal keys are exactly `:ui` and `:sortable`; anything structural (`:type`, `:default`, `:not-null`, `:update`, `:source`, …) is a compile error — the injection's contract cannot be reshaped. `:ui` is required, must carry `:read-only t` (the field is never writable; an editable widget would drop the edit on save), and `:widget` must be `:textbox`, `:date-time`, or omitted (a hidden field never reaches the wire; `:date-time` renders the same raw string as `:textbox` there until a read-only presentation exists for it). A redeclaration without `:ui` is a compile error. `:sortable` need not be declared (the injected default is `t`); a `:sortable t` restated *inside an otherwise valid override* is a legal no-op, but an explicit `:sortable nil` is a compile error until "Model value vocabulary" lands the `:false` spelling. Duplicate redeclarations of the same injected key signal a compile error (no silent first-wins). Base-type `:fields` overlays remain `:type-roles`-only — presenting `:users`' timestamps is a separate question.
 
 ### Roles field
 
@@ -1686,6 +1687,84 @@ One click closes the record (close fields written to the old row, which becomes 
 ```
 
 The directory type this leaf hangs from should carry `"public"` in `:type-roles` in the general case, so root `/` is born public and a private folder is a child that unchecked it. Omit `"public"` only when that type's root itself must stay private. See [Tree and filesystem-backed types](#tree-and-filesystem-backed-types).
+
+### 4b. Directories + an fs-backed file type — the standard logo and attachments shape (backlog)
+
+Most models that want a site logo or record attachments share one three-type shape: a `:directories` tree (put `:category :system` on it to keep folders behind Admin), an fs-backed leaf (`:files`, on the Home strip for user attachments or `:category :system` when used solely for a logo), and either a joiner (`:item-files`, many-to-many so one upload can sit on any number of parent records with one caption and description) or a direct `:target` FK on the leaf (one-to-many, as in `models/books.lisp`). Putting `:widget :image :directory-type :directories` (with optional `:caption :caption`) directly on the leaf's `:path t` `:name` field handles both images and non-images (PDFs, logs, code files render as file tiles) with no `:column nil` mirror field — see [Types that take uploads](#tree-and-filesystem-backed-types).
+
+```lisp
+:directories
+(:table t :create :auto :update :auto :delete :auto :display t
+  :category :system
+  :tree t :is-leaf nil :parent-type :directories :fs-backed t
+  :type-roles ("backlog-agents" "contributors")
+  :default-sort (:name :asc)
+  :views (:main (:tables (:directories)))
+  :fields
+  (:name
+    (:type :text :identity t :path t :searchable t :sortable t
+      :ui (:label "Directory" :widget :textbox)
+      :validations (:required)
+      :source (:view :main :column :name :agg :first)
+      :column t :not-null t :unique t))
+  :list-form (:fields t) :update-form (:fields t)
+  :view-form (:fields t) :add-form (:fields t))
+
+:files
+(:table t :create :auto :update :auto :delete :auto :display t
+  :tree t :is-leaf t :parent-type :directories :fs-backed t
+  :type-roles ("backlog-agents" "contributors")
+  :default-sort (:name :asc)
+  :views (:main (:tables (:files :item-files :items)))
+  :fields
+  (:file
+    (:type :file
+      :ui (:label "Select File" :widget :file)
+      :validations (:required))
+   :name
+    (:type :text :identity t :path t :sortable t :searchable t
+      :ui (:label "File" :widget :image
+           :directory-type :directories
+           :caption :caption)
+      :validations (:required)
+      :source (:view :main :column :name :agg :first)
+      :column t :not-null t :unique t)
+   :caption
+    (:type :text :sortable t :searchable t
+      :ui (:label "Caption" :widget :textbox)
+      :source (:view :main :column :caption :agg :first)
+      :column t)
+   :description
+    (:type :text
+      :ui (:label "Description" :widget :markdown)
+      :source (:view :main :column :description :agg :first)
+      :column t)
+   :items
+    (:type :list :validations (:join-items-exist)
+      :ui (:label "Items" :widget :checkbox-list)
+      :source (:view :main :table :items :column :title :agg :distinct)
+      :source-all (:table :items :column :title :agg :list)
+      :join-table :item-files))
+  :list-form (:fields (:name :caption :items :created-at :updated-at))
+  :update-form (:fields (:file :name :caption :description :items))
+  :view-form (:fields t)
+  :add-form (:fields (:file :name :caption :description :items)))
+
+:item-files
+(:table t :is-joiner t :internal t
+  :fields
+  (:reference (:target :items)
+    :reference (:target :files)))
+```
+
+On the parent type (`:items`), add `:item-files :files` to `:views :main :tables` and declare a read-only `:image-list` field through the same joiner (`:source (:view :main :table :files :column :name :agg :distinct)`, `:ui (:label "Files" :widget :image-list :caption :caption)`, `:join-table :item-files`). Keeping `:items :list-form` explicit omits thumbnails from the table view while `:view-form (:fields t)` and `:update-form (:fields t)` display the gallery with captions.
+
+- **Upload role checks (`valid-file-meta`).** `POST /api/upload` collects every `roles` multipart string part (`upload-requested-roles`, `docs/rest.md` → `POST /api/upload`) and passes that list to `valid-file-meta`, which runs two checks: every requested role must already be on the parent folder (`Can't specify roles that parent doesn't have.`), and every requested role must be held by the uploader (`admin` and `admin:exclusive` excepted). An omitted `roles` part arrives as `(nil)` and fails the parent check rather than inheriting the folder's roles. The subsequent `POST /api/insert` does not re-check the parent folder — it attaches whatever `roles` list its own JSON body carries.
+- **Folders never grant roles.** Putting a file in a public folder does not make the file guest-readable: the Add form pre-ticks only the file type's `:type-roles`, and a file row inserted with no `roles` is private to its creator and `admin`. Every file meant for public pages or a site logo must carry `"public"` on the file row itself.
+- **Creating a guest-capable folder.** A directory insert cannot name a role its parent lacks (`valid-new-directory`, `admin` included), and root `/` is born carrying the directory type's `:type-roles` plus `admin` and `admin:exclusive`. Put `"public"` in `:directories :type-roles` for the general case (root `/` is born public; private folders are children that uncheck `public`). Omit `"public"` only when root itself must stay private (as in `models/backlog.lisp` above): then seed a guest-capable folder such as `/public/` in two steps — insert it plainly with the type's roles, then edit it to add `"public"` (updates apply no parent cap and exempt `public` from the holder check).
+- **What a folder does not protect.** A folder caps byte access, not record metadata. Hydration (`rec`) and the public renderer never filter joined rows by guest read, so an attachment linked to a guest-readable parent record exposes its stored path, file name, and caption on the public page and in guest `/api/item` reads even when the file row lacks `public` — only the byte fetch at `/p/files/<type>/<path>` returns 404. See [Public pages](#public-pages).
+- **Site logo via `:styling`.** The built-in `:styling` `banner` slot's HTML sanitizer accepts only site-absolute `/p/files/<type>/<path>` `<img>` sources, which is why any model wanting a logo needs `:directories` plus an fs-backed leaf type. Upload the logo (png, jpg, jpeg, gif, or webp — SVG is refused) into a guest-capable folder with `"public"` on the file row, then set the `:styling` `banner` row's value to `<img src="/p/files/files/public/logo.png">` (using the type name and stored path).
+- **The `/p/files/` route.** `public-file-route` authorizes the file row as guest at fetch time (a private file and a missing file both answer 404) and serves only whitelisted extensions — png, jpg, jpeg, gif, and webp (as images) plus pdf; svg and html are refused. See [Public pages](#public-pages).
 
 ---
 
