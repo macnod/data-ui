@@ -33,7 +33,7 @@
 ;;
 '(:title "Data UI Backlog"
   :name "backlog"
-  :version "0.4"
+  :version "0.5"
   :domain "backlog.demo.data-ui.com"
   :domain-stg "backlog-stg.demo.data-ui.com"
   ;; WARNING: :repl must be nil in production
@@ -358,8 +358,8 @@
          :source-all (:table :authors :column :name :agg :list)
          :column t)
       :date
-       (:type :text :sortable t
-         :ui (:label "Date" :widget :textbox)
+       (:type :timestamp :sortable t
+         :ui (:label "Date" :widget :date-time)
          :source (:view :main :column :date :agg :first)
          :column t)
       :summary
