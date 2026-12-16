@@ -30,8 +30,8 @@
 #                                  AWS half of the failure ladder)
 #   ssh-allow                      revoke every port-22 CIDR on the SG
 #                                  and authorize the caller's /32
-#   add-app <name> <domain>        widen the role's A-record condition
-#                                  + create the ECR repository
+#   add-app <name> <domain>        grant one model's A record + set up
+#                                  ECR (public/master or models/local/)
 #   retire <instance-id>           un-terminate-protect + terminate
 #                                  (Donnie's word only)
 #
@@ -155,6 +155,25 @@ app_record_names_json() { # the role policy's A-record condition list
     echo "${names%,}"
 }
 
+app_address_statement() {
+    # $1 = JSON array of exact DNS names. The foundation's seed list
+    # and each subsequent single-app grant have the same permissions.
+    cat <<JSON
+    {"Sid": "AppAddressRecordsOnly", "Effect": "Allow",
+     "Action": "route53:ChangeResourceRecordSets",
+     "Resource": "arn:aws:route53:::hostedzone/$ZONE_ID",
+     "Condition": {
+       "ForAllValues:StringEquals": {
+         "route53:ChangeResourceRecordSetsNormalizedRecordNames": $1,
+         "route53:ChangeResourceRecordSetsRecordTypes": ["A"],
+         "route53:ChangeResourceRecordSetsActions": ["UPSERT", "DELETE"]},
+       "Null": {
+         "route53:ChangeResourceRecordSetsNormalizedRecordNames": "false",
+         "route53:ChangeResourceRecordSetsRecordTypes": "false",
+         "route53:ChangeResourceRecordSetsActions": "false"}}}
+JSON
+}
+
 write_role_policy() {
     local RECORD_NAMES
     RECORD_NAMES=$(app_record_names_json)
@@ -195,14 +214,7 @@ write_role_policy() {
          ["_acme-challenge.demo.data-ui.com"],
        "route53:ChangeResourceRecordSetsRecordTypes": ["TXT"],
        "route53:ChangeResourceRecordSetsActions": ["UPSERT", "DELETE"]}}},
-    {"Sid": "AppAddressRecordsOnly", "Effect": "Allow",
-     "Action": "route53:ChangeResourceRecordSets",
-     "Resource": "arn:aws:route53:::hostedzone/$ZONE_ID",
-     "Condition": {"ForAllValues:StringEquals": {
-       "route53:ChangeResourceRecordSetsNormalizedRecordNames":
-         [$RECORD_NAMES],
-       "route53:ChangeResourceRecordSetsRecordTypes": ["A"],
-       "route53:ChangeResourceRecordSetsActions": ["UPSERT", "DELETE"]}}},
+$(app_address_statement "[$RECORD_NAMES]"),
     {"Sid": "OwnAddress", "Effect": "Allow",
      "Action": "ec2:DescribeAddresses", "Resource": "*"}
   ]
@@ -888,23 +900,55 @@ cmd_ssh_allow() {
     echo "ssh now allowed from ${MY} only."
 }
 
+add_app_domain() {
+    local app="$1" root file declared
+    if [[ -f "$REPO/models/$app.lisp" ]]; then
+        model_domain_of "$app"
+        return
+    fi
+
+    # Read private models in the operator's checkout with deploy's
+    # top-level field reader. A local top-level file would shadow the
+    # private one there, but is absent from the public deploy source.
+    root=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
+    file="models/local/$app.lisp"
+    [[ -f "$root/$file" && ! -L "$root/$file" ]] \
+        || die "No models/$app.lisp on public/master or regular $file here."
+    [[ ! -e "$root/models/$app.lisp" ]] \
+        || die "Unpublished models/$app.lisp shadows $file."
+    declared=$("$root/scripts/data-ui" field "$app" name) \
+        || die "Cannot read :name from $file."
+    [[ "$declared" == "$app" ]] \
+        || die "$file says :name $declared, not $app."
+    "$root/scripts/data-ui" field "$app" domain
+}
+
 cmd_add_app() {
-    local app="$1" domain="$2"
+    local app="$1" domain="$2" model_domain names
     [ -n "$app" ] && [ -n "$domain" ] || die "usage: add-app <name> <domain>."
+    [[ "$app" =~ ^[a-z][-a-z0-9]*$ &&
+        "$app" != profile && "$app" != profile-* ]] \
+        || die "Invalid model name '$app'."
     clone_repo >/dev/null
-    # The <domain> argument is a cross-check, never the source: the
-    # model's :domain is authoritative (the argument catches typos).
-    local model_domain
-    model_domain=$(model_domain_of "$app")
-    [ -n "$model_domain" ] \
-        || die "models/${app}.lisp has no :domain — is ${app} canonical in public/master?"
-    [ "$model_domain" = "$domain" ] \
-        || die "models/${app}.lisp says :domain ${model_domain}, not ${domain}."
-    APPS="$(echo "$APPS $app" | tr ' ' '\n' | awk 'NF' | sort -u | tr '\n' ' ')"
-    write_role_policy
-    aws iam put-role-policy --role-name "$NAME" --policy-name site \
-        --policy-document "file://$WORK/role-policy.json" \
-        || die "re-putting the role policy failed."
+    # The argument is a cross-check, never the source of an IAM grant.
+    model_domain=$(add_app_domain "$app")
+    [[ -n "$model_domain" && "$model_domain" != NIL ]] \
+        || die "Model $app has no :domain."
+    [[ "$model_domain" == "$domain" ]] \
+        || die "Model $app says :domain $model_domain, not $domain."
+    local label='[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?'
+    [[ "$domain" =~ ^${label}\.demo\.data-ui\.com$ ]] \
+        || die "Expected one host under demo.data-ui.com, got '$domain'."
+
+    # Rebuilding 'site' from APPS would drop earlier additions. Each app
+    # owns one inline policy; a retry replaces only that app's grant.
+    names=$(jq -cn --arg name "$model_domain" '[$name]')
+    app_address_statement "$names" |
+        jq -e '{Version: "2012-10-17", Statement: [.]}' \
+        > "$WORK/app-policy.json"
+    aws iam put-role-policy --role-name "$NAME" --policy-name "cutover-$app" \
+        --policy-document "file://$WORK/app-policy.json" \
+        || die "Failed to grant A-record access for $domain."
     if ! aws ecr describe-repositories --repository-names "data-ui/$app" >/dev/null 2>&1; then
         aws ecr create-repository --repository-name "data-ui/$app" \
             --image-tag-mutability MUTABLE \
@@ -916,7 +960,7 @@ cmd_add_app() {
     aws ecr put-lifecycle-policy --repository-name "data-ui/$app" \
         --lifecycle-policy-text "file://$WORK/ecr-lifecycle.json" \
         || die "put-lifecycle-policy failed."
-    echo "added ${app} (${domain}): role policy widened, ECR repository ready."
+    echo "added $app ($domain): DNS grant cutover-$app, ECR repository ready."
 }
 
 cmd_retire() {

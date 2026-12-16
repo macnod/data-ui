@@ -9,6 +9,7 @@ This document explains everything about how Data UI deployment works: the big pi
 - [The Big Picture](#the-big-picture)
 - [Source Environments: Four Checkouts](#source-environments-four-checkouts)
 - [Quick Start](#quick-start)
+  - [Deploying to `prod-2`](#deploying-to-prod-2)
 - [From Scratch to Production: End-to-End Walkthrough](#from-scratch-to-production-end-to-end-walkthrough)
 - [What `deploy` Actually Does, Step by Step](#what-deploy-actually-does-step-by-step)
 - [Selection, Locks, and Rollback](#selection-locks-and-rollback)
@@ -62,7 +63,7 @@ Neither deployment clone lives beneath `~/common-lisp` (ASDF's default source-re
 
 ## Quick Start
 
-On the deploy host (or any machine with ssh access to it; see [Deploying From Another Machine](#deploying-from-another-machine)):
+For the default site (`evo-x2`), run this on the deploy host or [any machine with SSH access to it](#deploying-from-another-machine):
 
     cd data-ui
     scripts/data-ui deploy todos
@@ -96,6 +97,28 @@ The one command above assumes the code is already at `public/master` and an empt
 - a fresh deploy starts empty (RBAC seeded, no user rows); the snapshot restore replaces the schema with the dump's — model name must match, and uploaded files ride along in the files tar
 - after the restore, the working admin password is the cluster Secret's `admin-password` (restore re-stamps the destination's own — see [Secrets](#secrets-and-how-to-get-the-admin-password))
 
+### Deploying to `prod-2`
+
+In a Data UI agent session on `evo-x2`, [`/deploy-new-app myapp`](../.agents/skills/deploy-new-app/SKILL.md) runs the first deployment and checks DNS and HTTPS.
+
+From `~/common-lisp/data-ui` on `evo-x2`, substitute the model's `:name` for `myapp` and its `:domain` for `myapp.demo.data-ui.com`.
+
+**Once before the first deploy:** [Provision the DNS permission and image cache](#deploying-to-prod-2-ec2-for-sensitive-apps) with an administrator profile. The same command works for public and private models.
+
+    AWS_PROFILE=prod-2-admin ops/prod-2-aws.sh \
+        add-app myapp myapp.demo.data-ui.com
+
+1. **Deploy** the private model `models/local/myapp.lisp`. For `models/myapp.lisp` on `public/master`, omit `MODEL_FILE=...`.
+
+       DEPLOY_HOST=prod-2 MODEL_FILE=models/local/myapp.lisp \
+           scripts/data-ui deploy myapp
+
+2. **Publish DNS** if the summary says **Unpublished** or **Published but unrecorded**. If it says **Published**, you're done after step 1.
+
+       ssh prod-2 /data/data-ui/repos/production/scripts/data-ui cutover myapp
+
+If `cutover` reports Route 53 `AccessDenied` after a successful deploy, run `add-app` above and retry step 2. The next deploy fills the image cache.
+
 ### Where the deployed code comes from (`$DEPLOY_CHECKOUT`)
 
 `deploy` never builds the checkout you are standing in. It builds the **production clone** at `/data/data-ui/repos/production` — a clean, independent git clone (remotes `public` and `private`), created by `deploy-bootstrap` on a fresh host. The path defaults in `scripts/lib/checkout.sh` and can be overridden per-invocation:
@@ -112,7 +135,7 @@ The Model Bank **Deploy button** is the same pipeline with one difference: the m
     scripts/data-ui deploy todos --from private/master
     scripts/data-ui delete todos         # take down the app (asks; FORCE=1 skips)
 
-Update is the same command as the first deploy: publish the new code (`scripts/publish-data-ui`), run `deploy` again, and the clone is fast-forwarded, a new image is built and rolled out, and the instance keeps its database and uploaded files. A bad release is fixed by a revert commit on the upstream followed by another deploy — never by selecting an old tag (see [Selection, Locks, and Rollback](#selection-locks-and-rollback)). `delete` first saves a farewell snapshot of the instance's last state (`prd-todos-last` in the snapshot pool), then removes the Kubernetes namespace and volumes, the host-side application data, the HAProxy route, and the deploy state and secrets.
+Update is the same command as the first deploy: publish the new code (`scripts/publish-data-ui`), run `deploy` again, and the clone is fast-forwarded, a new image is built and rolled out, and the instance keeps its database and uploaded files. A changed model rides the same command: the new process reconciles the kept tables with the model — a new nullable column is added, and anything else it will not apply is a `schema drift` warning in the log — so snapshot first when the model changes ([migration.md](migration.md) → The common case: adding a nullable field). A bad release is fixed by a revert commit on the upstream followed by another deploy — never by selecting an old tag (see [Selection, Locks, and Rollback](#selection-locks-and-rollback)). `delete` first saves a farewell snapshot of the instance's last state (`prd-todos-last` in the snapshot pool), then removes the Kubernetes namespace and volumes, the host-side application data, the HAProxy route, and the deploy state and secrets.
 
 ### Demos
 
@@ -260,9 +283,13 @@ This compiles the model against a throwaway database, builds the Docker image, i
 
 On `prod-2`, DNS is explicit and ECR requires a per-app repository (see [Two Production Sites](#two-production-sites)):
 
-1. First time only (with an administrator `AWS_PROFILE`): create the app's ECR repository and widen the Route 53 IAM condition for its domain:
+1. First time only: on the control host, use an administrator `AWS_PROFILE` to create the app's ECR repository and grant Route 53 access for its `:domain`:
 
        ops/prod-2-aws.sh add-app <name> <domain>
+
+   `add-app` checks a fresh clone of `public/master` for `models/<name>.lisp` first. If absent, it reads `models/local/<name>.lisp` in the checkout running the command, using `scripts/data-ui field` (requires Roswell). The private file must be a regular, non-symlink file with a matching `:name` and no unpublished `models/<name>.lisp` shadowing it. In both cases `<domain>` must match `:domain`, a single lowercase hostname under `demo.data-ui.com`.
+
+   The `cutover-<name>` policy grants the `data-ui-prod-2` role `UPSERT` and `DELETE` on that one A record. Repeating `add-app` updates only that app's grant and ECR setup. A missing `data-ui/<name>` repository causes a cache warning during `deploy`; missing DNS permission blocks `cutover`.
 
 2. Deploy unpublished via the SSH forwarder (committed models must be on `public/master`):
 
@@ -612,7 +639,7 @@ Each instance is fully isolated in its own namespace, `dataui-<name>`. The manif
 
 Highlights of `40-data-ui.yaml`:
 
-- **An init container** waits for postgres to answer, then applies the schema SQL, but only if the `users` table doesn't already exist, so restarts don't re-run it.
+- **An init container** waits for postgres to answer, then applies the schema SQL, but only if the `users` table doesn't already exist, so restarts don't re-run it. On a restart the app's own start-up brings the existing schema up to the model instead: it creates missing tables, adds new nullable columns, and reports the rest as drift ([migration.md](migration.md)).
 - **The app container** gets its entire configuration through environment variables (12-factor style): DB coordinates, the three secrets via `secretKeyRef`, document root, the version tag.
 - **Probes:** a `startupProbe` gives first boot up to 5 minutes (database initialization happens then); after startup succeeds, a `readinessProbe` (every 5s) gates traffic and a `livenessProbe` (every 15s) restarts a hung container. All three hit `GET /health`.
 - **Request serialization (interim):** every dispatched request except the exact `/health` script name runs one at a time per Lisp process, behind a gate in `lisp/rest.lisp`. `/health` deliberately stays outside it, so the probes above and the HAProxy `option httpchk GET /health` check in "How HAProxy Routing Works" keep answering while a real request holds the gate. A slow or stuck non-health request therefore queues the rest of the application without failing any health check: a passing `/health` reports liveness, not that the app is serving. Async workers and REPL activity are not covered. The backlog item **Interim request serialization** owns the temporary gate; **Deadlock under concurrent requests** owns the real fix and the gate's removal.
@@ -816,7 +843,7 @@ Production runs on two sites, partitioned by app sensitivity. **evo-x2** (the ho
 - **Hourly EBS snapshots** of the data volume (DLM, retain 48) cover database, photos, deploy state, and the TLS lineage together. **S3 lifecycle** rules are cloned from the `evo-x2/` prefixes onto `prod-2/` (`ops/prod-2-aws.sh lifecycle` — a merge, never a replace), plus a 90-day noncurrent expiry under `prod-2/site/`. **Backups** run from prod-2 under the `prod-2/` prefix with the same scripts and timers (`~/bin/<app>-backup start`); `RESTORE_SITE=evo-x2` reads the source site during a move.
 - **The prune timer** (`ops/prod-2-prune.timer`, daily 09:40 UTC) clears BuildKit cache and every unused deploy image on the host and in the k3d node, under the deploy lock.
 - **The budget** is a tag-filtered $200/month cost budget (`Project=data-ui-prod-2`), e-mail at $150 and $200 actual (`ops/prod-2-aws.sh budget`; never an automatic stop).
-- **Appendix A** — the complete AWS creation sequence (VPC through budget) is `ops/prod-2-aws.sh`: `foundation`, `bake`, `launch [--fresh-data|--adopt-data|--from-snapshot] [--az AZ] [--scratch]`, `publish-eip`, `snapshots-policy`, `lifecycle`, `budget`, `replace`, `ssh-allow`, `add-app <name> <domain>`, `retire <instance-id>`. It requires an administrator `AWS_PROFILE` on the control host; every lookup is by tag, every returned scalar is checked, and nothing depends on evo-x2 surviving. **Adding an app to prod-2** is `add-app` (an administrator widens the role's A-record condition and creates the ECR repository) followed by the smoke lifecycle.
+- **Appendix A** — the complete AWS creation sequence (VPC through budget) is `ops/prod-2-aws.sh`: `foundation`, `bake`, `launch [--fresh-data|--adopt-data|--from-snapshot] [--az AZ] [--scratch]`, `publish-eip`, `snapshots-policy`, `lifecycle`, `budget`, `replace`, `ssh-allow`, `add-app <name> <domain>`, `retire <instance-id>`. It requires an administrator `AWS_PROFILE` on the control host; every lookup is by tag, every returned scalar is checked, and nothing depends on evo-x2 surviving. **Adding an app to prod-2** starts with [`add-app` for either a public or a private model](#deploying-to-prod-2), followed by the smoke lifecycle.
 - **SSH from the home /32 only**; when the home IP changes, `ops/prod-2-aws.sh ssh-allow` from any machine with the administrator profile re-points the rule (the forwarder's ssh timing out is the symptom).
 
 ### The move runbook (per app; E = evo-x2, P = prod-2)

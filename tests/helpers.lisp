@@ -1576,6 +1576,23 @@ backlog-files-test fixture."
     (explain! results)
     (when collect results)))
 
+(defun run-schema-evolution-tests (&optional collect)
+  "Schema evolution of an existing table on the reload path: the
+nullable column adds of create-tables (fresh-process set-model,
+heal-model), the rows surviving them, and the drift report for the
+schema left to hand SQL, on the schema-evolution-test fixture. The
+suite builds richer models from that fixture file; their :test-sync
+button resolves from the registry at compile time, and the log capture
+uses ia-debug-log, so action-tests.lisp and id-array-tests.lisp are
+loaded first (harmless when already loaded)."
+  (load (u:join-paths *package-root* "tests" "action-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "id-array-tests.lisp"))
+  (let ((results
+          (with-model "schema-evolution-test" nil
+            (run 'schema-evolution-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-tests ()
   "Run all test suites and print a consolidated summary at the end.
 Each run-* helper is called with collect t so its result objects
@@ -1661,7 +1678,8 @@ groups."
                    ("insert-unknown-key" . run-insert-unknown-key-tests)
                    ("identity-wire"  . run-identity-wire-tests)
                    ("backlog-files" . run-backlog-files-tests)
-                   ("date-time"     . run-date-time-tests))
+                   ("date-time"     . run-date-time-tests)
+                   ("schema-evolution" . run-schema-evolution-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

@@ -689,7 +689,9 @@ EOF
 #                                     to/from $STUB/s3/<bucket>/<key>
 #   s3api list-objects-v2             Contents[].Key from the fixture
 #                                     tree (keys are the files)
+#   iam put-role-policy               save the document by role and policy
 #   ecr get-login-password            fixture password (exit 1 knob)
+#   ecr describe/create + lifecycle   per-repository state in $STUB/ecr
 #   route53 list-resource-record-sets start-at-or-after over
 #                                     $STUB/r53/<zone>.json
 #   route53 change-resource-record-sets / wait ... / get-change
@@ -711,6 +713,20 @@ if [[ "$1 $2" == "s3 cp" && -f "$STUB/aws-fails-s3cp" ]]; then
     echo "aws stub: s3 cp failure knob" >&2; exit 1
 fi
 case "$1 $2" in
+    "iam put-role-policy")
+        role="" policy="" doc=""
+        while (( $# )); do
+            case "$1" in
+                --role-name) role="$2" ;;
+                --policy-name) policy="$2" ;;
+                --policy-document) doc="$2" ;;
+            esac
+            shift
+        done
+        [[ -n "$role" && -n "$policy" && "$doc" == file://* ]] || exit 1
+        mkdir -p "$STUB/iam/$role" || exit 1
+        cp "${doc#file://}" "$STUB/iam/$role/$policy.json"
+        exit $? ;;
     "s3 cp")
         src="$3"; dst="$4"
         if [[ "$src" == s3://* ]]; then
@@ -792,6 +808,12 @@ case "$1" in
         exit 0 ;;
     ecr)
         case "$2" in
+            describe-repositories)
+                [[ -d "$STUB/ecr/$4" ]]; exit $? ;;
+            create-repository)
+                mkdir -p "$STUB/ecr/$4"; exit $? ;;
+            put-lifecycle-policy)
+                cp "${6#file://}" "$STUB/ecr/$4/lifecycle.json"; exit $? ;;
             get-login-password)
                 [[ -f "$STUB/ecr-login-fails" ]] && exit 1
                 echo "stub-ecr-password"
@@ -5435,16 +5457,19 @@ test_recover_scenebook_tiers_and_age_gap() {
 # ---------------------------------------------------------------------------
 
 source_aws_fns() { # extract testable functions from ops/prod-2-aws.sh
-    # Only the multi-line functions (their bodies end with a ^} line);
-    # die and the A0 constants are defined locally — extracting the
-    # top-level block would run the AWS_PROFILE guard and the flock.
+    # Only the named functions; die and the A0 constants are defined
+    # locally. The policy heredoc itself contains a ^} line, so take
+    # the policy functions up to the next function instead.
     # The functions call `aws` directly, so the stub bin leads PATH.
     export PATH="$H/bin:$PATH"
     eval "$(sed -n '/^aws_scalar()/,/^}/p; /^fn_scalar()/,/^}/p;
                     /^golden_ami()/,/^}/p; /^resolve_golden_ami()/,/^}/p;
                     /^lane_data_volume()/,/^}/p; /^fence_old_instances()/,/^}/p;
                     /^clone_repo()/,/^}/p; /^model_domain_of()/,/^}/p;
-                    /^app_record_names_json()/,/^}/p' \
+                    /^app_record_names_json()/,/^}/p;
+                    /^app_address_statement()/,/^ecr_lifecycle_file()/ {
+                        /^ecr_lifecycle_file()/!p
+                    }' \
                    "$REPO_ROOT/ops/prod-2-aws.sh")"
     die() { echo "prod-2-aws.sh: $*" >&2; exit 1; }
     NAME=data-ui-prod-2
@@ -5554,8 +5579,14 @@ test_aws_record_names_come_from_models() {
     printf '(:name "backlog" :domain "backlog.demo.data-ui.com" :domain-stg "backlog-stg.demo.data-ui.com")\n' > "$REPO/models/backlog.lisp"
     printf '(:domain-stg "scenebook-stg.demo.data-ui.com" :domain "scenebook.demo.data-ui.com")\n' > "$REPO/models/scenebook.lisp"
     printf '(:name "todos" :domain "todo.demo.data-ui.com")\n' > "$REPO/models/todos.lisp"
-    assert_eq "$(app_record_names_json)" \
-        '"backlog.demo.data-ui.com","scenebook.demo.data-ui.com","todo.demo.data-ui.com"' \
+    local WORK="$H/work" ACCOUNT_ID=123 BUCKET=backup ZONE_ID=demo
+    write_role_policy
+    assert_eq "$(jq -r '
+        .Statement[] | select(.Sid == "AppAddressRecordsOnly")
+        | .Condition["ForAllValues:StringEquals"]
+          ["route53:ChangeResourceRecordSetsNormalizedRecordNames"] | join(",")
+    ' "$WORK/role-policy.json")" \
+        "backlog.demo.data-ui.com,scenebook.demo.data-ui.com,todo.demo.data-ui.com" \
         "record names come from each model's :domain (todos -> todo)"
     # A :domain-stg line is never taken for the :domain (scenebook's
     # sits first in its file); a model with no :domain dies instead of
@@ -5565,6 +5596,68 @@ test_aws_record_names_come_from_models() {
     out=$(app_record_names_json 2>&1) && fail "a model without :domain must die"
     assert_contains "$out" "models/todos.lisp has no :domain" \
         "the dying message names the model"
+}
+
+run_add_app() (
+    # Run the actual operator script from outside its checkout. Only the
+    # harness's bare repo can answer the fresh public clone.
+    export PATH="$H/bin:$ORIG_PATH" AWS_PROFILE=stub KEY_PUB="$H/test.pub"
+    export TMPDIR="$H/work" CHECKOUT_LOCK_ROOT="$H/repos"
+    export DATA_UI_STATE="$H/state"
+    export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0="url.file://$H/public.git.insteadOf"
+    export GIT_CONFIG_VALUE_0=https://github.com/macnod/data-ui.git
+    touch "$KEY_PUB"
+    cd "$H/work" || exit 1
+    exec "$H/devclone/ops/prod-2-aws.sh" add-app "$@"
+)
+
+test_aws_add_app_private_and_public() {
+    local role="$STUB/iam/data-ui-prod-2" host=accounts.demo.data-ui.com
+    local grant="$role/cutover-ledger.json"
+    mkdir -p "$role" "$H/devclone/models/local"
+    echo seed > "$role/site.json"
+    touch "$H/devclone/models/local/ledger.lisp"
+    set_fields ledger name=ledger domain="$host"
+
+    expect_ok run_add_app ledger "$host"
+    expect_ok run_add_app ledger "$host"
+    assert_eq "$(stub_count 'ecr create-repository' "$STUB/aws.log")" "1"
+    assert_file "$STUB/ecr/data-ui/ledger/lifecycle.json"
+
+    # A later public addition must leave the private grant and site intact.
+    expect_ok run_add_app todos todo.demo.data-ui.com
+    assert_eq "$(cat "$role/site.json")" seed
+    assert_file "$role/cutover-todos.json"
+    jq -e --arg host "$host" '
+        (.Statement | length == 1) and
+        (.Statement[0] |
+            .Effect == "Allow" and
+            .Action == "route53:ChangeResourceRecordSets" and
+            .Resource == "arn:aws:route53:::hostedzone/Z0152779JVWMFEK6RAKU" and
+            (.Condition["ForAllValues:StringEquals"] |
+                .["route53:ChangeResourceRecordSetsNormalizedRecordNames"]
+                    == [$host] and
+                .["route53:ChangeResourceRecordSetsRecordTypes"] == ["A"] and
+                (.["route53:ChangeResourceRecordSetsActions"] | sort)
+                    == ["DELETE", "UPSERT"]))
+    ' "$grant" >/dev/null || fail "missing or overbroad private DNS grant"
+}
+
+test_aws_add_app_refuses_bad_identity() {
+    local dir="$H/devclone/models/local" host=accounts.demo.data-ui.com
+    mkdir -p "$dir"
+    touch "$dir/ledger.lisp" "$dir/todos.lisp"
+    set_fields ledger name=other domain="$host"
+    expect_die "says :name other" run_add_app ledger "$host"
+    set_fields ledger name=ledger
+    expect_die "says :domain $host" run_add_app ledger wrong.demo.data-ui.com
+    set_fields ledger 'domain=*.demo.data-ui.com'
+    expect_die "Expected one host" run_add_app ledger '*.demo.data-ui.com'
+    set_fields todos name=todos domain="$host"
+    expect_die "says :domain todo.demo.data-ui.com" run_add_app todos "$host"
+    assert_eq "$(stub_count 'iam put-role-policy' "$STUB/aws.log")" "0"
+    assert_eq "$(stub_count 'aws ecr ' "$STUB/aws.log")" "0"
 }
 
 test_aws_fn_scalar_runs_script_functions() {
@@ -6352,6 +6445,8 @@ main() {
     t aws_no_validated_ami_or_snapshot_dies
     t aws_launch_names_its_ami
     t aws_record_names_come_from_models
+    t aws_add_app_private_and_public
+    t aws_add_app_refuses_bad_identity
     t aws_fn_scalar_runs_script_functions
     t host_ros_replay_is_clean
     t host_quicklisp_pin_mirrors_dockerfile

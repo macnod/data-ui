@@ -2,7 +2,7 @@
 
 A snapshot captures a Data UI environment — its database and uploaded files — as a portable artifact in one shared pool (`/data/data-ui/snapshots/`, the `DATA_UI_STATE` root). Snapshots move state between environments: audition dev data in staging, promote auditioned data to golden, or bring staging data back into dev.
 
-All commands run from the repo root via `scripts/data-ui snapshot …`. For the command reference see [cli.md](cli.md); for the surrounding deployment machinery see [deployment.md](deployment.md); for changing a model whose data must survive a snapshot round trip (the restore-then-reload ordering, `heal-model` vs restart, hand SQL) see [migration.md](migration.md).
+All commands run from the repo root via `scripts/data-ui snapshot …`. For the command reference see [cli.md](cli.md); for the surrounding deployment machinery see [deployment.md](deployment.md); for changing a model whose data must survive — the next reload adds a new nullable column on its own; everything else is the snapshot round trip, `heal-model` vs restart, and hand SQL — see [migration.md](migration.md).
 
 ## The grammar
 
@@ -19,7 +19,7 @@ Every address is `<qualifier>:<name>`, both tokens mandatory — no defaults, no
 
 - `dev:<model>` — the built-in dev environment (the 5444 REPL), asserting the loaded model. `dev:books` requires `models/books.lisp` or `models/local/books.lisp` (set-model's order) to exist and confirms the live model.
 - `stg:<profile>` — a host profile. `stg:books` resolves through `/data/data-ui/profiles/books/profile.env`; the model is the profile's `MODEL_NAME` (the tail is a profile name, not a model name).
-- `itm:<item>` — a backlog item's own app database ([an item environment](cli.md#item-environments)). `itm:simple-plan-sg_fix-eq` resolves through `/data/driver/simple-plan-sg/fix-eq/run/profile.env`; the model is the item's `MODEL_NAME` (the tail is the item's short name, `<agent-config>_<item-slug>`). Stays on the invoking script, like `dev:`; the supported restore is `scripts/data-ui item start --from <snapshot>`, with the app down.
+- `itm:<item>` — a backlog item's own app database ([an item environment](cli.md#item-environments)). `itm:simple-plan-sg_fix-eq` resolves through `/data/driver/simple-plan-sg/fix-eq/run/profile.env`; the model is the item's `MODEL_NAME` (the tail is the item's short name, `<agent-config>_<item-slug>`). Stays on the invoking script, like `dev:`; the supported restore is `scripts/data-ui item start --from <snapshot>`, with the app down — by hand through `restore-item-snapshot`, since the loop user cannot read the pool on evo-x2 ([cli.md](cli.md#item-environments)).
 - `prd:<instance>` — a k3d production deploy. `prd:todos` resolves from the live cluster (namespace `dataui-<name>`); the tail IS the model name. Runs on the deploy host only, from a checkout (the verb `cd`s to it). See [Production](#production).
 
 Inside an item's clone a `dev:` address is refused: it names the development database, which an item's clone never touches.

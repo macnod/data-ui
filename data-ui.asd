@@ -107,4 +107,5 @@
                                 (:file "insert-unknown-key-tests")
                                 (:file "identity-wire-tests")
                                 (:file "backlog-files-tests")
-                                (:file "date-time-tests")))))
+                                (:file "date-time-tests")
+                                (:file "schema-evolution-tests")))))

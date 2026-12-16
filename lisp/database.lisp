@@ -119,6 +119,83 @@ row are untouched. Returns the doomed table names."
        where table_schema = 'public'")
     :result-type :column))
 
+;; The three probes below are read-only catalog reads for the reload
+;; path's schema evolution (add-missing-columns and the drift checks in
+;; model.lisp). They carry no model policy: each returns the catalog as
+;; Postgres spells it, and the policy layer decides what the rows mean.
+;; All three are bound to the public schema, like existing-db-tables.
+
+(defun db-table-columns (table)
+  "Read-only catalog probe: one plist per column of TABLE in the public
+schema, in ordinal order — :column-name and :data-type (strings),
+:is-nullable (the string \"YES\" or \"NO\", never a Lisp boolean) and
+:column-default (the default expression as Postgres stores it, or :null
+for SQL NULL)."
+  (query
+    (format nil
+      "select column_name, data_type, is_nullable, column_default ~
+       from information_schema.columns ~
+       where table_schema = 'public' and table_name = $1 ~
+       order by ordinal_position")
+    :params (list table)))
+
+(defun db-table-indexes (table)
+  "Read-only catalog probe: one plist per key column of each index on
+TABLE in the public schema, in index and key order — :index-name
+(string), :is-unique, :is-valid and :is-partial (t or nil), :ordinal (the
+key's position, from 1) and :column-name (string; :null for an
+expression key, which pg_attribute has no name for). Key columns only
+(indnkeyatts): the INCLUDE columns of a covering index are left out.
+Callers group the rows by :index-name."
+  (query
+    (format nil
+      "select i.relname as index_name, ~
+       ix.indisunique as is_unique, ~
+       ix.indisvalid as is_valid, ~
+       (ix.indpred is not null) as is_partial, ~
+       k.ord as ordinal, ~
+       a.attname as column_name ~
+       from pg_index ix ~
+       join pg_class i on i.oid = ix.indexrelid ~
+       join pg_class t on t.oid = ix.indrelid ~
+       join pg_namespace n on n.oid = t.relnamespace ~
+       join lateral unnest(ix.indkey::int2[]) with ordinality ~
+         as k(attnum, ord) on true ~
+       left join pg_attribute a ~
+         on a.attrelid = t.oid and a.attnum = k.attnum ~
+       where n.nspname = 'public' and t.relname = $1 ~
+         and k.ord <= ix.indnkeyatts ~
+       order by i.relname, k.ord")
+    :params (list table)))
+
+(defun db-table-foreign-keys (table)
+  "Read-only catalog probe: one plist per key column of each FOREIGN KEY
+constraint on TABLE in the public schema — :constraint-name and
+:column-name (strings), :target-table (the referenced table as regclass
+text, which may carry a public. prefix), :delete-action (the confdeltype
+code as text: \"c\" cascade, \"n\" set null, \"a\" no action, \"r\"
+restrict, \"d\" set default) and :key-count (the constraint's column
+count; above 1 is composite). Composite and multiple constraints stay
+visible rather than collapsing: the policy layer reports them, it never
+guesses."
+  (query
+    (format nil
+      "select c.conname as constraint_name, ~
+       a.attname as column_name, ~
+       c.confrelid::regclass::text as target_table, ~
+       c.confdeltype::text as delete_action, ~
+       array_length(c.conkey, 1) as key_count ~
+       from pg_constraint c ~
+       join pg_class t on t.oid = c.conrelid ~
+       join pg_namespace n on n.oid = t.relnamespace ~
+       join lateral unnest(c.conkey) as k(attnum) on true ~
+       left join pg_attribute a ~
+         on a.attrelid = t.oid and a.attnum = k.attnum ~
+       where n.nspname = 'public' and t.relname = $1 ~
+         and c.contype = 'f' ~
+       order by c.conname, k.attnum")
+    :params (list table)))
+
 (defun reset-database ()
   (loop
     with sql-tables = (format nil

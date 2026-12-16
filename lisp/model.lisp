@@ -2843,10 +2843,13 @@ joined tables or the sort field is a :target field (the joined-column sort)."
                 ((equal value :null) nil)
                 ((integerp value) value)
                 (t (error "Invalid integer value '~a'" value))))
-    (:float (cond
-              ((equal value :null) nil)
-              ((numberp value) value)
-              (t (error "Invalid float value '~a'" value))))
+    ;; :real and :password are the *field-types* spellings of the float
+    ;; and text SQL types; compile-field hands the author's raw type here,
+    ;; so a defaulted :real or :password field needs these arms.
+    ((:float :real) (cond
+                      ((equal value :null) nil)
+                      ((numberp value) value)
+                      (t (error "Invalid float value '~a'" value))))
     (:timestamp (cond
                   ((equal value :null) nil)
                   ((equal value :now) "now()")
@@ -2855,11 +2858,11 @@ joined tables or the sort field is a :target field (the joined-column sort)."
                      (re:scan *timestamp-regex* value))
                     (if quote (format nil "'~a'" value) value))
                   (t (error "Invalid timestamp string '~a'" value))))
-    (:text (cond
-             ((equal value :null) nil)
-             ((stringp value)
-               (if quote (format nil "'~a'" value) value))
-             (t (error "Invalid text value '~a'" value))))
+    ((:text :password) (cond
+                         ((equal value :null) nil)
+                         ((stringp value)
+                           (if quote (format nil "'~a'" value) value))
+                         (t (error "Invalid text value '~a'" value))))
     (:uuid (cond
              ((equal value :null) nil)
              ((equal value :generate-uuid) "uuid_generate_v4()")
@@ -7239,20 +7242,24 @@ models/test/ are test fixtures and are excluded."
         *compiled-model* nil
         *top-level-settings* (top-level-settings model))
       with compiled-model = (compile-model (getf model :types))
+      ;; create-tables' report — (:added … :drift …): the columns the
+      ;; pass added to existing tables, and the schema it left for hand
+      ;; SQL. The second return value; the summary stays the first.
+      with report = nil
       for type-key in (u:plist-keys compiled-model)
       for type-def in (u:plist-values compiled-model)
       for table-name = (getf type-def :table-name)
       appending (list type-key table-name) into summary
       finally
       (setf *compiled-model* compiled-model)
-      (create-tables)
+      (setf report (create-tables))
       (ensure-declared-roles)
       (ensure-model-roles)
       (add-type-roles)
       (add-system-user-settings)
       (add-root-fs-resources)
       (start-web-server)
-      (return summary)))
+      (return (values summary report))))
   (:method ((file string))
     "Accepts a file name (no path and no extension), resolves the path via
 RESOLVE-MODEL-PATH (checking models/ then models/test/), reads the model from
@@ -7281,7 +7288,17 @@ compiled model: create missing tables, indexes, and triggers
 (CREATE-TABLES), ensure declared and model roles exist, add missing type
 resources, system user settings, and root fs resources. Every step probes
 before it writes, so existing tables, rows, roles, and resources are never
-touched — safe to call at any time.
+dropped or rewritten — safe to call at any time.
+
+One thing does change on an existing table: a Data UI-managed table
+(every type but the seven rbac-owned base tables) gains the nullable
+columns the compiled model declares and it lacks, each as an ALTER
+TABLE ... ADD COLUMN that leaves the rows standing. Everything else the
+model says and the table does not have is left for hand SQL and
+reported, never applied: NOT NULL and primary-key columns, column type
+and nullability changes, leftover columns, unique and foreign-key shape,
+the identity index. Returns CREATE-TABLES' report,
+(:added <entries> :drift <entries>).
 
 The purpose is healing schema and RBAC drift after a snapshot restore onto a
 running image: a restore swaps the entire public schema, so tables and
@@ -7291,12 +7308,13 @@ for that case — SET-MODEL drops the loaded model's user tables first
 (RESET-TABLES), destroying the just-restored data. A fresh process needs
 neither: with *COMPILED-MODEL* nil, SET-MODEL skips RESET-TABLES and heals
 at startup."
-  (create-tables)
-  (ensure-declared-roles)
-  (ensure-model-roles)
-  (add-type-roles)
-  (add-system-user-settings)
-  (add-root-fs-resources))
+  (let ((report (create-tables)))
+    (ensure-declared-roles)
+    (ensure-model-roles)
+    (add-type-roles)
+    (add-system-user-settings)
+    (add-root-fs-resources)
+    report))
 
 (defun type-ddl-order (m existing)
   ":private: Declaration-stable topological order of M's table
@@ -7350,8 +7368,569 @@ cycle's types when the walk stalls."
                other)."
               ~remaining edges)))))))
 
+;; --- Schema evolution of an existing table ------------------------------
+;;
+;; The reload path (set-model on a fresh process, heal-model on a live
+;; image) runs create-tables, and create-tables now reconciles each table
+;; that already stands with the compiled model: it adds the nullable
+;; columns the model declares and the table lacks, keeps every row, and
+;; reports — never applies — the schema that stays hand SQL. The helpers
+;; below are that policy; the catalog reads they read are the three
+;; db-table-* probes in database.lisp.
+
+(defun rbac-owned-type-p (model type-key)
+  ":private: T when TYPE-KEY's table belongs to the rbac library rather
+than to the compiled model: the :base t built-ins except :settings
+(users, resources, permissions, roles and their three join tables).
+rbac initializes these, and they intentionally differ from
+*base-model* — live users carries last_login, roles carries exclusive
+and role_description, the join tables carry constraints the model does
+not declare — so the reload path neither adds their columns nor
+reports their drift."
+  (and (u:tree-get model type-key :base)
+    (not (eq type-key :settings))
+    t))
+
+(defun model-table-column-fields (model type-key)
+  ":private: Ordered (field-key . field-def) pairs of the physical
+(:column t) fields of TYPE-KEY — the fields that own a table column.
+List, file and button fields have no :column and no column."
+  (loop with fields = (u:tree-get model type-key :fields)
+    for field-key in fields by #'cddr
+    for field-def in (cdr fields) by #'cddr
+    when (getf field-def :column)
+    collect (cons field-key field-def)))
+
+(defun model-identity-columns (model type-key)
+  ":private: Ordered :name-sql list of TYPE-KEY's :identity fields — the
+column list ix_<table>_identity is declared with."
+  (loop for field-def in (u:plist-values (u:tree-get model type-key :fields))
+    when (getf field-def :identity)
+    collect (getf field-def :name-sql)))
+
+(defun expected-pg-data-type (type-sql)
+  ":private: The information_schema.columns.data_type that a compiled
+TYPE-SQL should stand as in the catalog, compared by name and without
+regard to case; NIL when TYPE-SQL is empty or is not one of the six SQL
+types a column can carry — an unknown column type. udt_name is not
+used."
+  (when (and (stringp type-sql) (plusp (length type-sql)))
+    (cdr (assoc (string-downcase type-sql)
+            '(("text" . "text")
+              ("integer" . "integer")
+              ("real" . "real")
+              ("boolean" . "boolean")
+              ("uuid" . "uuid")
+              ("timestamp" . "timestamp without time zone"))
+            :test #'string=))))
+
+(defun column-add-fragment (model field-def)
+  ":private: The ADD COLUMN fragment for a missing compiled field:
+<name-sql> <type-sql>, then the references clause of a :target, then the
+default when one is declared. Never PRIMARY KEY, NOT NULL or UNIQUE —
+add-missing-columns calls it for nullable non-key fields only, and a
+UNIQUE plus a constant default would fail on the rows it backfills
+alike. The compiled :default is :null when the author declared none, so
+the default clause waits on both :null and nil."
+  (let* ((target (getf field-def :target))
+         (default (getf field-def :default))
+         (references (when target
+                       (format nil "references ~a(id) on delete ~a"
+                         (table-name target (built-in-p target model))
+                         (if (eq (getf field-def :on-delete) :set-null)
+                           "set null"
+                           "cascade"))))
+         (default-sql (when (and default (not (eq default :null)))
+                        (format nil "default ~a"
+                          (value-sql default (getf field-def :type)
+                            :quote t)))))
+    (format nil "~{~a~^ ~}"
+      (remove nil
+        (list (getf field-def :name-sql)
+          (getf field-def :type-sql)
+          references
+          default-sql)))))
+
+(defun missing-column-kind (field-def)
+  ":private: Why the compiled FIELD-DEF's column, missing from its
+table, is left for hand SQL — :missing-primary-key-column,
+:missing-not-null-column or :unknown-column-type — or NIL when the add
+is in scope: nullable, not a key, of a supported SQL type. A NOT NULL
+field stays manual even with a default."
+  (cond
+    ((getf field-def :primary-key) :missing-primary-key-column)
+    ((getf field-def :not-null) :missing-not-null-column)
+    ((null (expected-pg-data-type (getf field-def :type-sql)))
+      :unknown-column-type)
+    (t nil)))
+
+(defun drift-entry (kind type-key table &rest keys)
+  ":private: One schema drift entry: :kind, :type-key and :table always,
+then KEYS — :field, :column, expected and actual values, and :hint, the
+hand SQL that resolves it, where they apply. create-tables returns the
+entries; the tests match the structured keys, never the hint's prose."
+  (list* :kind kind :type-key type-key :table table keys))
+
+(defun missing-column-hint (model table field-def kind)
+  ":private: The hand SQL for a missing column this pass will not add."
+  (case kind
+    (:missing-primary-key-column
+      (format nil "a primary-key column cannot be added to a table with ~
+                   rows; rebuild ~a by hand"
+        table))
+    (:missing-not-null-column
+      (format nil "alter table ~a add column ~a not null (existing rows ~
+                   have no value: give a default, or backfill first)"
+        table (column-add-fragment model field-def)))
+    (t
+      (format nil "no supported SQL type for column ~a; add it to ~a ~
+                   by hand"
+        (getf field-def :name-sql) table))))
+
+(defun add-missing-columns (model type-key table before-columns)
+  ":private: Add to the existing TABLE every compiled column of TYPE-KEY
+that BEFORE-COLUMNS (db-table-columns, taken before this pass touched
+the table) shows missing, when the add is in scope (missing-column-kind
+is NIL). One ALTER TABLE ... ADD COLUMN per field, under a:with-rbac; a
+database error propagates. There is no IF NOT EXISTS: the catalog probe
+is the gate, and a probe bug or a concurrent schema change should fail
+loudly rather than skip the promised add — a later pass is safe either
+way, since a completed add then stands and an uncompleted one is still
+absent. Existing rows are untouched: the new column reads NULL, or its
+declared default. Returns (values added drift) — ADDED holds one entry
+per column added (:field, :column, :sql), DRIFT one entry per missing
+field left for hand SQL."
+  (let ((standing (mapcar (lambda (column) (getf column :column-name))
+                          before-columns))
+        (added nil)
+        (drift nil))
+    (dolist (pair (model-table-column-fields model type-key))
+      (let* ((field-key (car pair))
+             (field-def (cdr pair))
+             (column (getf field-def :name-sql))
+             (kind (missing-column-kind field-def)))
+        (unless (member column standing :test #'string=)
+          (if kind
+            (push (drift-entry kind type-key table
+                    :field field-key :column column
+                    :hint (missing-column-hint model table field-def kind))
+              drift)
+            (let ((sql (format nil "alter table ~a add column ~a" table
+                         (column-add-fragment model field-def))))
+              (a:with-rbac (*rbac*)
+                (db:query sql))
+              (pl:pinfo :in "create-tables" :state "added column"
+                :type-key type-key :table table :field field-key
+                :column column :sql sql)
+              (push (list :type-key type-key :table table :field field-key
+                          :column column :sql sql)
+                added))))))
+    (values (nreverse added) (nreverse drift))))
+
+(defun sql-null-p (value)
+  ":private: T for SQL NULL as the query helper returns it — the keyword
+:null, never CL nil — and for nil itself, an absent key."
+  (or (null value) (eq value :null)))
+
+(defun catalog-column (columns name)
+  ":private: The db-table-columns row of the column NAME, or NIL."
+  (find name columns
+    :key (lambda (column) (getf column :column-name))
+    :test #'string=))
+
+(defun field-not-null-p (field-def)
+  ":private: A compiled field is NOT NULL when it says so or is the
+primary key: the injected :id carries :primary-key t with :not-null nil,
+and its column is NOT NULL all the same."
+  (and (or (getf field-def :not-null) (getf field-def :primary-key)) t))
+
+(defun catalog-column-not-null-p (column)
+  ":private: db-table-columns' :is-nullable is the string \"NO\" or
+\"YES\" — never a Lisp boolean — so it is compared as the text it is."
+  (and (string= (getf column :is-nullable) "NO") t))
+
+(defun grouped-rows-by (rows key)
+  ":private: Catalog ROWS grouped as ((<key value> . rows) ...) by KEY,
+each group's rows in their original order and the groups in first-seen
+order."
+  (let ((groups nil))
+    (dolist (row rows)
+      (let ((group (assoc (getf row key) groups :test #'equal)))
+        (if group
+          (push row (cdr group))
+          (push (cons (getf row key) (list row)) groups))))
+    (loop for (value . group-rows) in (nreverse groups)
+      collect (cons value (nreverse group-rows)))))
+
+(defun unqualified-table-name (name)
+  ":private: NAME without a leading public. qualifier — the form
+confrelid::regclass::text takes when public is not on the search path."
+  (if (u:starts-with name "public.")
+    (subseq name (length "public."))
+    name))
+
+(defun standing-column-fields (model type-key columns)
+  ":private: The (field-key . field-def) pairs of TYPE-KEY's columns that
+stand in COLUMNS — the ones the drift checks compare. A model column
+COLUMNS lacks was added or reported by add-missing-columns and is not
+reported twice here."
+  (loop for pair in (model-table-column-fields model type-key)
+    when (catalog-column columns (getf (cdr pair) :name-sql))
+    collect pair))
+
+(defun existing-column-drift (type-key table fields columns)
+  ":private: Type and nullability drift of the model FIELDS that stand in
+COLUMNS. Nullability is the field's effective one (field-not-null-p)
+against the catalog text. Default expressions are not compared:
+Postgres rewrites what it stores ('false' to false, casts on text), so
+a textual compare would warn forever."
+  (loop for (field-key . field-def) in fields
+    for column = (getf field-def :name-sql)
+    for row = (catalog-column columns column)
+    for expected-type = (expected-pg-data-type (getf field-def :type-sql))
+    for actual-type = (getf row :data-type)
+    for expected-not-null = (field-not-null-p field-def)
+    for actual-not-null = (and row (catalog-column-not-null-p row))
+    when (and expected-type actual-type
+              (not (string-equal expected-type actual-type)))
+    collect (drift-entry :column-type-mismatch type-key table
+              :field field-key :column column
+              :expected expected-type :actual actual-type
+              :hint (format nil "alter table ~a alter column ~a type ~a"
+                      table column (getf field-def :type-sql)))
+      into drift
+    when (and row (not (eq expected-not-null actual-not-null)))
+    collect (drift-entry :column-nullability-mismatch type-key table
+              :field field-key :column column
+              :expected (if expected-not-null "NO" "YES")
+              :actual (if actual-not-null "NO" "YES")
+              :hint (if expected-not-null
+                     (format nil "alter table ~a alter column ~a set not null"
+                       table column)
+                     (format nil "alter table ~a alter column ~a drop not null"
+                       table column)))
+      into drift
+    finally (return drift)))
+
+(defun extra-column-drift (model type-key table columns)
+  ":private: Drift of the columns the model no longer declares — a
+dropped field, the old side of a rename, a column added by hand. The
+column stays (nothing is dropped here). :not-null-no-default is T when
+it is NOT NULL and has no default, which rejects every insert that omits
+it."
+  (loop with declared = (mapcar (lambda (pair) (getf (cdr pair) :name-sql))
+                                (model-table-column-fields model type-key))
+    for row in columns
+    for column = (getf row :column-name)
+    unless (member column declared :test #'string=)
+    collect
+      (let ((blocking (and (catalog-column-not-null-p row)
+                           (sql-null-p (getf row :column-default))
+                           t)))
+        (drift-entry :extra-column type-key table
+          :column column :not-null-no-default blocking
+          :hint (format nil "alter table ~a drop column ~a~@[~a~]" table column
+                  (and blocking
+                    (format nil " (NOT NULL with no default: inserts ~
+                                   that omit it fail until then)")))))))
+
+(defun unique-index-covers-p (indexes column)
+  ":private: T when COLUMN is the one key of a valid, whole-table unique
+index in INDEXES (the db-table-indexes rows): a unique constraint, the
+primary key, or a single-column identity index all qualify. A composite
+unique index does not — it proves the combination unique, not the
+column — and neither does a partial or an invalid one."
+  (loop for (name . rows) in (grouped-rows-by indexes :index-name)
+    thereis (and (= (length rows) 1)
+                 (every (lambda (row) (getf row :is-unique)) rows)
+                 (every (lambda (row) (getf row :is-valid)) rows)
+                 (notany (lambda (row) (getf row :is-partial)) rows)
+                 (string= (getf (first rows) :column-name) column))))
+
+(defun unique-index-drift (type-key table fields indexes)
+  ":private: Drift of the model's :unique t columns among FIELDS (the
+standing ones): each needs a unique index that covers it alone. A
+:unique t column this pass just added has none — the add carries no
+constraint — so it is reported here and its index is hand SQL."
+  (loop for (field-key . field-def) in fields
+    for column = (getf field-def :name-sql)
+    when (and (getf field-def :unique)
+              (not (unique-index-covers-p indexes column)))
+    collect (drift-entry :unique-index-missing type-key table
+              :field field-key :column column
+              :hint (format nil "create unique index ~a_~a_key on ~a (~a)"
+                      table column table column))))
+
+(defun expected-foreign-key (model field-def)
+  ":private: The foreign key the compiled FIELD-DEF declares, as
+(:target <table> :delete-action <code>), or NIL for a field with no
+:target. The table and the action are compile-field's create-sql
+spellings — cascade unless :on-delete :set-null — in the catalog's
+confdeltype code."
+  (let ((target (getf field-def :target)))
+    (when target
+      (list :target (table-name target (built-in-p target model))
+        :delete-action
+        (if (eq (getf field-def :on-delete) :set-null) "n" "c")))))
+
+(defun delete-action-name (code)
+  ":private: The SQL words for a confdeltype CODE, for hints."
+  (cdr (assoc code
+          '(("c" . "cascade") ("n" . "set null") ("a" . "no action")
+            ("r" . "restrict") ("d" . "set default"))
+          :test #'string=)))
+
+(defun foreign-key-constraints (foreign-keys)
+  ":private: db-table-foreign-keys rows grouped as one plist per
+constraint — :constraint-name, :columns (the constrained columns, in
+key order), :target-table (unqualified), :delete-action and :key-count."
+  (loop for (name . rows) in (grouped-rows-by foreign-keys :constraint-name)
+    for first = (first rows)
+    collect
+      (list :constraint-name name
+        :columns (mapcar (lambda (row) (getf row :column-name)) rows)
+        :target-table (unqualified-table-name (getf first :target-table))
+        :delete-action (getf first :delete-action)
+        :key-count (getf first :key-count))))
+
+(defun foreign-key-mismatch-reason (constraint expected)
+  ":private: Why the standing CONSTRAINT does not satisfy the EXPECTED
+foreign key of a :target field — :composite, :target or :delete-action
+— or NIL when it does."
+  (cond
+    ((not (= (getf constraint :key-count) 1)) :composite)
+    ((not (string= (getf constraint :target-table) (getf expected :target)))
+      :target)
+    ((not (string= (getf constraint :delete-action)
+                   (getf expected :delete-action)))
+      :delete-action)))
+
+(defun foreign-key-hint (table column expected mine reason)
+  ":private: The hand SQL for one foreign-key mismatch of COLUMN. MINE
+are the constraints that name the column; EXPECTED the model's."
+  (let ((add (format nil
+              "alter table ~a add foreign key (~a) references ~a(id) ~
+               on delete ~a"
+              table column (getf expected :target)
+              (delete-action-name (getf expected :delete-action)))))
+    (case reason
+      (:missing add)
+      (:multiple
+        (format nil
+          "foreign keys ~{~a~^, ~} all name column ~a; drop all but ~
+           one, then: ~a"
+          (mapcar (lambda (constraint)
+                    (getf constraint :constraint-name))
+            mine)
+          column add))
+      (t
+        (format nil "alter table ~a drop constraint ~a; ~a"
+          table (getf (first mine) :constraint-name) add)))))
+
+(defun foreign-key-drift (model type-key table fields foreign-keys
+                         added-fields)
+  ":private: Drift of TABLE's foreign keys against the compiled FIELDS
+(the standing (field-key . field-def) pairs). A :target field owes
+exactly one single-column constraint on its column, to its target's
+table, with its declared delete action; a standing constraint owes a
+:target field on one of its columns, and one without is reported
+:unexpected — with :field when its column is still a declared field. A
+:target field ADDED-FIELDS names was added this pass with its inline
+foreign key and is never reported missing. No constraint is added to or
+dropped from a standing column here: each entry names the hand SQL."
+  (let* ((constraints (foreign-key-constraints foreign-keys))
+         (target-columns (loop for (field-key . field-def) in fields
+                               when (getf field-def :target)
+                               collect (getf field-def :name-sql)))
+         (drift nil))
+    (loop for (field-key . field-def) in fields
+      for expected = (expected-foreign-key model field-def)
+      when expected
+      do
+        (let* ((column (getf field-def :name-sql))
+               (mine (remove-if-not
+                       (lambda (constraint)
+                         (member column (getf constraint :columns)
+                           :test #'string=))
+                       constraints))
+               (reason (cond
+                         ((null mine)
+                           (unless (member field-key added-fields)
+                             :missing))
+                         ((cdr mine) :multiple)
+                         (t
+                           (foreign-key-mismatch-reason (first mine)
+                             expected)))))
+          (when reason
+            (push
+              (drift-entry :foreign-key-mismatch type-key table
+                :field field-key :column column :reason reason
+                :constraint (when mine
+                              (getf (first mine) :constraint-name))
+                :expected expected
+                :actual (when mine
+                          (let ((constraint (first mine)))
+                            (list :target (getf constraint :target-table)
+                              :delete-action
+                              (getf constraint :delete-action)
+                              :key-count (getf constraint :key-count))))
+                :hint (foreign-key-hint table column expected mine reason))
+              drift))))
+    (loop for constraint in constraints
+      unless (intersection (getf constraint :columns) target-columns
+               :test #'string=)
+      do
+        (let* ((column (first (getf constraint :columns)))
+               ;; The constraint may still sit on a declared column — a
+               ;; field that lost its :target — and then names it.
+               (field (loop for (field-key . field-def) in fields
+                        when (string= (getf field-def :name-sql) column)
+                        return field-key)))
+          (push
+            (drift-entry :foreign-key-mismatch type-key table
+              :field field
+              :column column
+              :reason :unexpected
+              :constraint (getf constraint :constraint-name)
+              :actual (list :target (getf constraint :target-table)
+                      :delete-action (getf constraint :delete-action)
+                      :key-count (getf constraint :key-count))
+              :hint (format nil
+                      "alter table ~a drop constraint ~a (or restore the ~
+                       field's :target)"
+                      table (getf constraint :constraint-name)))
+            drift)))
+    (nreverse drift)))
+
+(defun column-drift (model type-key table columns indexes foreign-keys
+                     added-fields)
+  ":private: Drift between the compiled TYPE-KEY and its existing TABLE,
+read from the post-add catalog — COLUMNS, INDEXES and FOREIGN-KEYS are
+the three db-table-* probes of TABLE, taken after add-missing-columns
+ran. Only columns that stand are compared, so a column this pass added
+is never reported missing, and its inline foreign key is compared
+against the catalog that holds it. ADDED-FIELDS names the field keys
+this pass added. Checked: column type and effective nullability, columns
+the model no longer declares, unique coverage, and foreign-key shape,
+target and delete action."
+  (let ((fields (standing-column-fields model type-key columns)))
+    (append
+      (existing-column-drift type-key table fields columns)
+      (extra-column-drift model type-key table columns)
+      (unique-index-drift type-key table fields indexes)
+      (foreign-key-drift model type-key table fields foreign-keys
+        added-fields))))
+
+(defun identity-index-name (table)
+  ":private: The name create-table-sql gives the identity index of
+TABLE."
+  (format nil "ix_~a_identity" table))
+
+(defun identity-index-drift (model type-key table indexes)
+  ":private: Drift of TABLE's identity index: ix_<table>_identity must
+stand with exactly the model's identity columns, in order, as a unique,
+valid, whole-table index of plain columns — and must not stand when the
+model has no identity field. A list of one entry naming the first
+failing check (:missing, :unexpected, :not-unique, :invalid, :partial,
+:expression or :columns), or NIL — a list, like every other drift
+function, because create-tables appends the lists. An rbac-owned table
+is never checked. No index is created, replaced or dropped here: that
+DDL is hand SQL until \"Separate index creation\" lands."
+  (unless (rbac-owned-type-p model type-key)
+    (let* ((expected (model-identity-columns model type-key))
+           (name (identity-index-name table))
+           (rows (remove-if-not
+                   (lambda (row) (string= (getf row :index-name) name))
+                   indexes))
+           (actual (mapcar (lambda (row) (getf row :column-name))
+                     (sort (copy-list rows) #'<
+                       :key (lambda (row) (getf row :ordinal)))))
+           (reason (cond
+                     ((and expected (null rows)) :missing)
+                     ((and (null expected) rows) :unexpected)
+                     ((and expected rows)
+                       (cond
+                         ((notevery (lambda (row) (getf row :is-unique)) rows)
+                           :not-unique)
+                         ((notevery (lambda (row) (getf row :is-valid)) rows)
+                           :invalid)
+                         ((some (lambda (row) (getf row :is-partial)) rows)
+                           :partial)
+                         ((some (lambda (row)
+                                  (sql-null-p (getf row :column-name)))
+                            rows)
+                           :expression)
+                         ((not (equal actual expected)) :columns)))))
+           (hint (case reason
+                   (:unexpected
+                     (format nil "drop index ~a (the model has no identity ~
+                                  field on this type)"
+                       name))
+                   (:expression
+                     (format nil
+                       "drop index ~a; create unique index ~a on ~a ~
+                        (~{~a~^, ~}) over plain columns"
+                       name name table expected))
+                   ((nil)
+                     nil)
+                   (t
+                     (format nil
+                       "drop index ~a; create unique index ~a on ~a ~
+                        (~{~a~^, ~})"
+                       name name table expected)))))
+      (when reason
+        (list
+          (drift-entry :identity-index-mismatch type-key table
+            :index name :reason reason
+            :expected expected :actual actual
+            :hint hint))))))
+
+(defun sync-existing-table (model type-key)
+  ":private: Bring the existing table of TYPE-KEY up to the compiled
+MODEL, then read what still differs. Adds the nullable columns the table
+lacks (add-missing-columns), then compares the post-add catalog — probed
+again after the adds, so a just-added foreign key is checked against the
+catalog that holds it, not the one taken before. Returns (values added
+drift index-snapshot): the columns added, the drift entries (not yet
+logged), and the post-add db-table-indexes rows the caller compares the
+identity index against. An rbac-owned type gains nothing and is checked
+for nothing: (values nil nil nil)."
+  (if (rbac-owned-type-p model type-key)
+    (values nil nil nil)
+    (let ((table (u:tree-get model type-key :table-name)))
+      (multiple-value-bind (added drift)
+          (add-missing-columns model type-key table
+            (db-table-columns table))
+        (let ((columns (db-table-columns table))
+              (indexes (db-table-indexes table))
+              (foreign-keys (db-table-foreign-keys table)))
+          (values added
+            (append drift
+              (column-drift model type-key table columns indexes
+                foreign-keys
+                (mapcar (lambda (entry) (getf entry :field)) added)))
+            indexes))))))
+
+(defun report-schema-drift (entry)
+  ":private: Log one drift ENTRY with pl:pwarn and return it. Non-fatal
+by design: report-e would abort the reload and silence every independent
+add after it. The report repeats on every pass until hand SQL resolves
+what it names."
+  (apply #'pl:pwarn :in "create-tables" :state "schema drift" entry)
+  entry)
+
 (defun create-tables ()
+  ":private: Create the compiled model's missing tables (with their
+triggers and indexes) and reconcile the tables that already stand:
+each Data UI-managed one gains the nullable columns the model declares
+and it lacks — existing rows survive — and is then drift-checked
+against the model (sync-existing-table, identity-index-drift). What the
+pass does not apply is left for hand SQL. Returns
+(:added <entries> :drift <entries>) in DDL order, or
+(:added nil :drift nil) on a clean pass; every add is logged once with
+pl:pinfo and every drift entry once with pl:pwarn."
   (loop with m = *compiled-model*
+    with all-added = nil and all-drift = nil
     for type-key in (type-ddl-order m (existing-db-tables))
     ;; Rollup (measure shape) and page shape: no physical table,
     ;; nothing to create. Do not probe information_schema with a
@@ -7367,21 +7946,40 @@ cycle's types when the walk stalls."
             (index (u:tree-get m type-key :create-table-sql :index))
             (sort-indexes (u:tree-get m type-key :create-table-sql
                             :sort-index)))
-      (unless (a:with-rbac (*rbac*)
-                (a:rbac-query
-                  (list
-                    "select 1 from information_schema.tables where table_name = $1"
-                    table-name)
-                  :single))
-        (a:with-rbac (*rbac*)
-          (db:query table)
-          (db:query trigger)
-          (when index (db:query index))
-          (when sort-indexes
-            (loop for ddl in sort-indexes do (db:query ddl))))
-        (pl:pdebug :in "create-tables"
-          :state "added tables, indexes, and triggers"
-          :table table-name :type-key type-key)))))
+      (cond
+        ((a:with-rbac (*rbac*)
+           (a:rbac-query
+             (list
+               "select 1 from information_schema.tables
+                where table_schema = 'public' and table_name = $1"
+               table-name)
+             :single))
+          (multiple-value-bind (added drift index-snapshot)
+              (sync-existing-table m type-key)
+            ;; Extension point, for "Separate index creation": its
+            ;; every-pass index DDL goes HERE — after column sync, so a
+            ;; newly added sortable column exists to index, and before
+            ;; identity-index-drift, so an identity index it has just
+            ;; created is not reported absent. This pass runs no index
+            ;; DDL: it compares the identity index on the post-sync
+            ;; snapshot and reports.
+            (let ((index-drift (identity-index-drift m type-key
+                                table-name index-snapshot)))
+              (setf all-added (nconc all-added added)
+                all-drift (nconc all-drift
+                            (mapcar #'report-schema-drift
+                              (append drift index-drift)))))))
+        (t
+          (a:with-rbac (*rbac*)
+            (db:query table)
+            (db:query trigger)
+            (when index (db:query index))
+            (when sort-indexes
+              (loop for ddl in sort-indexes do (db:query ddl))))
+          (pl:pdebug :in "create-tables"
+            :state "added tables, indexes, and triggers"
+            :table table-name :type-key type-key))))
+    finally (return (list :added all-added :drift all-drift))))
 
 (defun type-resource-name (type-key)
   (format nil "type-~(~a~)" type-key))

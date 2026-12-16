@@ -1,28 +1,70 @@
 # Migrations
 
-How to change a model whose data you want to keep. "Migration" here means the manual discipline — snapshot, reload, hand SQL — not an automated engine (see the backlog item "Migrations when the model changes" for that; it is not built).
+How to change a model whose data you want to keep. The reload path does part of the work itself — it creates a missing table and adds a missing nullable column, rows intact — and reports everything else it finds out of step, which is hand SQL. "Migration" here is the discipline around both: snapshot first, reload, read the report, hand SQL for what it names.
+
+## The common case: adding a nullable field
+
+Four steps and no SQL, on a deployed app whose data you want to keep:
+
+1. **Snapshot the app** — `scripts/data-ui snapshot save prd-<name>-<stamp> prd:<name>` from the deploy host, `stg:<profile>` on staging. The save is downtime-free.
+2. **Add the field to the model** with no `:not-null t`, and bump `:version`.
+3. **Deploy as usual** — `scripts/publish-data-ui`, then `scripts/data-ui deploy <name>`. For a staging or demo profile, push the model to `private` and run `scripts/data-ui staging update` instead — and `scripts/data-ui staging activate-modelbank` for Model Bank, whose unit an update does not restart.
+4. **Read the log once the app is up** — `kubectl -n dataui-<name> logs deploy/dataui-<name>`, or the unit's journal for a profile. Each column the start added is one info line, `"state":"added column"`.
+
+The new process adds the column when it starts, and every existing row stays, reading NULL or the field's `:default`. A `:default` rides along, and so does a `:target` reference field, as column plus foreign key. There is no `heal-model` to call and no SQL to run: the deploy is the restart.
+
+A change that is only a nullable field leaves no `"state":"schema drift"` line. A warning names something else in that database that disagrees with the model — a `:not-null t` field, which is reported and not added, or a `:unique t` one, which gets its column but not its index — and its `:hint` holds the SQL. The warning repeats on every start until that SQL is done.
+
+The reason each step is there, the staging and restore notes, and what a `:default` costs on a large table are in [Production: adding a nullable field](#production-adding-a-nullable-field). Everything harder starts at [What the reload adds, and what it reports](#what-the-reload-adds-and-what-it-reports).
+
+## Engine facts
 
 Every recipe on this page rests on four engine facts, verified in `lisp/model.lisp` and `lisp/database.lisp`:
 
 - `set-model` compiles the file on disk, and when a model is already loaded it first runs `reset-tables`, dropping every user table of the loaded model. The drop is guarded by `(when *compiled-model* …)` — a fresh process (no model compiled yet) skips it. The reset also deletes the dropped tables' row resources first — one pre-drop statement over the row-resourced set derived from the compiled model (the same `:id` → `:resources` fields that generated the FKs), so a warm `set-model` no longer orphans them. Resources orphaned before this fix are not cleaned here: the sweep items own those.
-- `heal-model` re-runs `set-model`'s idempotent tail against the already-compiled model: create missing tables, ensure roles, add resources. It never drops, but it also cannot load a different model file — it has no argument. Same model only.
-- `create-tables` probes `information_schema` per table and creates only what is missing. It never alters an existing table: changed columns, constraints, and identity indexes in an existing table are invisible to it, and `create index if not exists` skips an index whose name already exists even when its column list changed.
+- `heal-model` re-runs `set-model`'s idempotent tail against the already-compiled model: create missing tables, add missing nullable columns and report the rest of the drift, ensure roles, add resources. It never drops, but it also cannot load a different model file — it has no argument. Same model only.
+- `create-tables` probes `information_schema` per table. A missing table is created whole. A table that already stands is reconciled with the compiled model: each column the model declares and the table lacks is added (`alter table … add column` — nullable, with its default and, for a `:target` field, its foreign key) and every row stays. Nothing else about an existing table is changed: a changed column type or nullability, a leftover column, a missing unique or foreign-key constraint, and the identity index are reported, never applied (the list is in [What the reload adds, and what it reports](#what-the-reload-adds-and-what-it-reports)), and `create index if not exists` still skips an index whose name already exists even when its column list changed. The seven rbac-owned base tables — `users`, `roles`, `permissions`, `resources` and their three join tables — are neither added to nor reported: rbac initializes them, and they intentionally differ from the base model. `settings` and the other built-ins are Data UI's own and are reconciled like any other table.
 - A snapshot restore replaces the entire `public` schema (`DROP SCHEMA public CASCADE; CREATE SCHEMA public`), then `pg_restore`s the dump, re-stamps the destination's admin password, and runs the automatic post-restore orphan sweep (deleting restore-carried orphan `resources` rows; a NOT-SAFE verdict exits nonzero with the database still the dump — see `docs/snapshots.md` → the orphan-sweep section). Snapshots carry data and files, never code. Each restore saves the destination's pre-restore state to the `<name>-prerestore` slot and can be undone by restoring that.
 
 Consequences:
 
-- A **changed column type**, a **renamed or dropped field**, or a **changed identity index** is never applied to an existing table — that is hand SQL (the worked example below shows the shape).
+- A **new nullable field on an existing type** needs no SQL: the reload adds the column, and existing rows read its default, or NULL when it has none.
+- A **changed column type**, a **NOT NULL field the table lacks**, a **renamed or dropped field**, a **changed unique or foreign-key shape**, or a **changed identity index** is never applied to an existing table — that is hand SQL, and the reload's report names each one (the worked example below shows the shape).
 - A **new type** or **new field on a new join table** needs no SQL at all: the reload path creates what is missing.
-- Dropping a field from the model does not drop the column. The column stays (NOT NULL constraints included) until dropped by hand, and inserts that omit it only work while the column is nullable or has a default.
-- Until the backlog item "Load a changed model without dropping tables" lands, loading a changed model over live data requires a fresh process — that is the nil guard doing the work. After it lands, `(heal-model "backlog")` (or equivalent) replaces the restart step.
+- Dropping a field from the model does not drop the column. The column stays (NOT NULL constraints included) until dropped by hand — reported as `:extra-column` — and inserts that omit it only work while the column is nullable or has a default.
+- Loading a changed model file over live data requires a fresh process — that is the nil guard doing the work, and `heal-model` cannot replace the restart because it cannot re-read the file.
+
+## What the reload adds, and what it reports
+
+`create-tables` runs on every reload — `set-model` on a fresh process and `heal-model` on a live image — and returns a report, `(:added <entries> :drift <entries>)`, in DDL order: `(:added nil :drift nil)` on a clean pass. `set-model` returns it as its **second** value (its type/table summary stays the first); `heal-model` returns it. Each add is logged once at info and each drift entry once as a **warning**, both under `in=create-tables`, so the app's log shows what a deploy left for hand SQL without anyone diffing the model against the table. In the log's jsonl an add reads `"in":"create-tables","state":"added column",…` at severity `info`, and a drift entry `"in":"create-tables","state":"schema drift","kind":"…",…,"hint":"…"` at severity `warn` — so a grep for `"state":"schema drift"` lists everything a start left undone.
+
+**Added, no SQL needed.** On a table that already stands (any Data UI-managed table: user types, joiners, `:settings` and the other built-ins), every model field whose column the table lacks, provided the field is nullable, is not the primary key, and has one of the six column types (`text`, `integer`, `real`, `boolean`, `uuid`, `timestamp`). The column arrives nullable: existing rows read the declared default, or NULL when there is none. A nullable `:target` field arrives as column and foreign key in one statement, with its declared `ON DELETE` action, and its target type may be declared anywhere — `type-ddl-order` creates a new target table before the table that references it. A missing table (a new type, a new joiner) is still created whole with its triggers and indexes.
+
+**Reported, left for hand SQL.** Each entry carries `:type-key`, `:table`, and `:field` / `:column` where they apply, expected and actual values, and a `:hint`.
+
+| `:kind` | What stands | Hand SQL |
+|---|---|---|
+| `:missing-not-null-column` | A `:not-null t` field with no column — not added even with a default | `alter table … add column … not null` after a default or a backfill |
+| `:missing-primary-key-column` | A primary-key field with no column | rebuild the table by hand |
+| `:unknown-column-type` | A missing field whose type is not one of the six | add the column by hand |
+| `:column-type-mismatch` | A column whose `data_type` is not the model's (`:expected`, `:actual`) | `alter table … alter column … type …` |
+| `:column-nullability-mismatch` | A column whose NOT NULL differs from the model's (`:expected`, `:actual`: `"NO"` or `"YES"`) | `alter column … set not null` / `drop not null` |
+| `:extra-column` | A column the model no longer declares — a dropped field, the old side of a rename, a hand-added column; `:not-null-no-default t` when it rejects inserts that omit it | `alter table … drop column …` |
+| `:unique-index-missing` | A `:unique t` column with no single-column unique index — a column just added is one until its index exists | `create unique index …` |
+| `:foreign-key-mismatch` | A `:target` field's constraint is `:missing`, declared `:multiple` times, `:composite`, aims at the wrong `:target`, or has the wrong `:delete-action`; `:unexpected` when a constraint names a column the model does not give a `:target` | drop and re-add the constraint |
+| `:identity-index-mismatch` | `ix_<table>_identity` is `:missing`, `:unexpected`, `:not-unique`, `:invalid`, `:partial`, `:expression`-keyed, or lists other `:columns` than the model's identity | drop and re-create the index |
+
+Reports repeat on every pass until hand SQL resolves them. Two things are deliberately not compared: default expressions on existing columns (Postgres rewrites what it stores — `'false'` to `false`, casts on text — so a textual compare would warn forever), and every index other than the identity index and unique coverage. Sort indexes on existing tables are neither created nor reported.
+
+There are no transactions around the pass: an add that fails stops the reload there, and the adds before it stand. That is safe to re-run — a completed add is present on the next pass and an uncompleted one is still absent — but sequence the hand SQL the same way.
 
 ## Which reload call, when
 
 Situation → call:
 
-- **Fresh process, changed model file** (the migration path): `(set-model "backlog")`. No model is compiled, so the drop is skipped; `create-tables` creates the missing tables; hand SQL finishes what it cannot.
-- **Live image, same model, drift to heal** (after a restore onto a running image, or engine code gained a new system table): `(heal-model)`. Catches the schema up to the compiled model without dropping anything.
-- **Live image, changed model file**: restart the process, then `set-model` (the fresh-process case). There is no one-call path today — that is the gap the backlog item names. A second `set-model` in the live image drops the loaded model's tables, restored rows included.
+- **Fresh process, changed model file** (the migration path): `(set-model "backlog")`. No model is compiled, so the drop is skipped; `create-tables` creates the missing tables and adds the missing nullable columns, and its report is `set-model`'s second value; hand SQL finishes what the report names.
+- **Live image, same model, drift to heal** (after a restore onto a running image, or engine code gained a new system table): `(heal-model)`. Catches the schema up to the compiled model without dropping anything — missing tables created, missing nullable columns re-added — and returns the same report.
+- **Live image, changed model file**: restart the process, then `set-model` (the fresh-process case). There is no one-call path today: `heal-model` takes no file argument. A second `set-model` in the live image drops the loaded model's tables, restored rows included.
 - **Just re-reading the same file after an edit that keeps all tables and columns**: a restart is still the safe answer. `heal-model` alone does not re-read the file; a bare `set-model` on a live image drops the tables.
 
 Never `reset-database` or `reset-to-model` over data you want to keep — both drop everything.
@@ -61,9 +103,15 @@ The dev database is throwaway: `repl` and `db` remove the container and its volu
    (set-model "backlog")
    ```
 
-   `*compiled-model*` is nil, so `reset-tables` is skipped and your restored rows survive. `create-tables` creates the tables the new model adds (a new joiner, say) and leaves existing tables untouched.
+   `*compiled-model*` is nil, so `reset-tables` is skipped and your restored rows survive. `create-tables` creates the tables the new model adds (a new joiner, say), adds each missing nullable column to the tables that already stand, and returns its report as `set-model`'s second value. The same events are logged — one info line per column added, one warning per drift entry, in `tests/repl.log` unless `LOG_FILE` says otherwise — but the report is the list to work from:
 
-6. **Hand SQL for what the compiler cannot change in place** — via `scripts/data-ui psql` (the REPL's own container; no separate `db` session needed). Column types, identity indexes, dropped columns, NOT NULL relaxations. The worked example below is exactly this step.
+   ```lisp
+   (multiple-value-bind (summary report) (set-model "backlog")
+     report)
+   ;; => (:ADDED (...) :DRIFT (...)) — (:ADDED NIL :DRIFT NIL) once the schema matches
+   ```
+
+6. **Hand SQL for what the report names** — via `scripts/data-ui psql` (the REPL's own container; no separate `db` session needed). A new nullable field is not on this list: step 5 added it. What stays manual is every `:drift` entry — a NOT NULL or primary-key column, a column type, an identity or unique index, a foreign key on an existing column, a dropped column — and each entry's `:hint` holds the statement's shape ([What the reload adds, and what it reports](#what-the-reload-adds-and-what-it-reports)). Then `(heal-model)`: it returns the same report and drops nothing, and a clean `(:added nil :drift nil)` says nothing the report looks at is left. The worked example below is exactly this step.
 
 7. **Verify, then save the result under a new name** so the pre-migration snapshot stays untouched (in the backlog run below: `dev-backlog-1` beside `dev-backlog`):
 
@@ -73,11 +121,24 @@ The dev database is throwaway: `repl` and `db` remove the container and its volu
 
    The moment the REPL exits, the volume is gone; if you skip this step the migrated state dies with the session.
 
+## Production: adding a nullable field
+
+A deploy is the fresh-process recipe with nothing left to do by hand. The new image is a new process — `main` calls `set-model`, `*compiled-model*` is nil, so the drop is skipped — and it starts against the instance's own database, which a redeploy keeps (`docs/deployment.md` → Update or take down a deployed app). What that process does to the old tables is what the dev recipe's step 5 does. A staging or demo profile is the same: its unit's restart is a fresh process reading the staging checkout's model.
+
+1. **Snapshot first.** `scripts/data-ui snapshot save prd-<name>-<stamp> prd:<name>` from the deploy host — the save is downtime-free, and the grammar is `docs/snapshots.md`. There is no transaction around the pass: an add PostgreSQL refuses stops the start-up there (the app does not come up), and the adds before it stand. The snapshot is the way back.
+2. **Edit the model.** Add the field nullable — no `:not-null t`, not the primary key, one of the six column types. A `:default` may ride along (existing rows read it), and so may a `:target` with its `on delete` action. Bump `:version`: the deploy names its tag and release directory from it.
+3. **Commit, publish, deploy.** The usual update — `scripts/publish-data-ui`, then `scripts/data-ui deploy <name>`.
+4. **Read the log once the app is up** — `kubectl -n dataui-<name> logs deploy/dataui-<name>` for a deploy, the unit's journal for a profile. Every column the pass added is one info line and every drift entry one warning, all under `in=create-tables`. A change that is only a nullable field leaves no `schema drift` line and needs no SQL. A `schema drift` warning is not about the field just added — it is something else in that database disagreeing with the model (a table older than this code, a column changed by hand, a dump restored from an earlier model): its `:hint` names the SQL, and the warning repeats on every start until the hand SQL is done.
+
+A `prd:` restore ends in a fresh process as well, so no `heal-model` follows it. A restore onto a *live* image is the next section.
+
+`alter table … add column` takes a brief exclusive lock on the table. A default PostgreSQL does not count as volatile — a constant, `now()` — is filled in without touching the rows; a volatile one (`uuid_generate_v4()`) rewrites every row (checked on this project's PostgreSQL 16), which on a large table is a maintenance-window change rather than a routine deploy.
+
 ## Restoring onto a live image
 
 `snapshots.md` says "Postgres up, REPL down — never drop `public` under a live REPL connection pool". In practice (verified by repeated use on the dev image), restoring into a running Slime-connected REPL works: the restore drops and rebuilds `public` under the app's connection pool, and the image carries on. The documented caution dates from before that was exercised. Two real effects to plan around:
 
-- **Everything the dump predates vanishes** — tables and RBAC rows introduced by newer engine code (the `usage` table after the action-log work, for example). That is what `(heal-model)` is for; run it after any restore onto a live image. Never `set-model` there — its `reset-tables` drops the loaded model's user tables, the just-restored rows included. (A fresh process needs neither: the nil guard skips the drop at startup.)
+- **Everything the dump predates vanishes** — tables and RBAC rows introduced by newer engine code (the `usage` table after the action-log work, for example). That is what `(heal-model)` is for; run it after any restore onto a live image. Never `set-model` there — its `reset-tables` drops the loaded model's user tables, the just-restored rows included. (A fresh process needs neither: the nil guard skips the drop at startup.) `heal-model` returns the same report as a fresh `set-model`: the tables and columns it had to re-create are under `:added`, and anything else it found out of step — a column the dump predates that is NOT NULL, say — is under `:drift`, for hand SQL.
 - **The live image is now serving the old compiled model against the restored schema.** Restoring does not recompile anything. Same-model drift → `heal-model`; changed model file → restart into the dev recipe above.
 
 Also note the shape `snapshots.md` recommends for dev restores — "quit the REPL, keep Postgres up via `scripts/data-ui db`, restore" — cannot hand the data to a REPL afterwards: `repl` refuses to start while `db`'s Postgres holds 5444, and `db` removes the volume on exit. Either restore onto the live REPL (as above) or use the fresh-REPL order of the dev recipe (start `repl` first, then restore into it).
@@ -95,7 +156,7 @@ What the reload path did automatically, per the engine facts above:
 - `rt_item_plans` (columns `item_id`, `plan_id`, both `references … on delete cascade`) — created by `create-tables`, because the table did not exist in the restored dump.
 - Roles, type resources, settings — healed by the same tail.
 
-What it could not do, and the hand SQL for each:
+What it could not do, and the hand SQL for each. (The migration ran before the reload added columns and reported drift. Run today, the report names two of the three before any of them is done: the identity index as an `:identity-index-mismatch` whose `:reason` is `:columns`, and — from the reload that removes `:item` from `:plans` — the old column as an `:extra-column` with `:not-null-no-default t` and the constraint on it as an `:unexpected` `:foreign-key-mismatch`, each with a `:hint`. The backfill is data, which no schema report sees.)
 
 - **The identity index.** The restored `rt_plans` still carried the old two-column index `ix_rt_plans_identity (plan_title, plan_item)`; the compile emits `create unique index if not exists ix_rt_plans_identity on rt_plans (plan_title)`, which no-ops because the name exists. The 46 plan titles are distinct, so the replacement is safe on this data (check yours first — a duplicate title is a data problem the old index was hiding):
 
@@ -129,6 +190,6 @@ Finally, snapshot the result under a new name (in the actual run: `snapshot save
 
 ## Out of scope
 
-- No ALTER synthesis, column-type changes, or constraint migration — hand SQL, forever (for now).
+- Beyond `alter table … add column` for a nullable column, no ALTER synthesis: no column-type, nullability or default change, no index or constraint created, replaced or dropped on an existing table, no column dropped or renamed. The reload reports each and leaves the SQL to you (for now).
 - No transactions around any of this: a failed hook or SQL statement does not roll back prior side effects (`docs/hook-registry.md` → MVP caveat). Sequence destructive steps so a failure leaves the database re-runnable (the backfill above is idempotent for exactly this reason).
 - YAML/JSON model input, model versioning machinery, and automatic model-change detection — all post-MVP backlog items.
