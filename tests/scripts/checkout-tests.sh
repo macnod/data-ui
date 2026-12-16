@@ -5814,6 +5814,7 @@ s3_seed_object() { # s3_seed_object KEY CONTENT
 
 run_backlog_backup() { ( backup_env; cd "$H" && exec "$REPO_ROOT/ops/backlog-backup" "$@" 2>&1 ); }
 run_scenebook_backup() { ( backup_env; cd "$H" && exec "$REPO_ROOT/ops/scenebook-backup" "$@" 2>&1 ); }
+run_blog_backup() { ( backup_env; cd "$H" && exec "$REPO_ROOT/ops/blog-backup" "$@" 2>&1 ); }
 
 test_recover_backlog_hourly_expiry_and_fallback() {
     # Hourly newest is INCOMPLETE (no files tar) → the older complete
@@ -5885,6 +5886,50 @@ test_recover_scenebook_tiers_and_age_gap() {
     # No complete daily → die.
     rm -rf "$STUB/s3/data-ui-backups-232168665831/evo-x2/scenebook"
     expect_die "no complete daily" run_scenebook_backup recover
+}
+
+test_recover_blog_prod2_hourly_then_daily() {
+    # The website is prod-2's alone, in Backlog's shape: hourly full
+    # triples and a daily promotion under prod-2/blog/, named
+    # prd-blog-<ts>. The location verb prints that prefix; the newest
+    # complete hourly wins while the tier lives; with the hourly
+    # expired, the newest complete daily is downloaded into the pool;
+    # a complete set under another app's prefix does not satisfy it.
+    s3_seed_object prod-2/blog/hourly/prd-blog-20261216-1100.dump d1
+    s3_seed_object prod-2/blog/hourly/prd-blog-20261216-1100.files.tar.gz t1
+    s3_seed_object prod-2/blog/hourly/prd-blog-20261216-1100.meta m1
+    s3_seed_object prod-2/blog/daily/prd-blog-20261216-0300.dump d3
+    s3_seed_object prod-2/blog/daily/prd-blog-20261216-0300.files.tar.gz t3
+    s3_seed_object prod-2/blog/daily/prd-blog-20261216-0300.meta m3
+    local POOL="$H/state/snapshots"
+    local out
+    out=$(BACKUP_SITE=prod-2 run_blog_backup location) || fail "location failed: $out"
+    assert_eq "$out" "s3://data-ui-backups-232168665831/prod-2/blog" \
+        "location prints the website's own prefix"
+    out=$(BACKUP_SITE=prod-2 run_blog_backup recover --check) || fail "recover --check failed: $out"
+    assert_contains "$out" "recovery set: prd-blog-20261216-1100 (tier hourly" \
+        "the newest complete hourly triple wins"
+    assert_contains "$out" "s3://data-ui-backups-232168665831/prod-2/blog" \
+        "the set is read from prod-2/blog"
+    assert_no_file "$POOL/prd-blog-20261216-1100.dump" "--check downloads nothing"
+    # Hourly expired → the newest complete daily, staged in the pool.
+    rm -rf "$STUB/s3/data-ui-backups-232168665831/prod-2/blog/hourly"
+    out=$(BACKUP_SITE=prod-2 run_blog_backup recover) || fail "daily fallback failed: $out"
+    assert_contains "$out" "prd-blog-20261216-0300 (tier daily"
+    assert_contains "$out" "restore: prd-blog-20261216-0300"
+    assert_contains "$out" "snapshot restore prd-blog-20261216-0300 prd:blog" \
+        "the printed follow-up targets the website's instance"
+    assert_file "$POOL/prd-blog-20261216-0300.dump" "recover downloads into the pool"
+    assert_file "$POOL/prd-blog-20261216-0300.files.tar.gz"
+    assert_file "$POOL/prd-blog-20261216-0300.meta"
+    # No website set, but a complete Backlog one beside it → die: the
+    # script reads its own prefix only.
+    rm -rf "$STUB/s3/data-ui-backups-232168665831/prod-2/blog"
+    s3_seed_object prod-2/backlog/daily/prd-backlog-20261216-0300.dump b1
+    s3_seed_object prod-2/backlog/daily/prd-backlog-20261216-0300.files.tar.gz b2
+    s3_seed_object prod-2/backlog/daily/prd-backlog-20261216-0300.meta b3
+    expect_die "no complete recovery set" env BACKUP_SITE=prod-2 run_blog_backup recover
+    assert_no_file "$POOL/prd-backlog-20261216-0300.dump" "another app's set is never staged"
 }
 
 # ---------------------------------------------------------------------------
@@ -6880,6 +6925,7 @@ main() {
 
     t recover_backlog_hourly_expiry_and_fallback
     t recover_scenebook_tiers_and_age_gap
+    t recover_blog_prod2_hourly_then_daily
 
     t aws_fence_stops_every_match
     t aws_fence_mixed_shutting_down_waits

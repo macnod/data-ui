@@ -410,7 +410,7 @@ post_image() {
     [[ -d /data/data-ui/repos/production/ops ]] && ops_src=/data/data-ui/repos/production/ops
     sudo -u "$MACNOD_USER" mkdir -p "/home/${MACNOD_USER}/bin"
     local unit
-    for unit in backlog-backup scenebook-backup; do
+    for unit in backlog-backup scenebook-backup blog-backup; do
         sudo -u "$MACNOD_USER" ln -sfn "${ops_src}/${unit}" \
             "/home/${MACNOD_USER}/bin/${unit}"
     done
