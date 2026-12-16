@@ -8,7 +8,7 @@ For the surrounding machinery — environments, HAProxy, TLS — see [deployment
 
 ## `data-ui`
 
-Commands may be run from any directory. Each verb runs from the invoking script's own canonical checkout (the parent of `scripts/`), so caller cwd never selects another checkout's SQL, models, or ASDF system; the routine staging verbs (`profile`, `e-demo`, `demo`, named `repl`/`db`/`psql`, `staging activate-modelbank` / `modelbank-orphans` / `modelbank-running`, and snapshot verbs with a `stg:` address) route to the staging checkout at `$STAGING_CHECKOUT` automatically and never fetch — if no staging clone exists yet they tell you to run `scripts/data-ui staging update` first. `tests`, `debug`, and `field` never route; snapshot `dev:` and `prd:` addresses stay on the invoking script. The `item` verbs never route either: they are the launcher of the clone they run from, and the same six dev verbs behave differently inside an item's clone (see [Item environments](#item-environments)).
+Commands may be run from any directory. Each verb runs from the invoking script's own canonical checkout (the parent of `scripts/`), so caller cwd never selects another checkout's SQL, models, or ASDF system; the routine staging verbs (`profile`, `e-demo`, `demo`, named `repl`/`db`/`psql`, `staging activate-modelbank` / `modelbank-orphans` / `modelbank-running`, and snapshot verbs with a `stg:` address) route to the staging checkout at `$STAGING_CHECKOUT` automatically and never fetch — if no staging clone exists yet they tell you to run `scripts/data-ui staging update` first. `tests`, `debug`, and `field` never route; snapshot `dev:` and `prd:` addresses stay on the invoking script. The `item` verbs never route either: they are the launcher of the clone they run from, and the same six dev verbs behave differently inside an item's clone (see [Item environments](#item-environments)). `deploy` and `deploy-from-modelbank` never route either (both delegate production selection to the production checkout); `deploy-from-modelbank` is evo-x2-only — it reads the Model Bank rows there, and a production-only site refuses it.
 
 ### Synopsis
 
@@ -259,6 +259,31 @@ Deployment state (rendered manifests, `ports.lock`, per-instance secrets, orphan
     scripts/data-ui deploy todos
     scripts/data-ui deploy todos --from private/master
     DRY_RUN=1 scripts/data-ui deploy todos
+
+#### `deploy-from-modelbank`
+
+    scripts/data-ui deploy-from-modelbank <row-name> [--site evo-x2|prod-2] [--from REMOTE/BRANCH]
+
+Deploys a model straight from its Model Bank row, with no handoff file. On `evo-x2` (`STAGING_HOST`) the verb finds the `:models` row by its name (`model_name`, free text — `SceneBook`, `Mel's App`), reads the row's `:model` text from Model Bank's own PostgreSQL database through the `modelbank` host profile, stages the exact bytes as a private mode-600 `MODEL_FILE`, and hands it to the `deploy` path above unchanged. It is the CLI counterpart of the Deploy button (which is UI-triggered and site-blind): the first brick of "production models live in Model Bank".
+
+**Behavior:**
+
+- **Read-only against Model Bank, and local to evo-x2.** One parameterized `SELECT`, through the database keys of Model Bank's `profile.env`, in a subshell — `load_profile` is never called, so none of Model Bank's secrets, database name, or directories reach the deploy's environment. Nothing is written to Model Bank: `model_deploy_status` belongs to its worker and secrets to its `:secrets` table. The verb refuses to run anywhere but `STAGING_HOST`, and a production-only site (prod-2) refuses it at its boundary.
+- **The deploy operand is the model's declared `:name`, not the row name.** The verb reads `:name` from the staged text (through `lisp/deployment.lisp`, before any Git or network work), validates it as a deploy operand, and passes it to `deploy`, which re-checks it — the `:name` equality and the canonical-collision refusal — exactly as for any `MODEL_FILE` deploy.
+- **Every deploy gate applies unchanged:** regular file, ≤ 1 MiB (checked before SBCL starts), SHA-256 snapshot and candidate verification, `:name`/`:title`/`:version`/`:domain`, the compile gate, the canonical-collision refusal, the production lock, the curated build context, both health gates, and promotion to `models/local/<name>.lisp` only after both. `DRY_RUN=1`, `REBUILD=1`, and `MOVE=1` behave as for `deploy`.
+- **`--site` selects the production site** (default `evo-x2`). `--site prod-2` rides the same SSH/scp handoff as `DEPLOY_HOST=prod-2 MODEL_FILE=... scripts/data-ui deploy <name>` (only operator-set variables cross), and an unpublished deploy still needs `scripts/data-ui cutover <name>` on prod-2. Without `--site`, an exported `DEPLOY_HOST` that names another site is refused rather than silently ignored in favor of the default: pass `--site`, or unset `DEPLOY_HOST`.
+- **`--from` selects the source** exactly as `deploy --from` does (default `public/master`).
+- **Refused before any database, temp-file, Git, or SSH work:** a missing or empty row name, unknown or malformed options (`--site=x` and `--from=x` spellings, duplicates, a site other than `evo-x2` or `prod-2`), and an ambient `MODEL_FILE` — the model always comes from the row; unset it, or use `deploy` with `MODEL_FILE`.
+- **No leftover files.** The staged copy is removed on every exit — success, a refusal, a failed deploy, `SIGINT`, `SIGTERM` — including after a local deploy's `exec` into the production script.
+
+A row that does not exist, whose `:model` is empty (`NULL` or `""`), does not read as a model, has no `:name`, or declares a `:name` that is not a deploy operand is refused before anything is deployed, with the row named in the message.
+
+**Examples:**
+
+    scripts/data-ui deploy-from-modelbank SceneBook
+    scripts/data-ui deploy-from-modelbank "Mel's App" --site prod-2
+    scripts/data-ui deploy-from-modelbank SceneBook --from private/master
+    DRY_RUN=1 scripts/data-ui deploy-from-modelbank SceneBook
 
 #### `delete`
 

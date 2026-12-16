@@ -249,6 +249,7 @@ Remember that `scripts/data-ui deploy` never builds from your development checko
 
   If you are deploying to `evo-x2` and do not want to publish to the public repository yet, you can skip `publish-data-ui` and pass `--from private/master` to `deploy` in step 9. (Deploys to `prod-2` pull `public` over anonymous HTTPS, so committed models destined for `prod-2` must be published to `public/master`.)
 - **Local-only model (`models/local/<name>.lisp`, or any regular non-symlink file ≤ 1 MiB):** leave the file uncommitted and pass it with `MODEL_FILE=...` in steps 8 and 9. Make sure no canonical `models/<name>.lisp` with the same name exists upstream — the deploy refuses collisions (see [VIP Deploys](#vip-deploys-handoff-promotion-recovery)).
+- **Model Bank row (the row's `:model` text):** no file at all. On `evo-x2`, run `scripts/data-ui deploy-from-modelbank <row-name> [--site evo-x2|prod-2]` — it reads the row by name, stages its text as the handoff file, and deploys it through the same path (see [VIP Deploys](#vip-deploys-handoff-promotion-recovery) and [docs/cli.md](cli.md)). The deploy operand is the `:name` the model declares, so make sure no canonical `models/<name>.lisp` with that name exists upstream either.
 
 ### 8. Dry-run the deploy (optional)
 
@@ -259,6 +260,9 @@ Verify compilation, manifests, and model identity before tagging, building a Doc
 
     # Local-only model:
     DRY_RUN=1 MODEL_FILE=models/local/<name>.lisp scripts/data-ui deploy <name>
+
+    # Model Bank row:
+    DRY_RUN=1 scripts/data-ui deploy-from-modelbank <row-name>
 
 Note that `DRY_RUN=1` is not side-effect-free: it still fetches and fast-forwards the production clone, compiles the model against the throwaway database, and writes deploy state, while skipping git tagging, image build, and cluster mutation (see [Dry Runs](#dry-runs)).
 
@@ -276,6 +280,9 @@ On `evo-x2`, the `*.demo.data-ui.com` wildcard DNS record and Let's Encrypt wild
 
     # Local-only model:
     MODEL_FILE=models/local/<name>.lisp scripts/data-ui deploy <name>
+
+    # Model Bank row (read on evo-x2 from Model Bank's own database):
+    scripts/data-ui deploy-from-modelbank <row-name>
 
 This compiles the model against a throwaway database, builds the Docker image, imports it into k3d, applies the Kubernetes manifests in namespace `dataui-<name>`, configures HAProxy routing, runs both `/health` gates, and (for `MODEL_FILE`) promotes a stable copy to `/data/data-ui/repos/production/models/local/<name>.lisp`.
 
@@ -299,6 +306,10 @@ On `prod-2`, DNS is explicit and ECR requires a per-app repository (see [Two Pro
 
        DEPLOY_HOST=prod-2 MODEL_FILE=models/local/<name>.lisp \
            scripts/data-ui deploy <name>
+
+   Or, for a Model Bank row (run on evo-x2, where the row is read; the same handoff carries it to prod-2):
+
+       scripts/data-ui deploy-from-modelbank <row-name> --site prod-2
 
 3. Log into `prod-2` and publish DNS (verifies pinned health, upserts the per-app Route 53 A record, and records the publication in the site manifest):
 
@@ -830,7 +841,7 @@ Production runs on two sites, partitioned by app sensitivity. **evo-x2** (the ho
 - **The site marker** `/data/data-ui/site` (one line, `^[a-z][a-z0-9-]*$`) is a host's identity. With it, `local_site` decides deploy/delete/cutover locality and `apply_site_defaults` arms the site's settings; without it the hostname decides and the behavior is exactly the old single-site one. The marker is never written by a verb: `ops/prod-2-host.sh post-image` writes prod-2's, evo-x2's is stamped by hand.
 - **Site settings** (all `:=` defaults — the environment wins): prod-2 sets `DEPLOY_HOST=prod-2`, `K3D_CLUSTER=prod-2`, `DATA_UI_PUBLIC_URL=https://github.com/macnod/data-ui.git` (anonymous HTTPS — no GitHub credential on prod-2), `IMAGE_REGISTRY=232168665831.dkr.ecr.us-east-1.amazonaws.com`, `SITE_DNS_MODE=explicit`, `SITE_DNS_ZONE_ID=Z0152779JVWMFEK6RAKU`, `SITE_STATE_URI=s3://data-ui-backups-232168665831/prod-2/site`, `SITE_PRODUCTION_ONLY=1`. evo-x2 (stamped) sets `SITE_WILDCARD_ZONE=demo.data-ui.com`. Deploys run over SSH from anywhere via the existing thin forwarder: `DEPLOY_HOST=prod-2 scripts/data-ui deploy <app>`.
 - **The forwarder forwards only what the operator set.** An allowlisted variable crosses the SSH boundary only when its name was present in the entry environment — values the script defaulted itself (site defaults, deploy-environment exports) stay local, so the remote site's own defaults win there. `REBUILD` and `MOVE` are forwarded.
-- **prod-2 is production-only.** `staging`, `demo`, `e-demo`, and `profile` verbs (and every staging-routable shape: `stg:` snapshot addresses, named `repl`/`db`/`psql`) die at the public boundary with "this site is production-only" — before any routing, mutation, or stub call. `profile install-model` is exempt (it never routes).
+- **prod-2 is production-only.** `staging`, `demo`, `e-demo`, and `profile` verbs (and every staging-routable shape: `stg:` snapshot addresses, named `repl`/`db`/`psql`) die at the public boundary with "this site is production-only" — before any routing, mutation, or stub call. `profile install-model` is exempt (it never routes). `deploy-from-modelbank` is refused there too: it reads Model Bank's rows, and Model Bank lives on evo-x2. A Model Bank row reaches prod-2 by running it on evo-x2 with `--site prod-2` (`scripts/data-ui deploy-from-modelbank <row-name> --site prod-2`), which forwards over the same SSH/scp handoff as `DEPLOY_HOST=prod-2 MODEL_FILE=... scripts/data-ui deploy <name>`; unpublished, the app still needs `cutover` on prod-2.
 - **Registry semantics on prod-2** are in step 7 above: hit → no compile, no build, import only; miss → build + best-effort push; `REBUILD=1` → login, build, push over the same content tag. The registry is a cache for deploys and the fast path for a rebirth — never a deploy gate.
 - **DNS is explicit on prod-2.** App names keep `<app>.demo.data-ui.com`; per-app A records (TTL 300) shadow the wildcard, and the wildcard itself is never touched. `deploy` never touches DNS there — **`scripts/data-ui cutover <model>`** publishes: pinned health → A record UPSERT (`ops/prod-2-dns.sh`) → INSYNC → pinned health again → the manifest row last, so the record only ever asserts a verified publication. Idempotent; a half-finished cutover is detectable (deploy's closing summary reads the live A record via an exact type-A lookup and prints *published* / *published but unrecorded — run cutover to converge* / *unpublished* / *publication unknown*). `delete` removes the A record only when it holds this site's address, using every domain the manifest rows and `release.json` name together.
 - **The wrong-site guard** (evo-x2, wildcard sites): a bare `deploy backlog` on evo-x2 after the moves would build a zombie there and report success — the home router answers every name in the zone with evo-x2's LAN address, so the public-domain gate always tests evo-x2 itself. The guard asks a public resolver (`dig @1.1.1.1`) whether the domain's public answer differs from the wildcard's; when it does, the deploy dies with the corrected command (`DEPLOY_HOST=<site> scripts/data-ui deploy <name>`). `MOVE=1` overrides and pins gate 2 to loopback.
@@ -919,6 +930,8 @@ The Docker context is never the raw checkout (`Dockerfile` uses `COPY .`, and ig
 ## VIP Deploys: Handoff, Promotion, Recovery
 
 A VIP deploy's model text crosses as *data*: the Model Bank worker writes a unique file `models/local/deploy-incoming/<token>.lisp` in its staging checkout (exclusive create; no worker ever mutates another's input), and the outer deploy snapshots and validates it (regular file, ≤1 MiB, no symlinks, SHA-256) *before* any Git or network mutation, then installs its own candidate at the same relative path in the production checkout — under the production lock, the only writer. The inner arm compiles, builds, and rolls out from that candidate.
+
+**From the CLI**, `scripts/data-ui deploy-from-modelbank <row-name> [--site evo-x2|prod-2] [--from REMOTE/BRANCH]` (run on evo-x2) is the same handoff with a Model Bank row as its source: it reads the row's `:model` text straight from Model Bank's database (read-only), stages it as the `MODEL_FILE`, and runs the ordinary deploy path — every rule below applies unchanged. The deploy operand is the `:name` the model declares, not the row's name; with `--site prod-2` the staged file crosses to prod-2 through the forwarder's SSH/scp handoff. Details in [docs/cli.md](cli.md).
 
 - **Collision refusal.** If `models/<cli-name>.lisp` exists in the selected revision, the deploy is refused right after selection and before compilation: `resolve-model-path` prefers the canonical file, so the image would silently run it instead of the VIP model. Never delete or overwrite the canonical file to make a VIP deploy fit.
 - **Adoption.** When a VIP-deployed name later gains a canonical file upstream, the next bare `deploy <name>` is canonical and succeeds; a VIP re-deploy of that name is refused, naming the upstream canonical file as the reason; and the canonical promotion removes the now-stale stable `models/local/<name>.lisp`, reporting the removal, so a bare `delete` resolves the canonical identity.

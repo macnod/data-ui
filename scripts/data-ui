@@ -336,6 +336,23 @@ deploy-bootstrap
     This, not a dry run, is the first production action on a fresh
     host.
 
+deploy-from-modelbank <row-name> [--site evo-x2|prod-2] [--from REMOTE/BRANCH]
+    Deploys straight from a Model Bank row, with no handoff file. On
+    \$STAGING_HOST (evo-x2) the row is found by its name in Model
+    Bank's own PostgreSQL database (read-only, through the modelbank
+    host profile: its :model text, never its status), staged as a
+    private MODEL_FILE, and handed to the deploy path above
+    unchanged — every gate applies (regular file, <=1 MiB, SHA-256
+    snapshot, :name/:title/:version/:domain, compile,
+    canonical-collision refusal, promotion to models/local/<name>.lisp
+    only after both health gates). The deploy operand is the :name the
+    model declares; the row name itself is free text. --site selects
+    the production site (default evo-x2; prod-2 rides the ssh/scp
+    handoff and still needs 'cutover' to publish), --from the source
+    (default public/master). DRY_RUN=1, REBUILD=1 and MOVE=1 behave as
+    for deploy. An ambient MODEL_FILE is refused, and so is the verb on
+    a production-only site: Model Bank lives on evo-x2.
+
 delete <model-name>
     Undeploys the model's app from the PRODUCTION checkout's script:
     deletes its Kubernetes namespace and PVs, wipes its data on the
@@ -3943,6 +3960,259 @@ function deploy {
     # parse_deploy_args + deploy_outer; this function only exists so a
     # stale direct call dies loudly instead of half-deploying.
     die "internal: deploy() reached directly; the dispatcher owns the outer/inner split."
+}
+
+#
+# deploy-from-modelbank: a Model Bank row as the model's source
+#
+# The verb adds one thing in front of the deploy path — it reads the
+# row — and changes nothing else: the row's :model text becomes a
+# staged MODEL_FILE and deploy_outer runs exactly as for an operator's
+# MODEL_FILE deploy (every gate, both sites, the production lock, and
+# the inner arm's cleanup are its own). The verb's own responsibilities
+# end at the staged file: it is created after the refusals, removed on
+# every exit, and never written into a checkout.
+#
+
+function parse_deploy_from_modelbank_args {
+    # deploy-from-modelbank ROW-NAME [--site evo-x2|prod-2]
+    #                        [--from REMOTE/BRANCH]
+    # As strict as parse_deploy_args: space-form options only, no
+    # duplicates, no unknown flags, exactly one positional — and all of
+    # it before any side effect. The positional is a Model Bank row
+    # name (free text: "SceneBook", "Mel's App"), not a deploy
+    # operand; the operand is the :name the row's model declares, read
+    # once the row is staged. Sets DEPLOY_MB_ROW_NAME, DEPLOY_SITE,
+    # DEPLOY_SITE_EXPLICIT (1 when --site was passed, else 0 — so a row
+    # :site field can later slot between an explicit --site and the
+    # default) and DEPLOY_FROM_SPEC.
+    local -a pos=()
+    local site="" from_spec="" saw_site=0 saw_from=0 end_of_options=0
+    while (( $# > 0 )); do
+        if (( end_of_options )); then
+            pos+=("$1")
+            shift
+            continue
+        fi
+        case "$1" in
+            --)
+                end_of_options=1
+                shift
+                ;;
+            --site)
+                (( $# >= 2 )) || die "--site requires a value: '--site evo-x2|prod-2'."
+                (( saw_site == 0 )) || die "Duplicate --site."
+                saw_site=1
+                site="$2"
+                shift 2
+                ;;
+            --site=*)
+                die "Use '--site evo-x2|prod-2' (space form); '${1}' is not accepted."
+                ;;
+            --from)
+                (( $# >= 2 )) || die "--from requires a value: '--from REMOTE/BRANCH'."
+                (( saw_from == 0 )) || die "Duplicate --from."
+                saw_from=1
+                from_spec="$2"
+                shift 2
+                ;;
+            --from=*)
+                die "Use '--from REMOTE/BRANCH' (space form); '${1}' is not accepted."
+                ;;
+            -*)
+                die "Unknown option '${1}' for deploy-from-modelbank."
+                ;;
+            *)
+                pos+=("$1")
+                shift
+                ;;
+        esac
+    done
+    (( ${#pos[@]} == 1 )) \
+        || die "deploy-from-modelbank takes exactly one Model Bank row name." \
+               "Legal shapes: 'deploy-from-modelbank <row-name> [--site evo-x2|prod-2] [--from REMOTE/BRANCH]'."
+    local row="${pos[0]}"
+    [[ -n "$row" ]] || die "The Model Bank row name is empty."
+    [[ "$row" != *$'\n'* && "$row" != *$'\r'* ]] \
+        || die "The Model Bank row name must be a single line."
+    if (( saw_site )); then
+        case "$site" in
+            evo-x2|prod-2) ;;
+            *) die "Invalid --site '${site}': wanted evo-x2 or prod-2." ;;
+        esac
+    fi
+    # Validation only: its die is the refusal. deploy_outer parses
+    # DEPLOY_FROM_SPEC again in its own shell, so the CHECKOUT_REMOTE /
+    # CHECKOUT_BRANCH it sets here are scratch.
+    parse_source_spec "${from_spec:-public/master}"
+    DEPLOY_MB_ROW_NAME="$row"
+    DEPLOY_SITE="${site:-evo-x2}"
+    DEPLOY_SITE_EXPLICIT="$saw_site"
+    DEPLOY_FROM_SPEC="${from_spec:-public/master}"
+}
+
+function modelbank_fetch_row_model {
+    # modelbank_fetch_row_model ROW-NAME OUT-FILE — read one Model Bank
+    # :models row's :model text (rt_models.model_model, the row found
+    # by model_name) and write its exact bytes to OUT-FILE. The whole
+    # body is a subshell: the modelbank profile.env is read HERE and
+    # nowhere else. Never load_profile — it renders tests/init.sql
+    # into the cwd and exports Model Bank's DB_PASSWORD, DOCUMENT_ROOT
+    # and FS_TEMP_DIRECTORY, which export_deploy_environment does not
+    # reset, so the deploy would compile against Model Bank's
+    # identity. Here only the database keys are read, and they die with
+    # the subshell. Read-only against Model Bank: one parameterized
+    # SELECT (the row name crosses as a psql variable, never as SQL
+    # text) and no write — model_deploy_status belongs to Model Bank's
+    # worker, and secrets to its :secrets table.
+    (
+        local row_name="$1" out_file="$2" path key json_tmp
+        path=$(profile_env_path modelbank)
+        [[ -f "$path" ]] \
+            || die "No Model Bank host profile at ${path}: Model Bank lives on ${STAGING_HOST}, and deploy-from-modelbank reads its :models rows there."
+        set -a
+        # shellcheck source=/dev/null
+        source "$path"
+        set +a
+        for key in DB_PORT DB_NAME DB_USER DB_PASSWORD; do
+            [[ -n "${!key:-}" ]] \
+                || die "Model Bank profile '${path}' is missing required key: ${key}"
+        done
+        DB_HOST="${DB_HOST:-127.0.0.1}"
+        export PGPASSWORD="$DB_PASSWORD"
+        json_tmp=$(mktemp "${TMPDIR:-/tmp}/data-ui-mb-row.XXXXXX") \
+            || die "cannot create the Model Bank row temp file."
+        trap 'rm -f "$json_tmp"' EXIT
+        # One JSON object, so every outcome is distinct: a failed
+        # connection or query is a non-zero psql exit; no such row is
+        # {"found":false}; a row with no :model text is model:null or
+        # model:""; anything else is the text itself, its newlines,
+        # quotes and backslashes JSON-escaped.
+        psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
+            -X -q -v ON_ERROR_STOP=1 -v row_name="$row_name" -At \
+            > "$json_tmp" <<'SQL' \
+            || die "reading Model Bank row '${row_name}' failed (psql exited non-zero; its error is above)."
+SELECT coalesce(
+    (SELECT json_build_object('found', true, 'name', model_name, 'model', model_model)
+       FROM rt_models WHERE model_name = :'row_name'),
+    '{"found":false}'::json);
+SQL
+        jq -e 'type == "object" and has("found")' "$json_tmp" >/dev/null \
+            || die "Model Bank row '${row_name}': the query did not answer one JSON object with a found key."
+        jq -e '.found == true' "$json_tmp" >/dev/null \
+            || die "Model Bank has no :models row named '${row_name}'."
+        jq -e '.model != null and (.model | type == "string") and (.model | length > 0)' "$json_tmp" >/dev/null \
+            || die "Model Bank row '${row_name}' has empty :model text."
+        # -j: the decoded string and nothing added — the staged bytes
+        # are the row's own, trailing newline included or absent.
+        jq -j '.model' "$json_tmp" > "$out_file" \
+            || die "cannot write the staged model file ${out_file}."
+    )
+}
+
+function deploy_from_modelbank_exit_trap {
+    # The verb owns one temporary file — its staged copy of the row's
+    # :model — and removes it on every exit: success, a refusal, a
+    # failed deploy, SIGINT, SIGTERM. deploy_outer's own snapshots and
+    # candidates keep the lifecycles they have for any MODEL_FILE
+    # deploy.
+    local status=$?
+    trap - EXIT
+    rm -f "${DEPLOY_MB_STAGED_FILE:-}"
+    exit "$status"
+}
+
+function deploy_from_modelbank_outer {
+    # Refusals first, each needing no profile, database, temp file, Git
+    # or SSH; then the staged file and its EXIT trap; then the row
+    # read; the 1 MiB gate before SBCL is started; the declared :name
+    # (the deploy operand); and deploy_outer in a subshell — a local
+    # deploy ends in exec, which runs no bash EXIT trap, so another
+    # shell has to be left behind to remove the staged file.
+    if [[ -n "${MODEL_FILE:-}" ]]; then
+        die "deploy-from-modelbank takes the model from the Model Bank row, but MODEL_FILE is set ('${MODEL_FILE}'): unset it, or use deploy with MODEL_FILE."
+    fi
+    # Without --site the site is evo-x2. A DEPLOY_HOST the operator
+    # exported for a plain deploy ('DEPLOY_HOST=prod-2 scripts/data-ui
+    # deploy ...') would otherwise be ignored in favor of that default,
+    # silently deploying to the other site — so a conflicting one is
+    # refused. Only an exported DEPLOY_HOST counts (the script's own
+    # default is not in DATA_UI_ENTRY_ENV), and one naming this host
+    # (the harness, a renamed evo-x2) is not a conflict.
+    local entry_host=""
+    if (( DEPLOY_SITE_EXPLICIT == 0 )) && [[ "${DATA_UI_ENTRY_ENV:-}" == *" DEPLOY_HOST "* ]]; then
+        entry_host="${DEPLOY_HOST:-}"
+    fi
+    if [[ -n "$entry_host" && "$entry_host" != "$DEPLOY_SITE" && "$entry_host" != "$(hostname)" ]]; then
+        die "DEPLOY_HOST=${entry_host} is exported but --site was not given (the default site is ${DEPLOY_SITE}). deploy-from-modelbank takes the site from --site: pass '--site evo-x2|prod-2', or unset DEPLOY_HOST."
+    fi
+    [[ "$(hostname)" == "$STAGING_HOST" ]] \
+        || die "deploy-from-modelbank must run on ${STAGING_HOST} (this is $(hostname)): it reads the Model Bank rows there."
+    local staged
+    staged=$(mktemp "${TMPDIR:-/tmp}/data-ui-modelbank.XXXXXX.lisp") \
+        || die "cannot create the staged model file."
+    chmod 600 "$staged"
+    # deploy_outer snapshots MODEL_FILE against its own cwd: the path
+    # must not depend on it.
+    [[ "$staged" = /* ]] || staged="$(pwd)/$staged"
+    DEPLOY_MB_STAGED_FILE="$staged"
+    trap 'deploy_from_modelbank_exit_trap' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    modelbank_fetch_row_model "$DEPLOY_MB_ROW_NAME" "$staged" || exit $?
+    local size
+    size=$(stat -c %s "$staged") || die "cannot size the staged model file ${staged}."
+    (( size > 0 )) \
+        || die "Model Bank row '${DEPLOY_MB_ROW_NAME}' has empty :model text."
+    # The 1 MiB every MODEL_FILE deploy allows, checked here so an
+    # oversized row dies before SBCL is started (snapshot_model_file
+    # would refuse it just the same, further along).
+    (( size <= 1048576 )) \
+        || die "Model Bank row '${DEPLOY_MB_ROW_NAME}' :model is larger than 1 MiB (${size} bytes)."
+    # The field read runs from the invoking checkout (production is not
+    # selected yet) with its exit status in hand: piped through tail,
+    # a failed read would look like an empty :name. The two variables
+    # are this call's only — exported, every later ros call would
+    # answer a field. The value is the output's last line, what
+    # model_field takes with tail.
+    local field_out="" field_st=0 model_name sha
+    field_out=$(cd "$(canonical_checkout_root)" \
+        && DATA_UI_MODEL_PATH="$staged" DATA_UI_FIELD_NAME="name" get_model_field) || field_st=$?
+    (( field_st == 0 )) \
+        || die "cannot read :name from Model Bank row '${DEPLOY_MB_ROW_NAME}': its :model text does not read as a model (exit ${field_st})."
+    model_name="${field_out##*$'\n'}"
+    [[ -n "$model_name" && "$model_name" != "NIL" ]] \
+        || die "Model Bank row '${DEPLOY_MB_ROW_NAME}' has a :model with no :name."
+    valid_model_operand "$model_name" "Model Bank model :name"
+    sha=$(sha256sum "$staged" | cut -d' ' -f1)
+    echo "Model Bank row:   ${DEPLOY_MB_ROW_NAME}"
+    echo "  model :name:   ${model_name}"
+    echo "  staged:        ${size} bytes, sha256 ${sha}"
+    echo "  site:          ${DEPLOY_SITE}"
+    echo "  source:        ${DEPLOY_FROM_SPEC}"
+    # A subshell, so that this shell survives deploy_outer's exec to
+    # remove the staged file; the subshell owns the production lock's
+    # descriptor across that exec, and stdin/stdout/stderr/tty stay
+    # attached for sudo and ssh -t. The subshell resets the traps set
+    # above. DEPLOY_HOST is set the way an operator would set it: a
+    # forwarder crosses only allowlisted variables that were in the
+    # entry environment, so the name is added to DATA_UI_ENTRY_ENV —
+    # giving --site prod-2 the same forward as
+    # DEPLOY_HOST=prod-2 MODEL_FILE=... scripts/data-ui deploy <name>,
+    # while every variable the script defaulted itself stays local and
+    # the remote site's own defaults win there.
+    local rc=0
+    (
+        trap - EXIT INT TERM
+        export DEPLOY_HOST="$DEPLOY_SITE"
+        [[ "${DATA_UI_ENTRY_ENV:-}" == *" DEPLOY_HOST "* ]] \
+            || DATA_UI_ENTRY_ENV="${DATA_UI_ENTRY_ENV} DEPLOY_HOST "
+        export MODEL_FILE="$staged"
+        DEPLOY_MODEL_NAME="$model_name"
+        deploy_outer
+    ) || rc=$?
+    rm -f "$staged"
+    exit "$rc"
 }
 
 
@@ -8387,6 +8657,8 @@ function production_only_refuses {
     # check). profile install-model is exempt (it never routes; its
     # source lives in the invoking checkout — and on prod-2 nothing
     # installs into a staging clone that does not exist).
+    # deploy-from-modelbank is refused too: it reads Model Bank's rows,
+    # and Model Bank lives on evo-x2.
     local action="${1:-}"
     case "$action" in
         profile)
@@ -8406,6 +8678,10 @@ function production_only_refuses {
             return 1
             ;;
         staging)
+            return 0
+            ;;
+        deploy-from-modelbank)
+            # It reads Model Bank's rows, and Model Bank lives on evo-x2.
             return 0
             ;;
         snapshot)
@@ -8752,6 +9028,13 @@ case "$ACTION" in
     deploy-bootstrap)
         [[ -z "${2:-}" ]] || die "deploy-bootstrap takes no arguments."
         deploy_bootstrap_only
+        ;;
+    deploy-from-modelbank)
+        # Fail-fast parsing (row name, --site, --from spec, unknown
+        # flags) before any side effect; then the row read and the
+        # outer arm (selection + re-execution).
+        parse_deploy_from_modelbank_args "${@:2}"
+        deploy_from_modelbank_outer
         ;;
     delete)
         [[ -n "${2:-}" ]] || die "Usage: $SCRIPT_NAME delete <model-name>"

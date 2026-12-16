@@ -481,6 +481,18 @@ if [[ -n "${DATA_UI_FIELD_NAME:-}" ]]; then
     # the real reader ignores the basename when :model-path is given,
     # so mirror that. Canonical reads keep the basename key.
     case "${DATA_UI_MODEL_PATH:-}" in
+        # deploy-from-modelbank's staged Model Bank row is read from
+        # the file itself — the real reader does, and no fixture
+        # overrides it (the handoff arm below stays fixture-keyed:
+        # test_delete_validates_identity_before_snapshot_or_confirmation
+        # depends on set_fields winning there). $STUB/ros-field-fails
+        # is the unreadable-model knob (the reader's non-zero exit).
+        *data-ui-modelbank.*)
+            [[ -f "$STUB/ros-field-fails" ]] && exit 1
+            name=$(grep -oP ':name[[:space:]]+"\K[^"]+' "$DATA_UI_MODEL_PATH" 2>/dev/null | head -1)
+            echo "${name:-NIL}"
+            exit 0
+            ;;
         *data-ui-handoff.*|*data-ui-remote-handoff.*|*models/local/deploy-incoming/*.lisp)
             model="${MODEL_NAME:-unknown}" ;;
         *)
@@ -926,13 +938,21 @@ if [[ "${STUB_NO_SSH_EXEC:-}" == "1" ]]; then exit 0; fi
 if [[ "${1:-}" == "-t" || "${1:-}" == "-tt" ]]; then shift; fi
 cmd="${@: -1}"
 # Arrival simulation: this stub plays the deploy host, so rewrite the
-# forwarded host pins to the real hostname before evaluating the
+# forwarded host pins to this sandbox's site before evaluating the
 # remote command — otherwise the "remote" launcher still believes it
-# is not on the deploy host and forwards again, forever.
+# is not on the deploy host and forwards again, forever. The site is
+# the sandbox's site marker when it has one (local_site reads it
+# there, exactly as the script does: a stamped evo-x2 sandbox behaves
+# the same on evo-x2 and on a CI runner), else the hostname.
+# DEPLOY_HOST is rewritten to whatever the forwarded export pins it
+# to — the caller's ambient host, or the site deploy-from-modelbank
+# selected with --site — never from this stub's own environment, which
+# holds only the caller's. STAGING_HOST still comes from there.
 real=$(hostname)
-if [[ -n "${DEPLOY_HOST:-}" && "$DEPLOY_HOST" != "$real" ]]; then
-    cmd=${cmd//DEPLOY_HOST=$DEPLOY_HOST/DEPLOY_HOST=$real}
-fi
+marker="${STUB%/stub}/state/site"
+[[ -s "$marker" ]] && real=$(head -n1 "$marker")
+shopt -s extglob
+cmd=${cmd//DEPLOY_HOST=+([A-Za-z0-9._-])/DEPLOY_HOST=$real}
 if [[ -n "${STAGING_HOST:-}" && "$STAGING_HOST" != "$real" ]]; then
     cmd=${cmd//STAGING_HOST=$STAGING_HOST/STAGING_HOST=$real}
 fi
@@ -1214,16 +1234,42 @@ echo "psql $*" >> "$STUB/psql.log"
 # host psql (one line a call), and the file of the last -f call.
 echo "PGPASSWORD=$PGPASSWORD" >> "$STUB/psql.env"
 prev=""
+row_name=""
 for a in "$@"; do
     if [[ "$prev" == "-f" && -f "$a" ]]; then cp "$a" "$STUB/psql-last-file"; fi
+    # deploy-from-modelbank's row read names its row as a psql variable.
+    [[ "$prev" == "-v" && "$a" == row_name=* ]] && row_name="${a#row_name=}"
     prev="$a"
 done
 if [[ -f "$STUB/psql-pass-through" ]]; then
     exec /usr/bin/psql "$@"
 fi
 [[ -f "$STUB/psql-fails" ]] && { echo "psql: stub failure (psql-fails)" >&2; exit 2; }
+# $STUB/psql-row-pass-through: only the row read reaches the real
+# binary (a test that deploys needs the rest of the calls stubbed).
+if [[ -n "$row_name" && -f "$STUB/psql-row-pass-through" ]]; then
+    exec /usr/bin/psql "$@"
+fi
 if [[ "$*" == *"-Atc"* && -f "$STUB/psql-rows" ]]; then
     cat "$STUB/psql-rows"
+fi
+# The row read (-v row_name=NAME, SQL on stdin — ignored here): the one
+# JSON object the real query answers. $STUB/psql-json replaces the
+# whole answer (malformed shapes, a NULL :model); otherwise the rows
+# of $STUB/psql-models.json ({row name: model text}, a JSON null being
+# SQL NULL) answer, and a name they do not hold is {found:false}.
+if [[ -n "$row_name" ]]; then
+    if [[ -f "$STUB/psql-json" ]]; then
+        cat "$STUB/psql-json"
+    elif [[ -f "$STUB/psql-models.json" ]]; then
+        # -n: the model text is fixture data, and stdin is the ignored
+        # SQL — jq must not try to read either as input.
+        jq -n -c --arg k "$row_name" --slurpfile db "$STUB/psql-models.json" \
+           '($db[0] | has($k)) as $found
+            | if $found then {found:true, name:$k, model:$db[0][$k]} else {found:false} end'
+    else
+        echo '{"found":false}'
+    fi
 fi
 exit 0
 EOF
@@ -2408,6 +2454,394 @@ test_drain_query_real_postgres() {
     out2=$(run_staging_cli staging modelbank-running 2>&1); st2=$?
     (( st2 != 0 )) || fail "dropped table must fail the drain (never read as empty)"
     rm -f "$STUB/psql-pass-through"
+    /usr/bin/docker rm -f "$cname" >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+# deploy-from-modelbank: a Model Bank row read on this host, staged as a
+# private MODEL_FILE, and handed to the unchanged deploy path
+# ---------------------------------------------------------------------------
+
+mb_rows() { echo "$STUB/psql-models.json"; }
+
+mb_row() { # mb_row NAME MODEL-TEXT — one rt_models row the psql stub answers from ("-" is SQL NULL)
+    # The text crosses on stdin, never as an argument: an oversized row
+    # is one of the shapes the tests stage.
+    local f v
+    f="$(mb_rows)"
+    if [[ "$2" == "-" ]]; then
+        v=$(jq -n --arg k "$1" '{($k): null}')
+    else
+        v=$(printf '%s' "$2" | jq -R -s --arg k "$1" '{($k): .}')
+    fi
+    if [[ -s "$f" ]]; then
+        jq -n --slurpfile rows "$f" --slurpfile v <(printf '%s' "$v") \
+           '$rows[0] * $v[0]' > "$f.tmp" && mv "$f.tmp" "$f"
+    else
+        printf '%s\n' "$v" > "$f"
+    fi
+}
+
+mb_model_text() { # mb_model_text NAME — a small model text that declares :name NAME
+    printf ";; a Model Bank row's :model text\n'(:name \"%s\"\n  :title \"VIP MB\"\n  :version 1.0\n  :domain %s.demo.data-ui.com\n  :types (:items (:fields (:name (:type :text)))))\n" \
+        "$1" "$1"
+}
+
+mb_sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; } # the bytes of a model text
+
+mb_temp_leftovers() { # the verb's own temp files still under TMPDIR (the staged row, the row's JSON)
+    ls "$H"/work/data-ui-modelbank.* "$H"/work/data-ui-mb-row.* 2>/dev/null | wc -l
+}
+
+handoff_temp_leftovers() { # deploy_outer's snapshots and the forwarder's remote temp dirs
+    ls -d "$H"/work/data-ui-handoff.* "$H"/work/data-ui-remote-handoff.* 2>/dev/null | wc -l
+}
+
+mb_profile_leaks() { # mb_profile_leaks FILE... — the files that carry a Model Bank profile value
+    grep -lE 'pw-modelbank|admin-modelbank|jwt-modelbank|^DB_NAME=modelbank$|/profiles/modelbank/' \
+        "$@" 2>/dev/null || true
+}
+
+run_cli_entry_env() {
+    # run_cli_entry_env [VAR=VALUE...] -- VERB ARGS... — run_cli with more
+    # variables in the script's ENTRY environment. cli_env_statements
+    # re-exports DEPLOY_HOST and STAGING_HOST from its own knobs, so an
+    # env prefix on run_cli cannot set those; this can.
+    local -a pre=()
+    while [[ "${1:-}" != "--" ]]; do pre+=("$1"); shift; done
+    shift
+    ( eval "$(cli_env_statements)"
+      export "${pre[@]}"
+      cd "${CLI_CWD:-$H/work}" || exit 1
+      exec "$H/devclone/scripts/data-ui" "$@" )
+}
+
+assert_deploy_from_modelbank_touched_nothing() {
+    # Every refusal that comes before the deploy: no production checkout,
+    # no lock, no compile, no forward — and the verb's temp files went
+    # with it.
+    assert_no_dir "$H/repos/production" "$1: no production checkout"
+    assert_no_file "$H/repos/production.lock" "$1: no lock taken"
+    assert_eq "$(compile_calls)" 0 "$1: ros never compiled"
+    assert_eq "$(cat "$STUB/ssh.log")" "" "$1: nothing forwarded"
+    assert_eq "$(mb_temp_leftovers)" 0 "$1: no temp file left behind"
+}
+
+test_deploy_from_modelbank_arg_parsing() {
+    # The grammar is as strict as deploy's, and nothing below reaches
+    # the row: no database, Git, SSH, ros, lock or temp file.
+    assert_parse_dies_clean "missing row name" deploy-from-modelbank
+    assert_parse_dies_clean "extra positional" deploy-from-modelbank "My VIP App" extra
+    assert_parse_dies_clean "unknown long flag" deploy-from-modelbank "My VIP App" --bogus
+    assert_parse_dies_clean "unknown short flag" deploy-from-modelbank "My VIP App" -x
+    assert_parse_dies_clean "leading-dash row name" deploy-from-modelbank -weird
+    assert_parse_dies_clean "--site= spelling" deploy-from-modelbank "My VIP App" --site=prod-2
+    assert_parse_dies_clean "--from= spelling" deploy-from-modelbank "My VIP App" --from=public/master
+    assert_parse_dies_clean "duplicate --site" deploy-from-modelbank "My VIP App" --site evo-x2 --site prod-2
+    assert_parse_dies_clean "duplicate --from" deploy-from-modelbank "My VIP App" --from public/master --from private/master
+    assert_parse_dies_clean "--site without a value" deploy-from-modelbank "My VIP App" --site
+    assert_parse_dies_clean "--from without a value" deploy-from-modelbank "My VIP App" --from
+    assert_parse_dies_clean "unknown site" deploy-from-modelbank "My VIP App" --site foo
+    assert_parse_dies_clean "source without a branch" deploy-from-modelbank "My VIP App" --from public
+    assert_parse_dies_clean "empty row name" deploy-from-modelbank ""
+    assert_parse_dies_clean "newline in the row name" deploy-from-modelbank $'two\nlines'
+    # Conflicting inputs. The model comes from the row, never MODEL_FILE;
+    # without --site the site is evo-x2, so an exported DEPLOY_HOST
+    # aimed elsewhere (muscle memory from deploy) is refused rather
+    # than ignored; and the rows are read on the staging host only.
+    expect_die "MODEL_FILE is set" \
+        env MODEL_FILE=/tmp/some-model.lisp run_cli deploy-from-modelbank "My VIP App"
+    expect_die "DEPLOY_HOST=prod-2 is exported" \
+        run_cli_entry_env DEPLOY_HOST=prod-2 -- deploy-from-modelbank "My VIP App"
+    expect_die "must run on otherhost" \
+        env CLI_STAGING_HOST=otherhost run_cli deploy-from-modelbank "My VIP App"
+    [[ ! -s "$STUB/psql.log" ]] \
+        || fail "a row was looked up before the refusals: $(head -3 "$STUB/psql.log")"
+    assert_deploy_from_modelbank_touched_nothing "refusals"
+}
+
+test_deploy_from_modelbank_row_errors() {
+    # Every way a row can be unusable: the verb dies before the deploy
+    # starts, and takes its temp files with it.
+    # No modelbank host profile — which also shows a well-formed command
+    # line (both options; -- ending them) gets past the parser.
+    expect_die "No Model Bank host profile" \
+        run_cli deploy-from-modelbank "My VIP App" --site evo-x2 --from private/master
+    expect_die "No Model Bank host profile" run_cli deploy-from-modelbank -- -weird-row-name
+    assert_deploy_from_modelbank_touched_nothing "no profile"
+    make_profile modelbank
+    # psql itself failed (connection or SQL): loud, never "no such row".
+    : > "$STUB/psql-fails"
+    expect_die "psql exited non-zero" run_cli deploy-from-modelbank "My VIP App"
+    rm -f "$STUB/psql-fails"
+    # No such row, then an answer that is not the expected shape.
+    mb_row "Other App" "$(mb_model_text vipmb)"
+    expect_die "has no :models row named 'My VIP App'" run_cli deploy-from-modelbank "My VIP App"
+    printf '[{"found":true}]\n' > "$STUB/psql-json"
+    expect_die "did not answer one JSON object" run_cli deploy-from-modelbank "Other App"
+    rm -f "$STUB/psql-json"
+    # SQL NULL and the empty string.
+    mb_row "Null Model" -
+    mb_row "Empty Model" ""
+    expect_die "has empty :model text" run_cli deploy-from-modelbank "Null Model"
+    expect_die "has empty :model text" run_cli deploy-from-modelbank "Empty Model"
+    # Larger than the 1 MiB every MODEL_FILE deploy allows: refused
+    # before SBCL is started.
+    mb_row "Huge Model" "$(mb_model_text vipmb)$(jq -rn '"x" * 1048577')"
+    expect_die "larger than 1 MiB" run_cli deploy-from-modelbank "Huge Model"
+    # :model does not read as a model (the reader's non-zero exit).
+    mb_row "My VIP App" "$(mb_model_text vipmb)"
+    : > "$STUB/ros-field-fails"
+    expect_die "does not read as a model" run_cli deploy-from-modelbank "My VIP App"
+    rm -f "$STUB/ros-field-fails"
+    # No :name, then :names that are not deploy operands.
+    mb_row "No Name" "'(:title \"VIP MB\" :version 1.0 :domain vipmb.demo.data-ui.com
+  :types (:items (:fields (:name (:type :text)))))
+"
+    expect_die "has a :model with no :name" run_cli deploy-from-modelbank "No Name"
+    mb_row "Bad Name" "$(mb_model_text 'Bad Name')"
+    expect_die "Invalid Model Bank model :name 'Bad Name'" run_cli deploy-from-modelbank "Bad Name"
+    mb_row "Reserved Name" "$(mb_model_text profile-x)"
+    expect_die "'profile-x' is reserved for host profiles" run_cli deploy-from-modelbank "Reserved Name"
+    assert_deploy_from_modelbank_touched_nothing "unusable rows"
+    assert_eq "$(grep -c 'PGPASSWORD=pw-modelbank$' "$STUB/psql.env")" 10 \
+        "every row read was one query as Model Bank's database user, and nothing else was queried"
+}
+
+test_deploy_from_modelbank_local_evo_x2() {
+    write_site_marker evo-x2
+    make_profile modelbank
+    set_fields vipmb name=vipmb "title=VIP MB" version=1.0 domain=vipmb.demo.data-ui.com repl=NIL
+    local text sha out
+    text=$(mb_model_text vipmb)
+    sha=$(mb_sha "$text")
+    # The row's name is free text; the deploy operand is the :name its
+    # model declares (vipmb has no canonical models/vipmb.lisp).
+    mb_row "My VIP App" "$text"
+    # private/master gets a commit of its own, so --from is provable.
+    git -C "$H/seed" checkout -q -b privwork
+    echo priv > "$H/seed/PRIV"
+    git -C "$H/seed" add -A
+    git -C "$H/seed" -c user.email=t@t -c user.name=t commit -qm "priv"
+    git -C "$H/seed" push -q "$H/private.git" HEAD:refs/heads/master
+    git -C "$H/seed" checkout -q master
+    # A dry run first, on a fresh sandbox: every gate, nothing kept.
+    out=$(run_cmdline env DRY_RUN=1 run_cli deploy-from-modelbank "My VIP App" 2>&1) \
+        || fail "dry run failed: ${out:0:400}"
+    assert_contains "$out" "DRY_RUN set; stopping after manifest generation"
+    assert_eq "$(ls -A "$(incoming_dir)" 2>/dev/null | wc -l)" 0 "dry run: deploy-incoming left as it was"
+    assert_no_file "$(stable_copy vipmb)" "dry run: nothing promoted to models/local"
+    assert_eq "$(mb_temp_leftovers)" 0 "dry run: the staged file went with the verb"
+    rm -rf "$H/repos/production"
+    : > "$STUB/ros.log"; : > "$STUB/ssh.log"; : > "$STUB/psql.log"; : > "$STUB/psql.env"
+    rm -f "$STUB"/ros-env-*
+    # The real deploy, from / with a dirty development checkout: the
+    # caller's tree is never a production input. The verb pins the site
+    # itself (the harness's DEPLOY_HOST is this host's name, which on a
+    # runner is not evo-x2), so the marker's site runs it locally.
+    echo dirt > "$H/devclone/DIRT"
+    CLI_CWD=/ expect_ok run_cli deploy-from-modelbank "My VIP App"
+    assert_contains "$LAST_OK_OUTPUT" "Model Bank row:   My VIP App" "the summary names the row"
+    assert_contains "$LAST_OK_OUTPUT" "model :name:   vipmb" "... and the model it deploys"
+    assert_contains "$LAST_OK_OUTPUT" "site:          evo-x2" "... the site ..."
+    assert_contains "$LAST_OK_OUTPUT" "source:        public/master" "... and the source"
+    assert_contains "$LAST_OK_OUTPUT" "sha256 ${sha}" "the staged bytes are the row's"
+    assert_eq "$(cat "$STUB/ssh.log")" "" "evo-x2 is the local site: nothing forwarded"
+    assert_eq "$(grep -c -- '-v row_name=' "$STUB/psql.log")" 1 \
+        "exactly one row read (the compile's own psql call is the deploy's)"
+    assert_eq "$(compile_calls)" 1 "exactly one compile"
+    assert_file "$(stable_copy vipmb)" "the stable copy was promoted"
+    assert_eq "$(sha256sum "$(stable_copy vipmb)" | cut -d' ' -f1)" "$sha" \
+        "byte-for-byte the row's :model text"
+    assert_eq "$(ls -A "$(incoming_dir)" 2>/dev/null | wc -l)" 0 "deploy-incoming left empty"
+    assert_eq "$(mb_temp_leftovers)" 0 "no staged or row temp file remains"
+    assert_eq "$(handoff_temp_leftovers)" 0 "no handoff snapshot remains"
+    assert_no_file "$H/devclone/tests/init.sql" "load_profile never ran in the invoking checkout"
+    assert_file "$H/devclone/DIRT" "the dirty development checkout is untouched"
+    assert_eq "$(prod_sha)" "$(public_master_sha)" "default source: public/master"
+    # Model Bank's profile never reached the deploy's environment.
+    assert_eq "$(mb_profile_leaks "$STUB"/ros-env-*)" "" \
+        "no Model Bank profile value in any ros environment"
+    # --from selects the source exactly as deploy --from does.
+    expect_ok run_cli deploy-from-modelbank "My VIP App" --from private/master
+    assert_eq "$(prod_sha)" "$(private_master_sha)" "--from private/master is selected"
+    assert_eq "$(git -C "$H/repos/production" branch --show-current)" "deploy/private/master" \
+        "on its own deploy branch"
+    assert_contains "$LAST_OK_OUTPUT" "source:        private/master"
+    assert_eq "$(sha256sum "$(stable_copy vipmb)" | cut -d' ' -f1)" "$sha" \
+        "the redeploy promoted the same bytes"
+    assert_eq "$(mb_temp_leftovers)" 0 "no staged or row temp file remains"
+    assert_eq "$(handoff_temp_leftovers)" 0 "no handoff snapshot remains"
+}
+
+test_deploy_from_modelbank_canonical_collision_refused() {
+    # A row whose model declares a name that is canonical upstream
+    # (models/todos.lisp exists in public/master): the ordinary
+    # refusal, right after selection and before any compile.
+    make_profile modelbank
+    default_fields >/dev/null
+    mb_row "My VIP App" "$(mb_model_text todos)"
+    : > "$STUB/ros.log"
+    expect_die "exists in public/master" run_cli deploy-from-modelbank "My VIP App"
+    assert_eq "$(compile_calls)" 0 "no compilation before the collision refusal"
+    assert_no_file "$(stable_copy todos)" "no stable copy"
+    assert_eq "$(ls -A "$(incoming_dir)" 2>/dev/null | wc -l)" 0 "no candidate installed"
+    assert_eq "$(mb_temp_leftovers)" 0 "the verb's temp files went with it"
+    # (Not asserted: deploy_outer's own handoff snapshot, which every
+    # MODEL_FILE deploy leaves behind when its outer arm dies after
+    # taking one — the same for an operator's MODEL_FILE deploy, and
+    # not this verb's file.)
+}
+
+test_deploy_from_modelbank_site_prod2() {
+    # --site prod-2 from the staging host (the sandbox marked evo-x2,
+    # and the harness's DEPLOY_HOST this host's name): the row is read
+    # HERE, then the forwarder carries it — the same ssh/scp handoff
+    # as DEPLOY_HOST=prod-2 MODEL_FILE=... deploy. The ssh stub executes
+    # what it forwards (record-only would leave the host temp dir it
+    # creates for the transfer empty, and the run would stop there).
+    write_site_marker evo-x2
+    make_profile modelbank
+    set_fields vipmb name=vipmb "title=VIP MB" version=1.0 domain=vipmb.demo.data-ui.com repl=NIL
+    local text sha cmd
+    text=$(mb_model_text vipmb)
+    sha=$(mb_sha "$text")
+    mb_row "My VIP App" "$text"
+    expect_ok run_cli deploy-from-modelbank "My VIP App" --site prod-2
+    assert_contains "$LAST_OK_OUTPUT" "site:          prod-2" "the summary names the site"
+    assert_contains "$LAST_OK_OUTPUT" "Not on prod-2; forwarding the deploy there."
+    assert_eq "$(grep -c '^ssh ' "$STUB/ssh.log")" 3 \
+        "three forwards: the host temp dir, its verification, the deploy"
+    # (The stub quotes each argument, so the line reads ssh -t\ prod-2\ bash\ -c\ ...)
+    cmd=$(grep -F 'ssh -t\ prod-2\ bash\ -c' "$STUB/ssh.log")
+    assert_contains "$cmd" "DEPLOY_HOST=prod-2" "the site crosses as the forwarded DEPLOY_HOST"
+    assert_contains "$cmd" "MODEL_FILE=" "the transferred file crosses as MODEL_FILE"
+    assert_contains "$cmd" "/model.lisp" "... the host temp dir's copy"
+    assert_contains "$cmd" "DEPLOY_HANDOFF_ORIGIN=remote" "... marked as the remote handoff"
+    assert_eq "$(grep -c -- '-v row_name=' "$STUB/psql.log")" 1 "one row read, on this host"
+    assert_eq "$(compile_calls)" 0 "the caller never compiles"
+    assert_eq "$(remote_compile_calls)" 1 "the forwarded side compiled once"
+    assert_file "$(stable_copy vipmb)" "the stable copy was promoted on the deploy host"
+    assert_eq "$(sha256sum "$(stable_copy vipmb)" | cut -d' ' -f1)" "$sha" \
+        "byte-for-byte the row's :model text"
+    assert_eq "$(ls -A "$(incoming_dir)" 2>/dev/null | wc -l)" 0 "deploy-incoming left empty"
+    assert_eq "$(mb_temp_leftovers)" 0 "no staged or row temp file remains"
+    assert_eq "$(handoff_temp_leftovers)" 0 "no local snapshot or host temp dir remains"
+    assert_eq "$(mb_profile_leaks "$STUB/ssh.log")" "" "no Model Bank profile value crossed"
+    # The forward's allowlist in a minimal entry environment: what the
+    # operator set (DRY_RUN, REBUILD, MOVE) crosses; what the script
+    # defaults itself (K3D_CLUSTER, DATA_UI_PUBLIC_URL) stays local so
+    # the site's own defaults win there. No ambient DEPLOY_HOST — the
+    # pinned DEPLOY_HOST=prod-2 is --site's alone. (Both launchers are
+    # missing here, so the remote side ends cleanly after the transfer.)
+    : > "$STUB/ssh.log"
+    ( export PATH="$H/bin:$ORIG_PATH" STUB="$STUB" TMPDIR="$H/work"
+      export DEPLOY_CHECKOUT="$H/gone-production" STAGING_CHECKOUT="$H/repos/staging"
+      export DEPLOY_BOOTSTRAP_CHECKOUT="$H/gone-bootstrap"
+      export CHECKOUT_LOCK_ROOT="$H/repos" DATA_UI_STATE="$H/state"
+      export DEPLOY_STATE_DIR="$H/state/deploy" STAGING_HOST="$REAL_HOST"
+      export DRY_RUN=1 REBUILD=1 MOVE=1
+      cd "$H/work" || exit 1
+      "$H/devclone/scripts/data-ui" deploy-from-modelbank "My VIP App" --site prod-2 ) >/dev/null 2>&1 || true
+    cmd=$(grep -F 'ssh -t\ prod-2\ bash\ -c' "$STUB/ssh.log")
+    assert_eq "$(grep -c '^ssh ' "$STUB/ssh.log")" 3 "the transfer ran: its two ssh calls, then the deploy"
+    assert_contains "$cmd" "DEPLOY_HOST=prod-2" "--site alone pins the forwarded site"
+    assert_contains "$cmd" "DRY_RUN=1" "DRY_RUN forwards"
+    assert_contains "$cmd" "REBUILD=1" "REBUILD forwards"
+    assert_contains "$cmd" "MOVE=1" "MOVE forwards"
+    assert_not_contains "$cmd" "K3D_CLUSTER=" "script-defaulted K3D_CLUSTER stays local"
+    assert_not_contains "$cmd" "DATA_UI_PUBLIC_URL=" "script-defaulted DATA_UI_PUBLIC_URL stays local"
+    assert_eq "$(mb_profile_leaks "$STUB/ssh.log")" "" "no Model Bank profile value crossed"
+    assert_eq "$(mb_temp_leftovers)" 0 "no staged or row temp file remains"
+    assert_eq "$(handoff_temp_leftovers)" 0 "no local snapshot or host temp dir remains"
+}
+
+test_deploy_from_modelbank_real_postgres() {
+    # The row read against a REAL PostgreSQL 16 (Model Bank's own
+    # image), not the psql stub: the parameterized query, the
+    # :'row_name' quoting, and the verbatim staging of a model text
+    # with newlines, both quote characters and backslashes.
+    if [[ "${SKIP_DOCKER:-}" == "1" ]] || ! /usr/bin/docker info >/dev/null 2>&1; then
+        skip_test "docker unavailable; deploy-from-modelbank real-PostgreSQL test skipped"
+        return 0
+    fi
+    local port=5598 cname="dui-dfmb-$$" pgdata="$H/mb-pgdata"
+    /usr/bin/docker rm -f "$cname" >/dev/null 2>&1 || true
+    # Started the way ops/pg-profile.yaml starts this image — as the
+    # invoking user, on a mode-700 directory of its own — so no
+    # root hand-off (chown, gosu) is involved; and with a pids limit,
+    # because a client that spells "unlimited" as 0 gets, under
+    # podman's Docker API, a container that cannot fork.
+    mkdir -m 700 -p "$pgdata"
+    /usr/bin/docker run -d --rm --name "$cname" --pids-limit 2048 \
+        --user "$(id -u):$(id -g)" \
+        --mount "type=bind,source=${pgdata},destination=/var/lib/postgresql/data" \
+        -p "127.0.0.1:${port}:5432" -e POSTGRES_PASSWORD=mbpw postgres:16 >/dev/null || {
+        skip_test "could not start throwaway postgres"; return 0; }
+    local i
+    # Readiness must probe TCP (the image's temporary server is
+    # socket-only), as in the drain test.
+    for i in $(seq 1 30); do
+        /usr/bin/docker exec "$cname" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+        sleep 1
+    done
+    /usr/bin/docker exec "$cname" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 \
+        || { /usr/bin/docker rm -f "$cname" >/dev/null 2>&1 || true
+             fail "postgres never reached TCP readiness in 30s"; return 0; }
+    /usr/bin/docker exec "$cname" psql -U postgres -v ON_ERROR_STOP=1 -c \
+        "create table rt_models (model_name text not null unique, model_model text)" >/dev/null
+    local text file="$H/work/mb-row.lisp"
+    cat > "$file" <<'LISP'
+;; Mel's first app: "double" and 'single' quotes, a backslash (\) and
+;; a second comment line all ride along, byte for byte.
+'(:name "vipmb"
+  :title "VIP \"MB\""
+  :version 1.0
+  :domain vipmb.demo.data-ui.com
+  :types (:items (:fields (:name (:type :text))
+                         (:note (:type :text)))))
+LISP
+    text=$(cat "$file"; printf x); text="${text%x}"
+    /usr/bin/docker exec -i "$cname" psql -U postgres -v ON_ERROR_STOP=1 \
+        -v name="Mel's App" -v model="$text" >/dev/null <<'SQL' \
+        || { /usr/bin/docker rm -f "$cname" >/dev/null 2>&1 || true; fail "could not seed rt_models"; return 0; }
+insert into rt_models (model_name, model_model) values (:'name', :'model');
+insert into rt_models (model_name, model_model) values ('Null Model', NULL);
+insert into rt_models (model_name, model_model) values ('Empty Model', '');
+SQL
+    assert_eq "$(/usr/bin/docker exec "$cname" psql -U postgres -Atc \
+        "select md5(model_model) from rt_models where model_name = 'Mel''s App'")" \
+        "$(md5sum "$file" | cut -d' ' -f1)" "the fixture row holds the file's exact bytes"
+    make_profile modelbank "$((port - 1000))" demo
+    sed -i "s/^DB_PORT=.*/DB_PORT=$port/; s/^DB_NAME=.*/DB_NAME=postgres/; s/^DB_USER=.*/DB_USER=postgres/; s/^DB_PASSWORD=.*/DB_PASSWORD=mbpw/" \
+        "$H/state/profiles/modelbank/profile.env"
+    set_fields vipmb name=vipmb "title=VIP MB" version=1.0 domain=vipmb.demo.data-ui.com repl=NIL
+    # The row read must reach the REAL postgres, not the stub (the
+    # deploy's own psql call, the compile database's init, stays
+    # stubbed).
+    : > "$STUB/psql-row-pass-through"
+    expect_ok run_cli deploy-from-modelbank "Mel's App"
+    assert_file "$(stable_copy vipmb)" "the deploy promoted its stable copy"
+    assert_eq "$(md5sum "$(stable_copy vipmb)" | cut -d' ' -f1)" "$(md5sum "$file" | cut -d' ' -f1)" \
+        "the stable copy is byte-for-byte the row's :model text"
+    assert_eq "$(grep -c -- '-v row_name=' "$STUB/psql.log")" 1 "one row read"
+    assert_eq "$(mb_temp_leftovers)" 0 "no staged or row temp file remains"
+    # A missing row, SQL NULL, and the empty string are each a clean
+    # refusal.
+    expect_die "has no :models row named 'No Such Row'" run_cli deploy-from-modelbank "No Such Row"
+    expect_die "has empty :model text" run_cli deploy-from-modelbank "Null Model"
+    expect_die "has empty :model text" run_cli deploy-from-modelbank "Empty Model"
+    # A failed query is loud: psql's own error, then the verb's.
+    /usr/bin/docker exec "$cname" psql -U postgres -c "drop table rt_models" >/dev/null
+    local out st
+    out=$(run_cli deploy-from-modelbank "Mel's App" 2>&1); st=$?
+    (( st != 0 )) || fail "a dropped table must fail the row read (never read as no row)"
+    assert_contains "$out" "does not exist" "psql's own error is shown"
+    assert_contains "$out" "psql exited non-zero" "... and then the verb's"
+    assert_eq "$(ls -A "$(incoming_dir)" 2>/dev/null | wc -l)" 0 \
+        "the failed read stopped the verb before any deploy work"
+    assert_eq "$(mb_temp_leftovers)" 0 "no staged or row temp file remains"
+    rm -f "$STUB/psql-row-pass-through"
     /usr/bin/docker rm -f "$cname" >/dev/null 2>&1 || true
 }
 
@@ -4206,6 +4640,7 @@ test_site_production_only_boundary() {
                  "repl books" \
                  "db books" "psql books" "demo start x" "e-demo start x" \
                  "item start x" "item which x" \
+                 "deploy-from-modelbank vipmb" \
                  "profile list" "profile expose books"; do
         : > "$STUB/kubectl.log"; : > "$STUB/sudo.log"; : > "$STUB/npm.log"
         out=$(run_prod2 $shape 2>&1); st=$?
@@ -6317,6 +6752,13 @@ main() {
     t delete_legacy_identity_migration_then_delete
 
     t drain_query_real_postgres
+
+    t deploy_from_modelbank_arg_parsing
+    t deploy_from_modelbank_row_errors
+    t deploy_from_modelbank_local_evo_x2
+    t deploy_from_modelbank_canonical_collision_refused
+    t deploy_from_modelbank_site_prod2
+    t deploy_from_modelbank_real_postgres
 
     t routing_preserved_and_local_defaults
     t routing_inner_arms_enter_staging_first
