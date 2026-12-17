@@ -11,7 +11,10 @@
   --muted: #888;
   --muted-2: #999;
   --overlay-bg: rgba(0,0,0,0.8);
-  --link: #6cf;
+  /* The light theme's link colour: a dark blue, 5.6:1 on --bg
+     (WCAG AA asks 4.5:1 for text). The dark theme's #6cf is
+     1.8:1 on white — never copy it up. */
+  --link: #06c;
   --error: #c00;
   --error-bright: red;
   --label: #555;
@@ -56,6 +59,18 @@ body {
 button {
   color: var(--fg);
   background: var(--button-bg);
+}
+
+/* One link colour: every anchor reads --link, so the browser
+   default (blue fresh, purple visited — 1.9:1 on the dark
+   theme's background) never reaches an app link. The anchors
+   that are not links in colour set their own, and a class or
+   inline style wins over this type selector: .chip (FK fields,
+   saved views), the home title and region links, the banner and
+   markdown picture rules further down. Visited reads as fresh,
+   as on the public pages. */
+a {
+  color: var(--link);
 }
 
 table {
@@ -379,6 +394,23 @@ td input[type='checkbox'].row-select {
 .markdown-body img {
   max-width: 100%;
   height: auto;
+}
+
+/* --- Markdown inline icons ("Fix inline icons") --- */
+
+/* An image with company in its paragraph is an icon: the rehype
+   plugin Markdown.tsx passes (markdownInlineIcon.ts) puts md-icon
+   on it, and this is its one size. In em, so an icon tracks its
+   text: 24px at the 16px body size. A square box with
+   object-fit, so a picture that is not square keeps its
+   proportions; middle, so it sits on the middle of its line, not
+   the baseline. An image alone in its paragraph carries no class
+   and keeps the rules above. */
+.markdown-body img.md-icon {
+  width: 1.5em;
+  height: 1.5em;
+  object-fit: contain;
+  vertical-align: middle;
 }
 
 .markdown-body pre {

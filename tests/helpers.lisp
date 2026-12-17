@@ -1127,6 +1127,26 @@ helpers it uses live in tests/public-pages-tests.lisp, loaded first."
     (explain! results)
     (when collect results)))
 
+(defun run-markdown-icons-tests (&optional collect)
+  "Markdown inline icons (item \"Fix inline icons\"): the parse suite
+(pure, no model), then the render suite on the seeded
+public-pages-test fixture (pp-seed). The suites live in
+tests/markdown-icons-tests.lisp; the seed and helpers it uses live in
+tests/public-pages-tests.lisp, loaded first. The fixture's :publish /
+:moderate buttons resolve :test-sync / :test-async from the registry
+at compile time, so action-tests.lisp must be loaded before set-model
+(harmless when already loaded)."
+  (load (u:join-paths *package-root* "tests" "action-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "public-pages-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "markdown-icons-tests.lisp"))
+  (let ((results
+          (append
+            (run 'markdown-icons-parse)
+            (with-model "public-pages-test" #'pp-seed
+              (run 'markdown-icons-render)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-page-description-tests (&optional collect)
   ":page-description tests: validator / compile-path probes (no
 model needed) plus be-types / serialization wire checks on the
@@ -1710,6 +1730,7 @@ groups."
                    ("public-pages-page" . run-public-pages-page-tests)
                    ("public-pages-media" . run-public-pages-media-tests)
                    ("markdown-blocks" . run-markdown-blocks-tests)
+                   ("markdown-icons" . run-markdown-icons-tests)
                    ("public-metadata" . run-public-metadata-tests)
                    ("app-shell"      . run-app-shell-tests)
                    ("fk-eq"          . run-fk-eq-tests)

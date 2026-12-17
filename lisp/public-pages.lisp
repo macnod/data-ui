@@ -537,8 +537,9 @@ header.site h1.site img{max-height:2em;vertical-align:middle}
 header.site nav{margin-left:auto}
 main{max-width:44rem;margin:1.5rem auto;padding:0 1rem}
 .meta{color:#888;font-size:.9rem;margin:.25rem 0 1rem}
-a{color:#6cf}
+a{color:#06c}
 img{max-width:100%;height:auto}
+img.md-icon{width:1.5em;height:1.5em;object-fit:contain;vertical-align:middle}
 figure{margin:1rem 0}
 figcaption{color:#888;font-size:.9rem}
 figure.file{border:1px solid #eee;border-radius:6px;padding:.5rem .75rem}
@@ -703,22 +704,25 @@ protocol-relative, data:, and /api/file sources become alt text."
       text
       (html-escape text))))
 
-(defun md-link-html (source label refs &key title in-label)
+(defun md-link-html (source label refs &key title in-label icon)
   ":private: One anchor through the URL policy: an accepted source
 renders a link (external http(s) carries target / rel like the SPA's
 Markdown.tsx); a dropped source prints the label as text. LABEL is the
 label's nodes, rendered here: inside the anchor with IN-LABEL T, since
 an anchor never holds another — a link written in a link label prints
 as one whose own source is dropped — else as ordinary inline content,
-IN-LABEL carried from the enclosing label."
+IN-LABEL carried from the enclosing label. ICON — an image in the
+label is an icon (Markdown inline icons) — is carried from the
+enclosing label into both branches: a link is looked through by the
+rule, so it never decides."
   (let ((url (and (not in-label)
                   (stringp source)
                   (public-url-policy source))))
     (if url
-      (html-anchor url (md-nodes-html label refs :in-label t)
+      (html-anchor url (md-nodes-html label refs :in-label t :icon icon)
         :title title
         :external (external-link-p url))
-      (md-nodes-html label refs :in-label in-label))))
+      (md-nodes-html label refs :in-label in-label :icon icon))))
 
 (defun md-code-block-class (lang)
   ":private: The class attribute value for a fenced block's language,
@@ -726,7 +730,7 @@ only when it matches ^[A-Za-z0-9_+-]+$ (else no class)."
   (when (and lang (re:scan "^[A-Za-z0-9_+-]+$" lang))
     (html-attribute (format nil "language-~a" lang))))
 
-(defun md-node-html (node refs &key in-label)
+(defun md-node-html (node refs &key in-label icon)
   ":private: Our own walker over the 3bmd AST — 3bmd's HTML printer
 interpolates URLs unescaped, so this file adds a fourth printer. One
 case per node tag the parser and the tables / code-blocks extensions
@@ -735,26 +739,49 @@ plus a default that prints the node's string content escaped.
 Every string goes through html-escape; :html / :raw-html print as
 escaped text so a literal <script> is visible source; every URL goes
 through public-url-policy. No regex post-processing anywhere. IN-LABEL
-is T inside a link label: a link there renders no anchor."
+is T inside a link label: a link there renders no anchor. ICON is T
+for an image that is an icon (Markdown inline icons): a :paragraph, a
+:plain, a :heading, and a table cell decide it for their own content
+by md-inline-icon-p, and every other node hands down what it was
+given — so an image reached by a path that decides nothing is a
+picture, as it was before the icons."
   (cond
     ((null node) "")
     ((stringp node) (html-escape node))
     ((consp node)
      (case (car node)
        (:heading
-         (let ((level (getf (cdr node) :level)))
+         ;; A container (Markdown inline icons): the heading decides
+         ;; for its own contents.
+         (let ((level (getf (cdr node) :level))
+               (contents (getf (cdr node) :contents)))
            (format nil "<h~d>~a</h~d>"
-             level (md-nodes-html (getf (cdr node) :contents) refs)
+             level
+             (md-nodes-html contents refs
+               :icon (md-inline-icon-p contents refs))
              level)))
        (:paragraph
-         (format nil "<p>~a</p>" (md-nodes-html (cdr node) refs)))
-       (:plain (md-nodes-html (cdr node) refs))
+         ;; A container too: the paragraph decides for its own inline
+         ;; content.
+         (format nil "<p>~a</p>"
+           (md-nodes-html (cdr node) refs
+             :icon (md-inline-icon-p (cdr node) refs))))
+       (:plain
+         ;; A tight list item's inline content: a container as well.
+         ;; A table cell's :plain form never reaches this case — the
+         ;; cell hands it to md-nodes-html as a list — so the cell
+         ;; decides for itself, the same way (md-table-html).
+         (md-nodes-html (cdr node) refs
+           :icon (md-inline-icon-p (cdr node) refs)))
        (:emph
+         ;; Looked through by the rule: the flag comes from above.
          (format nil "<em>~a</em>"
-           (md-nodes-html (cdr node) refs :in-label in-label)))
+           (md-nodes-html (cdr node) refs
+             :in-label in-label :icon icon)))
        (:strong
          (format nil "<strong>~a</strong>"
-           (md-nodes-html (cdr node) refs :in-label in-label)))
+           (md-nodes-html (cdr node) refs
+             :in-label in-label :icon icon)))
        (:code (format nil "<code>~a</code>" (md-nodes-html (cdr node) refs)))
        (:verbatim
          (format nil "<pre><code>~a</code></pre>"
@@ -787,27 +814,36 @@ is T inside a link label: a link there renders no anchor."
              (html-link url addr)
              (html-escape addr))))
        (:explicit-link
+         ;; Looked through by the rule (Markdown inline icons): the
+         ;; flag comes from above.
          (md-link-html (getf (cdr node) :source)
            (getf (cdr node) :label)
            refs
            :title (getf (cdr node) :title)
-           :in-label in-label))
+           :in-label in-label
+           :icon icon))
        (:reference-link
          (let* ((label (getf (cdr node) :label))
                  (def (or (getf (cdr node) :definition) label))
                  (entry (assoc (md-label-key def) refs :test #'equal)))
            (if entry
+             ;; Looked through by the rule: the flag comes from above.
              (md-link-html (first (cdr entry)) label refs
                :title (second (cdr entry))
-               :in-label in-label)
+               :in-label in-label
+               :icon icon)
              ;; unresolved: literal brackets, the label as ordinary
-             ;; inline content
+             ;; inline content. Brackets are company by the rule, so
+             ;; the flag is already T wherever this is met; it is
+             ;; carried down for the image in the label.
              (format nil "[~a]"
-               (md-nodes-html label refs :in-label in-label)))))
+               (md-nodes-html label refs
+                 :in-label in-label :icon icon)))))
        (:image
          ;; The image node wraps its link plist one level deeper than
-         ;; :explicit-link: (setf rest (cdr (first rest))).
-         (md-image-html (cdr (first (cdr node))) refs))
+         ;; :explicit-link: (setf rest (cdr (first rest))). The
+         ;; ICON flag ends here: md-image-html prints the class.
+         (md-image-html (cdr (first (cdr node))) refs :icon icon))
        ((:reference) "")
        (:html (html-escape (md-nodes-plain (cdr node))))
        (:raw-html (html-escape (md-nodes-plain (cdr node))))
@@ -821,18 +857,25 @@ is T inside a link label: a link there renders no anchor."
        (t (html-escape (md-nodes-plain (cdr node))))))
     (t "")))
 
-(defun md-nodes-html (nodes refs &key in-label)
-  ":private: NODES rendered by md-node-html, IN-LABEL threaded
-through — T inside a link label, where no link renders an anchor."
+(defun md-nodes-html (nodes refs &key in-label icon)
+  ":private: NODES rendered by md-node-html, IN-LABEL and ICON
+threaded through — IN-LABEL T inside a link label, where no link
+renders an anchor; ICON T for an image that is an icon (Markdown
+inline icons)."
   (apply #'concatenate 'string
-    (mapcar (lambda (n) (md-node-html n refs :in-label in-label)) nodes)))
+    (mapcar (lambda (n)
+              (md-node-html n refs :in-label in-label :icon icon)) nodes)))
 
-(defun md-image-html (rest refs)
+(defun md-image-html (rest refs &key icon)
   ":private: An image through the image policy: only a site-absolute
 /p/files/... source renders an <img> (alt is the plain text of the
 label through html-attribute); every other source — external,
 protocol-relative, data:, /api/file — becomes the escaped alt text
-with no <img>. The route authorizes the row at fetch time."
+with no <img>. The route authorizes the row at fetch time. ICON T —
+an image that is an icon (Markdown inline icons) — adds
+class=\"md-icon\" after the title attribute, when there is one, and
++public-style+ sizes it; with ICON nil the <img> is exactly what it
+was before the icons."
   (declare (ignore refs))
   (let* ((alt (md-nodes-plain (getf rest :label)))
          (alt-attr (html-attribute alt))
@@ -841,8 +884,8 @@ with no <img>. The route authorizes the row at fetch time."
          (title-attr (html-attribute title))
          (url (md-image-url rest)))
     (if url
-      (format nil "<img src=\"~a\" alt=\"~a\"~@[ title=\"~a\"~]>"
-        (html-attribute url) (or alt-attr "") title-attr)
+      (format nil "<img src=\"~a\" alt=\"~a\"~@[ title=\"~a\"~]~@[ class=\"md-icon\"~]>"
+        (html-attribute url) (or alt-attr "") title-attr icon)
       alt-text)))
 
 (defun md-image-url (rest)
@@ -910,7 +953,8 @@ align) cells, :body a list of rows; align is left / center / right or
 nil (the align attribute is omitted). Wraps the table in a
 .table-scroll box so a top-level table wider than the reading column
 grows into the window and scrolls past the window edge, while nested
-tables scroll inside their container."
+tables scroll inside their container. A cell is a container (Markdown
+inline icons) and decides for itself, on its plain's children."
   (labels
     ((cell (node)
        (let ((tag (first node))
@@ -921,7 +965,16 @@ tables scroll inside their container."
            (if align
              (format nil " align=\"~(~a~)\"" align)
              "")
-           (md-nodes-html contents refs)
+           ;; A cell is (TD (:PLAIN …) align): CONTENTS is the one
+           ;; :PLAIN form. The walk of today renders it as a list —
+           ;; the keyword prints nothing, the walker's :plain case is
+           ;; never reached from here — so the cell decides as that
+           ;; case would, on the plain's children: on CONTENTS itself
+           ;; the first node is the keyword :PLAIN, which the rule
+           ;; would count as company, and every image in every cell
+           ;; would be an icon.
+           (md-nodes-html contents refs
+             :icon (md-inline-icon-p (cdr contents) refs))
            (string-downcase (string tag)))))
      (row (cells)
        (format nil "<tr>~{~a~}</tr>" (mapcar #'cell cells))))
@@ -1233,6 +1286,119 @@ none is: :alt is media-caption-text of the entry."
 
 ;;
 ;; END Markdown image blocks
+;;
+
+;;
+;; BEGIN Markdown inline icons
+;;
+;; An inline image written with company in its container — text, a
+;; second image, a link beside it — is an icon: md-image-html prints
+;; class="md-icon" on its <img>, and +public-style+ sizes it to a
+;; fixed square on the middle of its line (item "Fix inline icons";
+;; Donnie's Note "Another approach: fixed size": one size, and
+;; nothing read from the image's title). An image alone in its
+;; container is a picture and renders exactly as before. The
+;; container is the paragraph, the heading, the tight list item, or
+;; the table cell — not the line the image sits on — and the walker
+;; decides once per container, passing the answer down as the ICON
+;; flag (md-node-html, md-nodes-html, md-link-html).
+;;
+;; The app decides the same way in its own tree
+;; (web/src/markdownInlineIcon.ts: singleImage), so the rule is
+;; stated once and each side mirrors it — md-picture-content here is
+;; singleImage there — and one matrix of cases, by name, runs through
+;; both parsers (tests/markdown-icons-tests.lisp,
+;; web/src/markdownInlineIcon.test.mjs). Two independent parsers must
+;; agree, so whitespace is exactly five characters (a non-breaking
+;; space is text on both), and a link, emphasis, and strong are
+;; looked through. Where the parsers already read a body differently
+;; — a line ending with a carriage return alone, a thematic break
+;; directly followed by the picture's line — each keeps its own
+;; reading, as it does for every block. None of these functions
+;; signals.
+;;
+;; 1. Take the container's inline nodes.
+;; 2. For each node: whitespace counts as nothing; an image counts as
+;;    one picture; a link, emphasis, and strong are looked through at
+;;    their own content; anything else is company.
+;; 3. One picture and no company: that image is a picture. Otherwise
+;;    every image in the container is an icon. No image at all:
+;;    nothing to mark.
+;;
+
+(defun md-inline-space-p (node)
+  ":private: T when NODE is nothing to the inline-icon rule: nil; a
+string whose every character is a space, tab, newline, carriage
+return, or form feed; or an :entity whose text is a character
+reference for one of those five — decimal or hex, leading zeros
+allowed — or &Tab; or &NewLine;. Nil for anything else: a
+non-breaking space and every other character is company, here and in
+the app alike, where the parser has already decoded the reference."
+  (cond
+    ((null node) t)
+    ((stringp node)
+     (every (lambda (c)
+              (member c '(#\Space #\Tab #\Newline #\Return #\Page)))
+       node))
+    ((and (consp node) (eq (car node) :entity))
+     (let ((text (apply #'concatenate 'string (or (cdr node) '("")))))
+       (not (null
+              (or (re:scan "^&#(0*(9|10|12|13|32)|[xX]0*(9|[aA]|[cC]|[dD]|20));$"
+                    text)
+                (re:scan "^&(Tab|NewLine);$" text))))))
+    (t nil)))
+
+(defun md-picture-content (nodes refs)
+  ":private: NIL when NODES hold company, else the number of :image
+nodes they hold — the inline-icon rule's count. A node that is
+md-inline-space-p counts 0; an :image counts 1; :emph and :strong are
+read through their own nodes; an :explicit-link through its label; a
+:reference-link through its label only when its definition resolves
+in REFS — by the lookup md-node-html makes, since an unresolved one
+prints its brackets, and brackets are company; anything else is
+company."
+  (labels
+      ((of-node (node)
+         ;; NIL: company. Else what NODE adds to the count.
+         (cond
+           ((md-inline-space-p node) 0)
+           ((not (consp node)) nil)
+           ((eq (car node) :image) 1)
+           ((member (car node) '(:emph :strong))
+            (md-picture-content (cdr node) refs))
+           ((eq (car node) :explicit-link)
+            (md-picture-content (getf (cdr node) :label) refs))
+           ((eq (car node) :reference-link)
+            (let* ((label (getf (cdr node) :label))
+                   (def (or (getf (cdr node) :definition) label)))
+              ;; An unresolved reference prints its brackets, which
+              ;; are company.
+              (when (assoc (md-label-key def) refs :test #'equal)
+                (md-picture-content label refs))))
+           (t nil))))
+    (loop
+      with images = 0
+      for node in nodes
+      do (let ((count (of-node node)))
+           (unless count (return nil))
+           (incf images count))
+      finally (return images))))
+
+(defun md-single-picture-p (nodes refs)
+  ":private: T when NODES are exactly one image and nothing else that
+shows — the picture of its container, rendered as it was before the
+icons."
+  (eql 1 (md-picture-content nodes refs)))
+
+(defun md-inline-icon-p (nodes refs)
+  ":private: The ICON flag a container passes down for NODES: T unless
+NODES are exactly one picture (md-single-picture-p) — an image is an
+icon unless it is its container's one picture. With no image at all
+there is nothing to mark, and the flag is T."
+  (not (md-single-picture-p nodes refs)))
+
+;;
+;; END Markdown inline icons
 ;;
 
 ;;

@@ -21,6 +21,7 @@
     "test:favicon": "node src/favicon.test.mjs",
     "test:file-url": "node src/filePublicUrl.test.mjs",
     "test:markdown-image-block": "node src/markdownImageBlock.test.mjs",
+    "test:markdown-inline-icon": "node src/markdownInlineIcon.test.mjs",
     "test:row-label": "node src/rowLabel.test.mjs",
     "test:date-time": "node src/dateTime.test.mjs",
     "test:date-time-picker": "node src/dateTimePicker.test.mjs"

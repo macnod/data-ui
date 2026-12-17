@@ -3,6 +3,7 @@ import type { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { imageBlockOfElement } from './markdownImageBlock'
 import { MarkdownImageBlock } from './ImageWidgets'
+import { rehypeInlineIcons } from './markdownInlineIcon'
 
 // Shared markdown renderer: the :markdown widget now, :page-description
 // and :help later. No rehype-raw and no custom urlTransform —
@@ -26,6 +27,17 @@ import { MarkdownImageBlock } from './ImageWidgets'
 // picture's own link goes through react-markdown's
 // defaultUrlTransform in MarkdownImageBlock, the policy every
 // markdown link's href goes through here.
+//
+// Markdown inline icons (item "Fix inline icons") ride on one small
+// rehype plugin, rehypeInlineIcons (markdownInlineIcon.ts): an image
+// with company in its paragraph — text, a second image, a link — is
+// an icon, and the plugin puts the class md-icon on it; index.css
+// sizes it. An image alone in its paragraph carries no class and
+// renders as before. A plugin this time, not overrides: the img
+// element an override receives has no parent and no siblings, so it
+// cannot see the company that decides, while the plugin walks the
+// whole tree before rendering. The components object gains nothing —
+// the class an element carries reaches the DOM as React's className.
 export function Markdown({ text }: { text: string }) {
   const components: Components = {
     a: ({ node, ...props }) => (
@@ -49,7 +61,9 @@ export function Markdown({ text }: { text: string }) {
   }
   return (
     <div className="markdown-body" style={{ lineHeight: 1.5 }}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]}
+        rehypePlugins={[rehypeInlineIcons]}
+        components={components}>
         {text}
       </ReactMarkdown>
     </div>

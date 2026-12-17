@@ -955,7 +955,8 @@ plain
                   "https://a.example and https://b.example</a>")
                 html))
     (is (= 1 (pp-anchor-count html))))
-  ;; an image inside a demoted link keeps its <img>
+  ;; an image inside a demoted link keeps its <img>, and is an icon
+  ;; (Markdown inline icons): "b " is its company
   (let* ((md (concatenate 'string
                 "[**[b ![i](/p/files/images/x.png)](https://x.example)**"
                 "](https://y.example)"))
@@ -963,7 +964,7 @@ plain
     (is (search (concatenate 'string
                   "<a href=\"https://y.example\""
                   " target=\"_blank\" rel=\"noopener noreferrer\">"
-                  "<strong>b <img src=\"/p/files/images/x.png\" alt=\"i\">"
+                  "<strong>b <img src=\"/p/files/images/x.png\" alt=\"i\" class=\"md-icon\">"
                   "</strong></a>")
                 html))
     (is (= 1 (pp-anchor-count html)))))

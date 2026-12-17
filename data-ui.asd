@@ -87,6 +87,7 @@
                                 (:file "record-permalink-tests")
                                 (:file "public-pages-tests")
                                 (:file "markdown-blocks-tests")
+                                (:file "markdown-icons-tests")
                                 (:file "public-metadata-tests")
                                 (:file "fk-eq-tests")
                                 (:file "children-tests")
