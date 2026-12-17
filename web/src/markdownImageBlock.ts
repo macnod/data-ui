@@ -1,0 +1,308 @@
+// Markdown image blocks (item "Image widgets in markdown"). Pure
+// and import-free: the node tests transpile this module and
+// import it from a data: URL.
+//
+// A top-level fenced block whose info line is `image` or
+// `image-list` names pictures — one /p/files/<type>/<path> path
+// per line, each with an optional quoted caption and an optional
+// link — and renders the way the image widgets do: uncropped
+// thumbnails that open the lightbox (MarkdownImageBlock in
+// ImageWidgets.tsx). A block that breaks the grammar is an
+// ordinary code block, so its lines stay visible as code and
+// nothing an author wrote disappears silently.
+//
+// The public pages (/p/) parse the same spelling with 3bmd
+// (lisp/public-pages.lisp: md-image-block and friends). The
+// grammar is deliberately narrow because two independent parsers
+// must agree on it, and this module mirrors the Lisp line for
+// line: the recognition gate (topLevelBacktickFence), the info
+// line (parseImageBlockInfo), and the six steps of the picture
+// line (parseImageBlockLine). The spelling is documented in
+// docs/model-reference.md, "Markdown image blocks".
+
+export type ImageBlockKind = 'image' | 'image-list'
+
+export interface ImageBlockPicture {
+  // The path as written, cut at its first ? or # — the public
+  // file route drops both.
+  url: string
+  // The type segment after /p/files/, lowercased.
+  type: string
+  // The stored path: the decoded segments after one leading / —
+  // what /api/file takes.
+  path: string
+  // The file name: the last decoded segment.
+  name: string
+  // Each null when the line gives none.
+  caption: string | null
+  link: string | null
+}
+
+export interface ImageBlock {
+  kind: ImageBlockKind
+  // The width of each picture in pixels, null when the block
+  // gives none.
+  width: number | null
+  pictures: ImageBlockPicture[]
+}
+
+// The width of a picture when the block gives none: the sizes
+// the image widgets use on view forms (ImagePreview's 60,
+// ThumbnailGrid's 80).
+export const IMAGE_BLOCK_DEFAULT_WIDTH: Record<ImageBlockKind, number> = {
+  image: 60,
+  'image-list': 80
+}
+
+// The recognition gate, on the source text: true when the text
+// from START to END — the code node's position in the parser's
+// tree, opening fence to closing fence — is a top-level
+// three-backtick fence the way 3bmd reads one. micromark is the
+// more permissive parser (a tilde fence, one to three spaces of
+// indentation, a fence inside a list item or a blockquote, a
+// fence glued to the paragraph before it, a closing line with
+// trailing spaces), so the source decides: every picture the app
+// draws is one /p/ draws as a figure. The characters from the
+// start of the line to START are empty; the text begins with
+// three backticks and its fourth character is not a backtick;
+// every carriage return in it is immediately followed by a
+// newline, the two being one line ending (a carriage return alone
+// ends a line for micromark and is an ordinary character for
+// 3bmd, so neither surface draws it); it ends with a line ending
+// and exactly three backticks; and the line before is blank, or
+// the fence is on the first line of the body. The line before is
+// blank when the text before the fence ends with a line ending
+// that follows a line of spaces and tabs only — the fence's own
+// opening line never counts, so a fence glued to a paragraph, a
+// heading, a table, or a closing fence is refused.
+export function topLevelBacktickFence(
+  source: string, start: number, end: number
+): boolean {
+  const text = source.slice(start, end)
+  const lineStart = start === 0 ? 0
+    : source.lastIndexOf('\n', start - 1) + 1
+  const before = source.slice(0, start)
+  return source.slice(lineStart, start) === ''
+    && /^```[^`]/.test(text)
+    && !/\r(?!\n)/.test(text)
+    && /\r?\n```$/.test(text)
+    && (before === '' || /(^|\n)[ \t]*\r?\n$/.test(before))
+}
+
+// The info line: the keyword and the width. LANG is `image` or
+// `image-list`, lowercase and exact; META is absent, or, trimmed
+// of spaces and tabs, empty (no width) or one number that does not
+// start with 0. Both arguments matter: data.meta is undefined when
+// the info line has no tail, and micromark keeps trailing spaces
+// in it ("320 " for an info line `image 320 `).
+export function parseImageBlockInfo(
+  lang: string | null | undefined,
+  meta: string | null | undefined
+): { kind: ImageBlockKind, width: number | null } | null {
+  if (lang !== 'image' && lang !== 'image-list') return null
+  const kind: ImageBlockKind = lang
+  const tail = (meta ?? '').replace(/^[ \t]+|[ \t]+$/g, '')
+  if (tail === '') return { kind, width: null }
+  return /^[1-9][0-9]*$/.test(tail)
+    ? { kind, width: Number(tail) } : null
+}
+
+export type ImageBlockLineResult =
+  // One picture of the block.
+  | { picture: ImageBlockPicture }
+  // A line of spaces, tabs, and carriage returns: ignored.
+  | { blank: true }
+  // Any other line makes the whole block a code block.
+  | { malformed: true }
+
+// The path: the leading run of the line that is not a space, a
+// tab, or a double quote.
+const PATH_RUN = /^[^ \t"]*/
+// Printable ASCII, code points 33 to 126.
+const PRINTABLE_ASCII = /^[\x21-\x7e]+$/
+// /p/files/<type>/<path>, the public file path.
+const PUBLIC_FILE = /^\/p\/files\/([A-Za-z0-9-]+)\/(.+)$/
+// One decoded path segment, as the public file route's decoder
+// leaves it (public-segment-safe-p in lisp/aux.lisp): not empty,
+// no control character or DEL, no slash or backslash, and neither
+// "." nor "..".
+const SAFE_SEGMENT = /^[^\x00-\x1f\x7f/\\]+$/
+// A link: one run of printable ASCII with no space, tab, or
+// double quote.
+const LINK = /^[\x21\x23-\x7e]+$/
+
+// One picture line, the six steps of the grammar. The two parsers
+// run the same algorithm, so they cannot drift:
+//
+// 1. Trim spaces, tabs, and carriage returns from both ends of
+//    the line (the carriage return a CRLF body leaves, included).
+// 2. The path is the leading run that is not a space, a tab, or a
+//    double quote, and it must be printable ASCII; everything from
+//    its first ? or # is dropped, as the public file route drops
+//    both.
+// 3. What remains is /p/files/<type>/<path>, split on / with each
+//    segment percent-decoded (UTF-8; never + as a space), and a
+//    segment that fails to decode or that the route's decoder
+//    refuses makes the line malformed. The decoded segments after
+//    one leading / are the stored path; the last is the file name.
+// 4. After the path, skip spaces and tabs. Nothing more means no
+//    caption and no link.
+// 5. A next double quote opens a caption that runs to the last
+//    double quote on the line, so a caption may hold them; with no
+//    second quote the line is malformed. Runs of spaces and tabs
+//    inside it collapse to one space, both ends are trimmed, and
+//    what follows the last quote, after spaces and tabs, is the
+//    link when it is not empty.
+// 6. Otherwise the rest of the line is the link.
+export function parseImageBlockLine(line: string): ImageBlockLineResult {
+  // 1.
+  const trimmed = line.replace(/^[ \t\r]+/, '').replace(/[ \t\r]+$/, '')
+  if (trimmed === '') return { blank: true }
+  // 2.
+  const run = PATH_RUN.exec(trimmed)![0]
+  const cut = run.search(/[?#]/)
+  const url = cut === -1 ? run : run.slice(0, cut)
+  if (!PRINTABLE_ASCII.test(url)) return { malformed: true }
+  // 3.
+  const match = PUBLIC_FILE.exec(url)
+  if (!match) return { malformed: true }
+  const segments: string[] = []
+  for (const raw of match[2].split('/')) {
+    let decoded: string
+    try {
+      // Throws where the route's decoder returns nil: a malformed
+      // escape, bytes that are not UTF-8.
+      decoded = decodeURIComponent(raw)
+    } catch {
+      return { malformed: true }
+    }
+    if (!SAFE_SEGMENT.test(decoded)
+        || decoded === '.' || decoded === '..')
+      return { malformed: true }
+    segments.push(decoded)
+  }
+  const path = '/' + segments.join('/')
+  const located = {
+    url, type: match[1].toLowerCase(), path,
+    name: segments[segments.length - 1]
+  }
+  // 4.
+  const rest = trimmed.slice(run.length).replace(/^[ \t]+/, '')
+  if (rest === '') return { picture: { ...located, caption: null, link: null } }
+  let caption: string | null = null
+  let link: string = rest
+  // 5.
+  if (rest.startsWith('"')) {
+    const last = rest.lastIndexOf('"')
+    if (last === 0) return { malformed: true }
+    const text = rest.slice(1, last)
+      .replace(/[ \t]+/g, ' ').replace(/^ | $/g, '')
+    caption = text === '' ? null : text
+    link = rest.slice(last + 1).replace(/^[ \t]+/, '')
+  }
+  // 6.
+  if (link === '') return { picture: { ...located, caption, link: null } }
+  if (!LINK.test(link)) return { malformed: true }
+  return { picture: { ...located, caption, link } }
+}
+
+// The facts of one mdast code node, as micromark reports it.
+export interface ImageBlockCodeFacts {
+  lang: string | null | undefined
+  meta?: string | null | undefined
+  value: string
+  position?: {
+    start?: { offset?: number | null | undefined } | null | undefined
+    end?: { offset?: number | null | undefined } | null | undefined
+  } | null | undefined
+}
+
+// True when TEXT holds a carriage return that is not immediately
+// followed by a newline — the rule the public renderer applies to
+// the language and the content 3bmd hands it.
+function loneCarriageReturn(text: string | null | undefined): boolean {
+  return /\r(?!\n)/.test(text ?? '')
+}
+
+// The block of one fenced code node: null — an ordinary code
+// block — unless the gate and the info line pass, every non-blank
+// line of VALUE (split on newline; step 1 trims the carriage
+// return a CRLF body leaves) is a picture, `image` names exactly
+// one, and the type is the same on every picture.
+export function imageBlockOfCode(
+  code: ImageBlockCodeFacts, source: string
+): ImageBlock | null {
+  const { lang, meta, value } = code
+  // First the carriage-return test: such a block is a code block
+  // on /p/, so it is one here too.
+  if (loneCarriageReturn(lang) || loneCarriageReturn(meta)
+      || loneCarriageReturn(value))
+    return null
+  const info = parseImageBlockInfo(lang, meta)
+  const start = code.position?.start?.offset
+  const end = code.position?.end?.offset
+  if (info === null || typeof start !== 'number'
+      || typeof end !== 'number')
+    return null
+  if (!topLevelBacktickFence(source, start, end)) return null
+  const pictures: ImageBlockPicture[] = []
+  for (const line of value.split('\n')) {
+    const result = parseImageBlockLine(line)
+    if ('malformed' in result) return null
+    if ('picture' in result) pictures.push(result.picture)
+  }
+  if (pictures.length === 0) return null
+  if (info.kind === 'image' && pictures.length !== 1) return null
+  const type = pictures[0].type
+  if (pictures.some(picture => picture.type !== type)) return null
+  return { kind: info.kind, width: info.width, pictures }
+}
+
+// The class mdast-util-to-hast puts on the code element:
+// "language-" and the first word of the info line
+// (lib/handlers/code.js), and no class when the mdast node has no
+// language.
+const LANGUAGE_CLASS = /^language-(.+)$/
+
+// The shape of the hast `code` element the Markdown overrides
+// receive: its properties (className), its data (the meta), its
+// text children, and its position in the source.
+interface HastCodeElement {
+  properties?: { className?: unknown } | undefined
+  data?: { meta?: unknown } | undefined
+  children?: unknown
+  position?: unknown
+}
+
+// The block of the hast `code` element the overrides receive —
+// the same decision as imageBlockOfCode on the facts the element
+// carries: the language from properties.className (an array whose
+// one entry is "language-" + lang, so the entry's prefix is
+// stripped, and no class is no language), the meta from data.meta
+// (undefined when the info line has no tail), the text from the
+// text children (which ends with a newline), and the offsets from
+// position.
+export function imageBlockOfElement(
+  element: unknown, source: string
+): ImageBlock | null {
+  if (element === null || typeof element !== 'object') return null
+  const node = element as HastCodeElement
+  const classes = node.properties?.className
+  const first = Array.isArray(classes) ? classes[0] : classes
+  const lang = typeof first === 'string'
+    ? LANGUAGE_CLASS.exec(first)?.[1] : undefined
+  const meta = node.data?.meta
+  const children = Array.isArray(node.children) ? node.children : []
+  const value: string = children
+    .map(child => (
+      child !== null && typeof child === 'object'
+        && (child as { type?: unknown }).type === 'text'
+        && typeof (child as { value?: unknown }).value === 'string'
+        ? (child as { value: string }).value : ''
+    ))
+    .join('')
+  return imageBlockOfCode(
+    { lang, meta: typeof meta === 'string' ? meta : undefined,
+      value, position: node.position as ImageBlockCodeFacts['position'] },
+    source)
+}

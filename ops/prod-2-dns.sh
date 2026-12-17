@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# prod-2-dns.sh — per-app A records in the demo.data-ui.com hosted
-# zone (prod-2's explicit-DNS publication path; the wildcard is never
+# prod-2-dns.sh — per-app A records in the data-ui.com hosted zone
+# (prod-2's explicit-DNS publication path; the wildcard is never
 # touched).
 #
 # Verbs:
@@ -14,8 +14,11 @@
 # The zone comes from SITE_DNS_ZONE_ID (set by the site defaults on
 # prod-2). One change batch per call; aws route53 wait
 # resource-record-sets-changed waits the returned change to INSYNC.
-# Refuses the zone apex and any wildcard name. Called by scripts/
-# data-ui's cutover and delete verbs; safe to run by hand.
+# Accepts the zone apex, data-ui.com (the Data UI website); refuses
+# demo.data-ui.com and any wildcard name. A records only: an AAAA
+# record set at the same name is never removed here (by hand;
+# docs/deployment.md, "DNS is explicit on prod-2"). Called by
+# scripts/data-ui's cutover and delete verbs; safe to run by hand.
 #
 # Never refuses on a missing record for delete-if-value (idempotent
 # re-run after a partial delete); dies on any AWS failure.
@@ -44,15 +47,15 @@ normalize() { # lowercase, exactly one trailing dot
     echo "$d"
 }
 
-check_name() { # refuse apex and wildcards; print the FQDN
+check_name() { # refuse demo.data-ui.com and wildcards; print the FQDN
     local fqdn
     fqdn=$(normalize "$1")
     [[ "$fqdn" != *..* ]] || die "malformed domain '$1'."
     case "$fqdn" in
-        \*.) die "refusing the wildcard name '$1'." ;;
+        \*.*) die "refusing the wildcard name '$1'." ;;
     esac
     [ "$fqdn" != "demo.data-ui.com." ] \
-        || die "refusing the zone apex 'demo.data-ui.com' (the wildcard cert covers it; no apex record is managed here)."
+        || die "refusing 'demo.data-ui.com' (the wildcard cert covers it; no record is managed here)."
     echo "$fqdn"
 }
 

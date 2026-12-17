@@ -390,6 +390,57 @@ td input[type='checkbox'].row-select {
   overflow-x: auto;
 }
 
+/* --- Markdown image blocks ("Image widgets in markdown") --- */
+
+/* A recognised `image` / `image-list` fenced block is a row of
+   figures (MarkdownImageBlock in ImageWidgets.tsx), each at the
+   block's width: the width is an inline style on the figure, the
+   picture inside keeps its own proportions (FileThumb's fit
+   style), and max-width 100% on both is what shrinks it on a
+   narrow column instead of blowing out the measure. The list
+   wraps; a figure's caption wraps within its own width. The
+   list's figures carry no margin of their own, so the gap alone
+   spaces rows and columns alike. */
+.markdown-body .md-image-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: flex-start;
+  margin: 1rem 0;
+}
+
+.markdown-body figure.md-picture {
+  margin: 1rem 0;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.markdown-body .md-image-list figure.md-picture {
+  margin: 0;
+}
+
+.markdown-body figure.md-picture figcaption {
+  color: var(--muted);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+/* The lightbox trigger (a button) and a linked picture (an
+   anchor): a borderless block the picture fills, so nothing of
+   the control shows around it. Both are in INTERACTIVE_SELECTOR,
+   so a region row's click handler stands down for them. */
+.markdown-body figure.md-picture a,
+.markdown-body figure.md-picture button {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
 /* --- View-form / page-body markdown TOC ("View-form TOC") --- */
 
 /* Sub-1280px default: no TOC column at all. The arithmetic

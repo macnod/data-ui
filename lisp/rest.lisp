@@ -1729,17 +1729,59 @@ rest-file keeps 403 vs 404."
             :user user :type type :file path))
         (t (h:handle-static-file fs-path))))))
 
+(defun shell-text (path)
+  ":private: The file at PATH as text: its octets in one read-sequence
+(the shape open-public-file and the tests' pp-file-bytes use), decoded
+as UTF-8 explicitly. Not u:slurp, which has no external-format
+argument and decodes with the image's default — a container's
+environment does not guarantee it."
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (let ((octets (make-array (file-length in)
+                    :element-type '(unsigned-byte 8))))
+      (read-sequence octets in)
+      (b:octets-to-string octets :encoding :utf-8))))
+
+(defun shell-document (path)
+  ":private: The described shell for the index.html at PATH — its text
+carrying the public site's meta block (shell-with-meta) — or nil, so
+that serve-frontend serves the file as it stands. The gate runs first
+and inside the same handler-case: shell-meta answering nil reads
+nothing, so on a model it does not admit index.html is opened once, by
+h:handle-static-file, and no error line is written. Any error, from the
+gate as from the read or the render, is logged and answers nil, so the
+app's root can never turn into an error page over this block (the
+server runs *show-lisp-errors-p* t)."
+  (handler-case
+      (let ((meta (shell-meta)))
+        (when meta
+          (shell-with-meta (shell-text path) meta)))
+    (error (e)
+      (pl:perror :in "serve-frontend"
+        :error e
+        :path path)
+      nil)))
+
 (defun serve-frontend ()
   "Serve a real file from *web-directory* if it exists; otherwise serve
-index.html so client-side routing can take over."
+index.html so client-side routing can take over. On a model whose /p/
+serves its landing page's document, that index.html answer carries the
+public site's meta tags and a <noscript> link to /p/ (shell-with-meta)
+as Cache-Control: public, max-age=60 with no Last-Modified; any failure
+in building it serves the file as it stands."
   (let* ((web-root (uiop:ensure-directory-pathname *web-directory*))
           (rel-path (h:request-pathname h:*request* "/"))
           (file (and rel-path
                   (probe-file (merge-pathnames rel-path web-root)))))
-    (h:handle-static-file
-      (if (and file (not (uiop:directory-pathname-p file)))
-        file
-        (merge-pathnames "index.html" web-root)))))
+    (if (and file (not (uiop:directory-pathname-p file)))
+      (h:handle-static-file file)
+      (let* ((index (merge-pathnames "index.html" web-root))
+             (document (shell-document index)))
+        (if document
+          (progn
+            (setf (h:content-type*) "text/html; charset=utf-8"
+                  (h:header-out "Cache-Control") "public, max-age=60")
+            document)
+          (h:handle-static-file index))))))
 
 (defun start-web-server (&optional restart)
   (when (and restart *http-server*) (stop-web-server))

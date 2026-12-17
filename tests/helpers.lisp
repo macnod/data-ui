@@ -1108,6 +1108,25 @@ fe-fields wire emission on the markdown-test fixture."
     (explain! results)
     (when collect results)))
 
+(defun run-markdown-blocks-tests (&optional collect)
+  "Markdown image blocks (item \"Image widgets in markdown\"):
+the parse suite (pure, no model), then the render suite on the seeded
+media-figures-test fixture (mdb-seed), then the page suite on the
+seeded public-pages-page-test fixture (pp-page-seed). The suites and
+mdb-seed live in tests/markdown-blocks-tests.lisp; the seeds and
+helpers it uses live in tests/public-pages-tests.lisp, loaded first."
+  (load (u:join-paths *package-root* "tests" "public-pages-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "markdown-blocks-tests.lisp"))
+  (let ((results
+          (append
+            (run 'markdown-blocks-parse)
+            (with-model "media-figures-test" #'mdb-seed
+              (run 'markdown-blocks-render))
+            (with-model "public-pages-page-test" #'pp-page-seed
+              (run 'markdown-blocks-page)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-page-description-tests (&optional collect)
   ":page-description tests: validator / compile-path probes (no
 model needed) plus be-types / serialization wire checks on the
@@ -1291,6 +1310,21 @@ live in tests/public-pages-tests.lisp)."
   (let ((results
           (with-model "public-pages-page-test" #'pp-page-seed
             (run 'public-pages-page-suite))))
+    (explain! results)
+    (when collect results)))
+
+(defun run-app-shell-tests (&optional collect)
+  "The app shell's meta tags and <noscript> link to /p/ (item \"App
+shell meta tags and public-site link\") on the seeded
+public-pages-page-test fixture, whose :landing-page :home admits the
+model: the gate, the tag block, the splice, and the live HTTP answer
+(app-shell-suite, defined in tests/app-shell-tests.lisp; relies on the
+pp-route / pp-http helpers from tests/public-pages-tests.lisp)."
+  (load (u:join-paths *package-root* "tests" "public-pages-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "app-shell-tests.lisp"))
+  (let ((results
+          (with-model "public-pages-page-test" #'pp-page-seed
+            (run 'app-shell-suite))))
     (explain! results)
     (when collect results)))
 
@@ -1659,7 +1693,9 @@ groups."
                    ("public-pages-empty" . run-public-pages-empty-tests)
                    ("public-pages-page" . run-public-pages-page-tests)
                    ("public-pages-media" . run-public-pages-media-tests)
+                   ("markdown-blocks" . run-markdown-blocks-tests)
                    ("public-metadata" . run-public-metadata-tests)
+                   ("app-shell"      . run-app-shell-tests)
                    ("fk-eq"          . run-fk-eq-tests)
                    ("children"       . run-children-tests)
                    ("action-log"     . run-action-log-tests)

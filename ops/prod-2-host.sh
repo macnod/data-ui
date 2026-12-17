@@ -25,9 +25,10 @@
 #     requires the site marker (adopt), moves the letsencrypt lineage
 #     onto /data, starts Docker and HAProxy, creates the k3d cluster,
 #     imports postgres:16, runs deploy-bootstrap from the freshened
-#     bootstrap clone, runs setup-tls.sh with the instance role,
-#     symlinks the backup scripts into ~/bin (timers NOT started),
-#     and enables the prune timer.
+#     bootstrap clone, runs setup-tls.sh with the instance role once
+#     per name in TLS_LINEAGES (the demo wildcard's and the zone
+#     apex's), symlinks the backup scripts into ~/bin (timers NOT
+#     started), and enables the prune timer.
 
 set -euo pipefail
 
@@ -44,6 +45,14 @@ ROSWELL_VERSION=v23.10.14.114
 ROSWELL_URL_PREFIX="https://github.com/roswell/roswell/releases/download"
 BOOTSTRAP_CLONE="/home/${MACNOD_USER}/common-lisp/data-ui"
 DATA_LABEL=data-ui-data
+# One deploy/setup-tls.sh run per name (each lineage covers <name> and
+# *.<name>). The second name is the zone apex, where the Data UI
+# website lives. Each name needs its _acme-challenge.<name> TXT grant
+# in the role's 'site' policy (ops/prod-2-aws.sh, write_role_policy;
+# the shell suite holds the two lists together). launch and replace
+# stream this file from the public clone, so a name reaches a rebuilt
+# host only once it is on public/master.
+TLS_LINEAGES="${TLS_LINEAGES:-demo.data-ui.com data-ui.com}"
 
 host_arch() {
     case "$(uname -m)" in
@@ -398,8 +407,18 @@ post_image() {
 
     echo "== HAProxy up, TLS via the instance role =="
     systemctl enable --now haproxy
-    sudo -u "$MACNOD_USER" env TLS_AWS_AUTH=instance-role \
-        "$BOOTSTRAP_CLONE/deploy/setup-tls.sh"
+    # An adopted or snapshot volume carries each lineage under
+    # /data/letsencrypt, so certbot keeps a certificate that is still
+    # valid and the run only rebuilds the pem the new root volume
+    # lacks (the AMI's certs directory holds the placeholder alone;
+    # without the second run the apex answered with the demo
+    # certificate). The fresh lane issues each, spending one Let's
+    # Encrypt certificate per exact name set.
+    local lineage
+    for lineage in $TLS_LINEAGES; do
+        sudo -u "$MACNOD_USER" env TLS_DOMAIN="$lineage" \
+            TLS_AWS_AUTH=instance-role "$BOOTSTRAP_CLONE/deploy/setup-tls.sh"
+    done
     certbot renew --dry-run \
         || die "certbot renew --dry-run failed (the lineage or the Route 53 role is broken)."
 

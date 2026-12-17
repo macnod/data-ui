@@ -32,6 +32,7 @@
 #                                  and authorize the caller's /32
 #   add-app <name> <domain>        grant one model's A record + set up
 #                                  ECR (public/master or models/local/)
+#   site-policy                    re-put the role's 'site' policy (seed grants)
 #   retire <instance-id>           un-terminate-protect + terminate
 #                                  (Donnie's word only)
 #
@@ -175,6 +176,10 @@ JSON
 }
 
 write_role_policy() {
+    # WildcardDns01Only carries one _acme-challenge.<name> TXT name per
+    # lineage ops/prod-2-host.sh issues (TLS_LINEAGES); a lineage
+    # missing here renews nowhere. The heredoc below is JSON, so this
+    # note sits above it.
     local RECORD_NAMES
     RECORD_NAMES=$(app_record_names_json)
     cat > "$WORK/role-policy.json" <<JSON
@@ -211,7 +216,8 @@ write_role_policy() {
      "Resource": "arn:aws:route53:::hostedzone/$ZONE_ID",
      "Condition": {"ForAllValues:StringEquals": {
        "route53:ChangeResourceRecordSetsNormalizedRecordNames":
-         ["_acme-challenge.demo.data-ui.com"],
+         ["_acme-challenge.demo.data-ui.com",
+          "_acme-challenge.data-ui.com"],
        "route53:ChangeResourceRecordSetsRecordTypes": ["TXT"],
        "route53:ChangeResourceRecordSetsActions": ["UPSERT", "DELETE"]}}},
 $(app_address_statement "[$RECORD_NAMES]"),
@@ -220,6 +226,14 @@ $(app_address_statement "[$RECORD_NAMES]"),
   ]
 }
 JSON
+}
+
+put_site_policy() {
+    # foundation's seed and site-policy's re-apply are this one
+    # function, so the two cannot drift.
+    write_role_policy
+    aws iam put-role-policy --role-name "$NAME" --policy-name site \
+        --policy-document "file://$WORK/role-policy.json" || die "put-role-policy failed."
 }
 
 ecr_lifecycle_file() {
@@ -313,7 +327,6 @@ cmd_foundation() {
   "Principal": {"Service": "ec2.amazonaws.com"},
   "Action": "sts:AssumeRole"}]}
 JSON
-    write_role_policy
     if aws iam get-role --role-name "$NAME" >/dev/null 2>&1; then
         echo "Role ${NAME} exists; re-putting the policy (idempotent)."
     else
@@ -321,8 +334,7 @@ JSON
             --assume-role-policy-document "file://$WORK/trust.json" \
             --tags Key=Project,Value="$PROJECT" || die "create-role failed."
     fi
-    aws iam put-role-policy --role-name "$NAME" --policy-name site \
-        --policy-document "file://$WORK/role-policy.json" || die "put-role-policy failed."
+    put_site_policy
     if ! aws iam get-instance-profile --instance-profile-name "$NAME" >/dev/null 2>&1; then
         aws iam create-instance-profile --instance-profile-name "$NAME" \
             || die "create-instance-profile failed."
@@ -879,7 +891,7 @@ cmd_replace() {
 }
 
 # ---------------------------------------------------------------------------
-# ssh-allow / add-app / retire
+# ssh-allow / add-app / site-policy / retire
 # ---------------------------------------------------------------------------
 
 cmd_ssh_allow() {
@@ -937,8 +949,11 @@ cmd_add_app() {
     [[ "$model_domain" == "$domain" ]] \
         || die "Model $app says :domain $model_domain, not $domain."
     local label='[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?'
-    [[ "$domain" =~ ^${label}\.demo\.data-ui\.com$ ]] \
-        || die "Expected one host under demo.data-ui.com, got '$domain'."
+    # The apex is where the Data UI website lives (decided 2026-12-15);
+    # nothing else in the zone, because a grant is exact.
+    [[ "$domain" =~ ^${label}\.demo\.data-ui\.com$ \
+       || "$domain" == data-ui.com ]] \
+        || die "Expected one host under demo.data-ui.com, or data-ui.com, got '$domain'."
 
     # Rebuilding 'site' from APPS would drop earlier additions. Each app
     # owns one inline policy; a retry replaces only that app's grant.
@@ -963,6 +978,23 @@ cmd_add_app() {
     echo "added $app ($domain): DNS grant cutover-$app, ECR repository ready."
 }
 
+cmd_site_policy() {
+    aws iam get-role --role-name "$NAME" >/dev/null 2>&1 \
+        || die "no role ${NAME}; run foundation first."
+    clone_repo
+    write_role_policy
+    # Review, then put (cmd_lifecycle's idiom): the live 'site'
+    # may carry a hand edit; the diff shows what the re-apply
+    # changes before it changes it.
+    if aws iam get-role-policy --role-name "$NAME" --policy-name site \
+            > "$WORK/site-current.json" 2>/dev/null; then
+        diff <(jq -S '.PolicyDocument' "$WORK/site-current.json") \
+             <(jq -S . "$WORK/role-policy.json") || true
+    fi
+    put_site_policy
+    echo "site policy re-applied to ${NAME} (A records of: $APPS; DNS-01 TXT on every lineage's challenge name)."
+}
+
 cmd_retire() {
     local id="$1"
     [ -n "$id" ] || die "usage: retire <instance-id>."
@@ -984,9 +1016,10 @@ case "${1:-}" in
     replace)          shift; cmd_replace "$@" ;;
     ssh-allow)        cmd_ssh_allow ;;
     add-app)          shift; cmd_add_app "${1:-}" "${2:-}" ;;
+    site-policy)      cmd_site_policy ;;
     retire)           shift; cmd_retire "${1:-}" ;;
     *)
-        sed -n '2,44p' "$0" >&2
+        sed -n '2,45p' "$0" >&2
         exit 1
         ;;
 esac

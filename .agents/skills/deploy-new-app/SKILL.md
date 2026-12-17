@@ -27,7 +27,7 @@ One bare model name or its path, e.g. `/deploy-new-app ledger` or `/deploy-new-a
    scripts/data-ui field "$name" repl
    ```
 
-   The declared `:name` must match. Use `:domain` verbatim, never `:domain-stg` or a host guessed from the filename. Require one lowercase host label under `demo.data-ui.com`. Check that `:repl` is off unless Donnie explicitly requested it. A private file must be regular, non-symlink, nonempty and at most 1 MiB. A canonical model must already be on `public/master`; a private model must have no canonical namesake there. Never publish a private model to Git.
+   The declared `:name` must match. Use `:domain` verbatim, never `:domain-stg` or a host guessed from the filename. Require `<label>.demo.data-ui.com`, or the zone apex `data-ui.com` itself. Check that `:repl` is off unless Donnie explicitly requested it. A private file must be regular, non-symlink, nonempty and at most 1 MiB. A canonical model must already be on `public/master`; a private model must have no canonical namesake there. Never publish a private model to Git.
 
 2. **Check ownership.** Check the `dataui-<name>` namespace and the exact hostname in `/etc/haproxy/data-ui.map` on both sites. A wildcard DNS answer alone doesn't mean an app exists. Stop on an existing owner on `evo-x2`, a different app using the hostname, or an unresolved conflict. For a requested update to the same published app on `prod-2`, skip provisioning. If a successful deploy is already confirmed and only publication failed, resume at step 5.
 
@@ -73,4 +73,4 @@ One bare model name or its path, e.g. `/deploy-new-app ledger` or `/deploy-new-a
        -o /dev/null -w '%{http_code}\n' "https://$domain/health"
    ```
 
-   Expect the public A record to match `$ip` and the pinned health check to return HTTP 200. Report any pending DNS propagation separately. If home DNS points to `evo-x2`, give Donnie the exact `$ip $domain` override for the router and `/etc/hosts`. Return the app URL, release, provisioning and publication results, and health status. Keep credentials out of the report.
+   Expect the public A record to match `$ip` and the pinned health check to return HTTP 200. For the zone apex (`data-ui.com`) also require that `dig +short @1.1.1.1 "$domain" AAAA` prints nothing: an apex inherited from another host keeps AAAA records that `cutover` never removes, and browsers try them first. Report any pending DNS propagation separately. If home DNS points to `evo-x2`, give Donnie the exact `$ip $domain` override for the router and `/etc/hosts`. Return the app URL, release, provisioning and publication results, and health status. Keep credentials out of the report.

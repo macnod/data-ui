@@ -5349,6 +5349,49 @@ test_cutover_happy_path_and_rerun() {
     assert_contains "$out" "Cutover complete"
 }
 
+test_cutover_apex_publishes_and_deletes() {
+    # The Data UI website lives at the zone apex (decided 2026-12-15).
+    # cutover publishes it like any app — the exact A record in the
+    # data-ui.com zone SITE_DNS_ZONE_ID names — and delete removes
+    # that record when it holds this site's address. An inherited AAAA
+    # record set (GitHub Pages') is not an A record: the pre-cutover
+    # verdict says unpublished, and no script of ours removes it.
+    write_site_marker prod-2
+    cutover_green
+    set_fields todos name=todos "title=Todos Demo" version=1.0 \
+        domain=data-ui.com repl=NIL
+    r53_put_record data-ui.com AAAA 2606:50c0:8000::153
+    : > "$STUB/r53-changes.log"
+    local out log
+    out=$(run_prod2 cutover todos 2>&1) || fail "the apex cutover failed: $out"
+    assert_contains "$out" "Current publication state: unpublished" \
+        "an AAAA record set is not an exact A record"
+    assert_contains "$out" "Cutover complete: data-ui.com -> 203.0.113.10"
+    log=$(cat "$STUB/r53-changes.log")
+    assert_eq "$(grep -c '^route53 change ' "$STUB/r53-changes.log")" "1" \
+        "one Route 53 change for the cutover"
+    assert_contains "$log" '"Action": "UPSERT"' "the apex A record is upserted"
+    assert_contains "$log" '"Name": "data-ui.com."' "under the apex name"
+    jq -e '.model == "todos" and .site == "prod-2"
+           and .domain == "data-ui.com"
+           and .address == "203.0.113.10"' \
+        "$H/state/ops/prod-manifest.jsonl" >/dev/null || fail "the manifest row names the apex"
+    # The delete half: the record this site wrote goes — exactly one
+    # change — and the model's manifest row with it.
+    r53_put_record data-ui.com A 203.0.113.10
+    : > "$STUB/r53-changes.log"
+    FORCE=1 run_prod2 delete todos >/dev/null 2>&1 || fail "the apex delete failed"
+    log=$(cat "$STUB/r53-changes.log")
+    assert_eq "$(grep -c '^route53 change ' "$STUB/r53-changes.log")" "1" \
+        "one Route 53 change for the delete"
+    assert_contains "$log" '"Action": "DELETE"' "the apex A record is deleted"
+    assert_contains "$log" '"Name": "data-ui.com."' "the DELETE names data-ui.com."
+    assert_contains "$log" '"Value": "203.0.113.10"' \
+        "the DELETE batch repeats the record's value"
+    assert_eq "$(stub_count '"model":"todos"' "$H/state/ops/prod-manifest.jsonl")" "0" \
+        "the model's manifest row is gone"
+}
+
 test_cutover_half_finished_converges() {
     write_site_marker prod-2
     cutover_green
@@ -5947,6 +5990,7 @@ source_aws_fns() { # extract testable functions from ops/prod-2-aws.sh
                     /^lane_data_volume()/,/^}/p; /^fence_old_instances()/,/^}/p;
                     /^clone_repo()/,/^}/p; /^model_domain_of()/,/^}/p;
                     /^app_record_names_json()/,/^}/p;
+                    /^cmd_site_policy()/,/^}/p;
                     /^app_address_statement()/,/^ecr_lifecycle_file()/ {
                         /^ecr_lifecycle_file()/!p
                     }' \
@@ -6078,9 +6122,51 @@ test_aws_record_names_come_from_models() {
         "the dying message names the model"
 }
 
-run_add_app() (
-    # Run the actual operator script from outside its checkout. Only the
-    # harness's bare repo can answer the fresh public clone.
+test_aws_site_policy_covers_each_lineage() {
+    # A lineage in TLS_LINEAGES whose _acme-challenge.<name> TXT record
+    # the role may not write renews nowhere: post-image dies at its
+    # certbot renew --dry-run, and certbot.timer at the renewal. The
+    # list and the grant live in two scripts; this holds them together,
+    # the way test_host_quicklisp_pin_mirrors_dockerfile holds the two
+    # copies of the Quicklisp pin.
+    source_aws_fns
+    local REPO="$H/fake-repo" APPS="backlog scenebook todos"
+    export REPO
+    mkdir -p "$REPO/.git" "$REPO/models"   # .git so clone_repo no-ops
+    printf '(:name "backlog" :domain "backlog.demo.data-ui.com")\n' > "$REPO/models/backlog.lisp"
+    printf '(:name "scenebook" :domain "scenebook.demo.data-ui.com")\n' > "$REPO/models/scenebook.lisp"
+    printf '(:name "todos" :domain "todo.demo.data-ui.com")\n' > "$REPO/models/todos.lisp"
+    local WORK="$H/work" ACCOUNT_ID=123 BUCKET=backup ZONE_ID=demo
+    write_role_policy
+    # The list's default, read out of the script text.
+    local lineages
+    lineages=$(sed -n 's/^TLS_LINEAGES="${TLS_LINEAGES:-\(.*\)}"$/\1/p' \
+                   "$REPO_ROOT/ops/prod-2-host.sh")
+    [[ -n "$lineages" ]] || fail "no TLS_LINEAGES default in ops/prod-2-host.sh"
+    local name
+    for name in demo.data-ui.com data-ui.com; do
+        [[ " $lineages " == *" $name "* ]] \
+            || fail "the TLS_LINEAGES default lacks $name: [$lineages]"
+    done
+    local want have
+    want=$(printf '%s\n' $lineages | sed 's/^/_acme-challenge./' | sort \
+              | jq -R . | jq -sc .)
+    have=$(jq -c '
+        .Statement[] | select(.Sid == "WildcardDns01Only")
+        | .Condition["ForAllValues:StringEquals"]' "$WORK/role-policy.json")
+    assert_eq "$(jq -c '.["route53:ChangeResourceRecordSetsNormalizedRecordNames"] | sort' <<<"$have")" \
+              "$want" \
+        "one DNS-01 TXT grant per lineage of TLS_LINEAGES"
+    assert_eq "$(jq -c '.["route53:ChangeResourceRecordSetsRecordTypes"]' <<<"$have")" '["TXT"]' \
+        "the DNS-01 grants change TXT records only"
+    assert_eq "$(jq -c '.["route53:ChangeResourceRecordSetsActions"]' <<<"$have")" '["UPSERT","DELETE"]' \
+        "the DNS-01 grants upsert and delete only"
+}
+
+run_aws() (
+    # Run the actual operator script, any verb, from outside its
+    # checkout. Only the harness's bare repo can answer the fresh
+    # public clone.
     export PATH="$H/bin:$ORIG_PATH" AWS_PROFILE=stub KEY_PUB="$H/test.pub"
     export TMPDIR="$H/work" CHECKOUT_LOCK_ROOT="$H/repos"
     export DATA_UI_STATE="$H/state"
@@ -6089,8 +6175,10 @@ run_add_app() (
     export GIT_CONFIG_VALUE_0=https://github.com/macnod/data-ui.git
     touch "$KEY_PUB"
     cd "$H/work" || exit 1
-    exec "$H/devclone/ops/prod-2-aws.sh" add-app "$@"
+    exec "$H/devclone/ops/prod-2-aws.sh" "$@"
 )
+
+run_add_app() ( run_aws add-app "$@" )
 
 test_aws_add_app_private_and_public() {
     local role="$STUB/iam/data-ui-prod-2" host=accounts.demo.data-ui.com
@@ -6140,6 +6228,105 @@ test_aws_add_app_refuses_bad_identity() {
     assert_eq "$(stub_count 'aws ecr ' "$STUB/aws.log")" "0"
 }
 
+test_aws_add_app_accepts_the_apex() {
+    # The Data UI website lives at the zone apex (decided 2026-12-15),
+    # so add-app grants data-ui.com like any app host: the exact
+    # cutover-<name> policy and the ECR repository, idempotent, the
+    # site policy untouched. Nothing else in the zone passes — a grant
+    # is exact.
+    local role="$STUB/iam/data-ui-prod-2" apex=data-ui.com
+    local grant="$role/cutover-website.json"
+    mkdir -p "$role" "$H/devclone/models/local"
+    echo seed > "$role/site.json"
+    touch "$H/devclone/models/local/website.lisp"
+    set_fields website name=website domain="$apex"
+
+    expect_ok run_add_app website "$apex"
+    expect_ok run_add_app website "$apex"
+    assert_eq "$(stub_count 'ecr create-repository' "$STUB/aws.log")" "1" \
+        "the second add-app keeps the repository"
+    assert_file "$STUB/ecr/data-ui/website/lifecycle.json"
+    jq -e --arg apex "$apex" '
+        (.Statement | length == 1) and
+        (.Statement[0] |
+            .Effect == "Allow" and
+            .Action == "route53:ChangeResourceRecordSets" and
+            .Resource == "arn:aws:route53:::hostedzone/Z0152779JVWMFEK6RAKU" and
+            (.Condition["ForAllValues:StringEquals"] |
+                .["route53:ChangeResourceRecordSetsNormalizedRecordNames"]
+                    == [$apex] and
+                .["route53:ChangeResourceRecordSetsRecordTypes"] == ["A"] and
+                (.["route53:ChangeResourceRecordSetsActions"] | sort)
+                    == ["DELETE", "UPSERT"]))
+    ' "$grant" >/dev/null || fail "missing or overbroad apex DNS grant"
+    echo seed | cmp -s - "$role/site.json" \
+        || fail "the apex grant must leave the site policy byte-identical"
+
+    # cmd_add_app cross-checks its argument against the model's :domain
+    # before the host gate, so the model is moved to each bad name first
+    # (test_aws_add_app_refuses_bad_identity's order). The two counts
+    # are a delta: the calls above already logged both.
+    local puts repos
+    puts=$(stub_count 'iam put-role-policy' "$STUB/aws.log")
+    repos=$(stub_count 'aws ecr ' "$STUB/aws.log")
+    set_fields website domain=www.data-ui.com
+    expect_die "Expected one host" run_add_app website www.data-ui.com
+    set_fields website 'domain=*.data-ui.com'
+    expect_die "Expected one host" run_add_app website '*.data-ui.com'
+    assert_eq "$(stub_count 'iam put-role-policy' "$STUB/aws.log")" "$puts" \
+        "a refused name grants no policy"
+    assert_eq "$(stub_count 'aws ecr ' "$STUB/aws.log")" "$repos" \
+        "a refused name touches no repository"
+}
+
+test_aws_site_policy_verb_reapplies() {
+    # Through the real script: site-policy rebuilds the role's 'site'
+    # policy from APPS and re-puts it — foundation cannot write it
+    # again, since it refuses a standing VPC — and leaves each app's
+    # own cutover-<app> policy alone.
+    local role="$STUB/iam/data-ui-prod-2"
+    mkdir -p "$role"
+    echo stale > "$role/site.json"
+    echo own > "$role/cutover-ledger.json"
+    expect_ok run_aws site-policy
+    assert_eq "$(stub_count 'iam put-role-policy --role-name data-ui-prod-2 --policy-name site --policy-document' "$STUB/aws.log")" "1" \
+        "exactly one put of the site policy"
+    jq -e '
+        (.Statement[] | select(.Sid == "AppAddressRecordsOnly")
+            | .Condition["ForAllValues:StringEquals"]
+              ["route53:ChangeResourceRecordSetsNormalizedRecordNames"] | sort)
+        == ["backlog.demo.data-ui.com", "scenebook.demo.data-ui.com", "todo.demo.data-ui.com"]
+        and
+        (.Statement[] | select(.Sid == "WildcardDns01Only")
+            | .Condition["ForAllValues:StringEquals"]
+              ["route53:ChangeResourceRecordSetsNormalizedRecordNames"] | sort)
+        == ["_acme-challenge.data-ui.com", "_acme-challenge.demo.data-ui.com"]
+    ' "$role/site.json" >/dev/null || fail "the re-applied site policy is wrong"
+    echo own | cmp -s - "$role/cutover-ledger.json" \
+        || fail "site-policy must not touch a cutover-<app> policy"
+    # The stub has no iam get-role-policy arm (it answers exit 0 with no
+    # output), so under it the verb runs its diff on an empty file and
+    # never reads the stale site.json: the seed shows the overwrite, not
+    # the diff. A real CLI's missing-policy arm, which skips the diff,
+    # is not exercised here.
+
+    # A missing role dies before anything is cloned: aws is shadowed for
+    # this one call by a function that fails iam get-role (the stub
+    # would answer exit 0), in a subshell — die is exit.
+    (
+        source_aws_fns
+        aws() {
+            [[ "$1 $2" != "iam get-role" ]] || return 1
+            command aws "$@"
+        }
+        local out
+        out=$(cmd_site_policy 2>&1); st=$?
+        (( st != 0 )) || fail "a missing role must die"
+        assert_contains "$out" "no role data-ui-prod-2; run foundation first" \
+            "and name the verb to run"
+    )
+}
+
 test_aws_fn_scalar_runs_script_functions() {
     # cmd_launch/replace wrap SCRIPT FUNCTIONS (lane_data_volume,
     # launch_instance, instance_ip). Wrapped in aws_scalar those ran
@@ -6166,6 +6353,36 @@ source_host_fns() { # extract testable functions from ops/prod-2-host.sh
     eval "$(sed -n '/^dockerfile_ros_targets()/,/^}/p; /^dockerfile_quicklisp_distinfo_url()/,/^}/p; /^nvme_by_id()/,/^}/p' \
                     "$REPO_ROOT/ops/prod-2-host.sh")"
     die() { echo "prod-2-host.sh: $*" >&2; exit 1; }
+}
+
+source_dns_fns() { # extract testable functions from ops/prod-2-dns.sh
+    # Same extraction idiom as source_aws_fns: only the named
+    # top-level functions, never the bottom dispatch (which dies
+    # without SITE_DNS_ZONE_ID).
+    eval "$(sed -n '/^normalize()/,/^}/p; /^check_name()/,/^}/p' \
+                    "$REPO_ROOT/ops/prod-2-dns.sh")"
+    die() { echo "prod-2-dns.sh: $*" >&2; exit 1; }
+}
+
+test_dns_check_name_contract() {
+    # SITE_DNS_ZONE_ID names the data-ui.com zone itself, so its apex —
+    # where the Data UI website lives — is an ordinary name here;
+    # demo.data-ui.com stays refused (the wildcard certificate covers
+    # it; no record is managed there), and the wildcard refusal
+    # matches every wildcard name, not the bare "*." alone.
+    source_dns_fns
+    assert_eq "$(check_name data-ui.com)" "data-ui.com." "the zone apex passes"
+    assert_eq "$(check_name Data-UI.com)" "data-ui.com." "lowercased, one trailing dot"
+    assert_eq "$(check_name www.data-ui.com)" "www.data-ui.com." \
+        "any other name passes: the grant is the policy's job"
+    local out
+    out=$(check_name demo.data-ui.com 2>&1); st=$?
+    (( st != 0 )) || fail "demo.data-ui.com must stay refused"
+    assert_contains "$out" "refusing 'demo.data-ui.com'" \
+        "the refusal no longer calls it the zone apex"
+    out=$(check_name '*.demo.data-ui.com' 2>&1); st=$?
+    (( st != 0 )) || fail "a wildcard name must be refused"
+    assert_contains "$out" "refusing the wildcard name" "every wildcard, not the bare '*.' alone"
 }
 
 test_host_ros_replay_is_clean() {
@@ -6907,8 +7124,10 @@ main() {
 
     t cutover_refusals
     t cutover_happy_path_and_rerun
+    t cutover_apex_publishes_and_deletes
     t cutover_half_finished_converges
     t cutover_route53_failure_leaves_no_row
+    t dns_check_name_contract
     t delete_midsequence_failure_rerun_converges
     t delete_dns_only_when_its_ours
     t delete_domain_evidence_union
@@ -6935,6 +7154,9 @@ main() {
     t aws_record_names_come_from_models
     t aws_add_app_private_and_public
     t aws_add_app_refuses_bad_identity
+    t aws_add_app_accepts_the_apex
+    t aws_site_policy_covers_each_lineage
+    t aws_site_policy_verb_reapplies
     t aws_fn_scalar_runs_script_functions
     t host_ros_replay_is_clean
     t host_quicklisp_pin_mirrors_dockerfile

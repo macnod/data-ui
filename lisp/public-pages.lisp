@@ -542,6 +542,8 @@ img{max-width:100%;height:auto}
 figure{margin:1rem 0}
 figcaption{color:#888;font-size:.9rem}
 figure.file{border:1px solid #eee;border-radius:6px;padding:.5rem .75rem}
+.gallery{display:flex;flex-wrap:wrap;gap:1rem;align-items:flex-start;margin:1rem 0}
+.gallery figure{margin:0;min-width:0}
 .badge{font-weight:600;margin-right:.5rem}
 dl.fields{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem;margin:1rem 0}
 dl.fields dt{color:#888;font-size:.9rem}
@@ -583,10 +585,14 @@ parity, no dark theme in v1.")
 (defun markdown-doc (source)
   ":private: SOURCE parsed with the tables and code-blocks extensions
 enabled for parsing only (3bmd's own HTML printer is never called —
-it interpolates URLs unescaped)."
+it interpolates URLs unescaped), and each top-level fenced code block
+that names an image block replaced by an :IMAGE-BLOCK node
+(md-lift-image-blocks): this is the one parse every walker starts
+from, so none can forget the lift."
   (let ((mdt:*tables* t)
          (mdc:*code-blocks* t))
-    (mdg:parse-doc (md-ext:expand-tabs (or source "") :add-newlines t))))
+    (md-lift-image-blocks
+      (mdg:parse-doc (md-ext:expand-tabs (or source "") :add-newlines t)))))
 
 (defun md-mailto-address (node-string)
   ":private: The address in one 3bmd :mailto node's string. The
@@ -603,8 +609,9 @@ as it is."
 (defun md-node-plain (node)
   ":private: The plain text of one Markdown AST node — strings as-is,
 code and verbatim included, images contributing their alt, links
-their label, an email autolink its address. The source of the
-no-identity title, public-description, and the feed <description>."
+their label, an email autolink its address, an image block its
+captions. The source of the no-identity title, public-description,
+and the feed <description>."
   (cond
     ((stringp node) node)
     ((consp node)
@@ -615,6 +622,7 @@ no-identity title, public-description, and the feed <description>."
        (:image (md-image-plain (cdr node)))
        (:mailto (md-mailto-address (car (cdr node))))
        (:reference "")
+       (:image-block (md-image-block-plain (cdr node)))
        ((3bmd-code-blocks::code-block)
         (getf (cdr node) :content))
        (t (md-nodes-plain (cdr node)))))
@@ -722,7 +730,8 @@ only when it matches ^[A-Za-z0-9_+-]+$ (else no class)."
   ":private: Our own walker over the 3bmd AST — 3bmd's HTML printer
 interpolates URLs unescaped, so this file adds a fourth printer. One
 case per node tag the parser and the tables / code-blocks extensions
-emit, plus a default that prints the node's string content escaped.
+emit, the :IMAGE-BLOCK node markdown-doc lifts an image block to,
+plus a default that prints the node's string content escaped.
 Every string goes through html-escape; :html / :raw-html print as
 escaped text so a literal <script> is visible source; every URL goes
 through public-url-policy. No regex post-processing anywhere. IN-LABEL
@@ -803,6 +812,7 @@ is T inside a link label: a link there renders no anchor."
        (:html (html-escape (md-nodes-plain (cdr node))))
        (:raw-html (html-escape (md-nodes-plain (cdr node))))
        (3bmd::table (md-table-html (cdr node) refs))
+       (:image-block (md-image-block-html (cdr node)))
        (3bmd-code-blocks::code-block
          (let* ((lang (getf (cdr node) :lang))
                  (class (md-code-block-class lang)))
@@ -873,12 +883,16 @@ plain text of the inline label, or nil when blank."
   ":private: (:url url :alt alt) for the first image the preview can use
 in NODE's subtree — depth-first, in document order — or nil when the
 subtree holds none. Walks every list generically and stops at an :image
-node, whose link plist it hands to md-preview-image; an image that one
-refuses is skipped, not stopped at."
+node, whose link plist it hands to md-preview-image, or at an
+:IMAGE-BLOCK node (markdown-doc's lift), whose pictures it hands to
+md-image-block-preview; an image one of them refuses is skipped, not
+stopped at."
   (cond
     ((null node) nil)
     ((and (consp node) (eq (car node) :image))
       (md-preview-image (cdr (first (cdr node)))))
+    ((and (consp node) (eq (car node) :image-block))
+      (md-image-block-preview (cdr node)))
     ((consp node)
       (loop for child in node
         thereis (md-first-preview-image child)))
@@ -935,6 +949,290 @@ string."
 
 ;;
 ;; END Markdown
+;;
+
+;;
+;; BEGIN Markdown image blocks
+;;
+;; A top-level fenced code block whose info line is `image` or
+;; `image-list` names pictures — one /p/files/<type>/<path> path per
+;; line, an optional quoted caption and an optional link after it —
+;; and draws as figures instead of a code block (item "Image widgets
+;; in markdown"). The spelling is in docs/model-reference.md, under
+;; Markdown image blocks. The app parses it with micromark
+;; (web/src/markdownImageBlock.ts), a more permissive parser than 3bmd
+;; in places and a stricter one in others, so the grammar is
+;; deliberately narrow and each function here mirrors its counterpart
+;; there: a block either parser refuses is an ordinary code block on
+;; both surfaces. None of these functions signals.
+;;
+
+(defun md-lone-carriage-return-p (text)
+  ":private: T when TEXT, a string, holds a carriage return that is
+not immediately followed by a newline. A carriage return alone ends a
+line for micromark and is an ordinary character for 3bmd, so a block
+holding one is a code block on both surfaces."
+  (and (stringp text)
+    (not (null (re:scan "\\r(?!\\n)" text)))))
+
+(defun md-printable-ascii-p (text)
+  ":private: T when TEXT is not empty and every character of it is
+printable ASCII (code points 33 to 126)."
+  (and (plusp (length text))
+    (every (lambda (c) (<= 33 (char-code c) 126)) text)))
+
+(defun md-image-block-width (token)
+  ":private: The width TOKEN names — one or more digits that do not
+start with 0 — as a positive integer, or nil for any other spelling.
+No sign, no unit, no second number."
+  (when (and (stringp token) (re:scan "^[1-9][0-9]*$" token))
+    (parse-integer token)))
+
+(defun md-image-block-kind (word)
+  ":private: :image or :image-list for the keyword, lowercase and
+exact; nil for any other word."
+  (cond
+    ((string= word "image") :image)
+    ((string= word "image-list") :image-list)
+    (t nil)))
+
+(defun md-image-block-info (lang params)
+  ":private: (:kind :image | :image-list :width <integer> | nil) for a
+fenced block's info line — LANG is the whole line as 3bmd hands it,
+PARAMS the |… tail it keeps apart — or nil when the line is not
+one. PARAMS must be nil: micromark folds that tail into its meta, and
+the grammar has none. The lang is trimmed and split on whitespace:
+the first word is the keyword, the rest is empty (no width) or one
+width."
+  (when (and (stringp lang) (null params))
+    (let* ((words (re:split "\\s+" (u:trim lang)))
+           (kind (md-image-block-kind (first words)))
+           (rest (rest words))
+           (width (and (null (rest rest))
+                       (md-image-block-width (first rest)))))
+      (and kind
+        (or (null rest) width)
+        (list :kind kind :width width)))))
+
+(defun md-image-block-picture (token)
+  ":private: The picture one path TOKEN names — (:url … :type … :path
+… :name … :kind …) — or nil when it is not one: steps 2 and 3 of the
+grammar. The token must be printable ASCII; everything from its first
+? or # is dropped, as the public file route drops both;
+public-url-policy, the walker's one URL policy for an image source,
+is applied before the /p/files/<type>/<path> match; the path's
+segments go through public-decode-segments, the route's own decoder,
+and any that fails to decode or to pass its safety check is no
+picture. The split keeps a trailing empty segment (re:split drops
+one without :limit), so a path ending in a slash is malformed here
+as it is in the app. :url is the path as written and cut (the page
+prints it as written, and the route authorizes the row as guest at
+fetch time), :type the type segment as written, :path the stored
+path (the decoded segments after one leading /), :name its file
+name, and :kind public-file-kind of the stored path."
+  (when (md-printable-ascii-p token)
+    (let* ((cut (subseq token 0
+                   (or (position-if (lambda (c) (find c '(#\? #\#)))
+                          token)
+                       (length token))))
+           (url (and (plusp (length cut))
+                     (public-url-policy cut :image t)))
+           (groups
+             (and url
+               (nth-value 1
+                 (re:scan-to-strings "^/p/files/([a-zA-Z0-9-]+)/(.+)$"
+                   url)))))
+      (when groups
+        (let* ((segments
+                 (public-decode-segments
+                   (re:split "/" (aref groups 1)
+                     :limit most-positive-fixnum))))
+          (when segments
+            (let ((path (format nil "/~{~a~^/~}" segments)))
+              (list :url url
+                :type (aref groups 0)
+                :path path
+                :name (file-namestring-or-basename path)
+                :kind (public-file-kind path)))))))))
+
+(defun md-image-block-caption (text)
+  ":private: The caption — TEXT, what sits between a picture line's
+first and last double quote — with runs of spaces and tabs collapsed
+to one space and both ends trimmed; nil when nothing remains, which is
+no caption."
+  (let ((collapsed
+          (string-trim '(#\Space)
+            (re:regex-replace-all "[ \\t]+" text " "))))
+    (unless (zerop (length collapsed)) collapsed)))
+
+(defun md-image-block-link (text)
+  ":private: TEXT when it is a link — not empty, printable ASCII, and
+no double quote (a space and a tab are not printable ASCII, so none
+of the three is in it); nil otherwise."
+  (and (md-printable-ascii-p text)
+    (not (position #\" text))
+    text))
+
+(defun md-image-block-tail (text)
+  ":private: Steps 4 to 6 of the grammar for TEXT — what follows a
+picture line's path, spaces and tabs skipped, ending in no space or
+tab — as the caption, the link (each nil when absent), and T when the
+text is malformed. Nothing more means no caption and no link. A
+double quote opens a caption that runs to the last double quote on
+the line, so a caption may itself hold them; with no second quote
+the line is malformed. What follows that quote, after spaces and
+tabs, is the link when it is not empty. Otherwise the text is the
+link. A link is one run of printable ASCII with no space, tab, or
+double quote."
+  (cond
+    ((zerop (length text)) (values nil nil nil))
+    ((char= (char text 0) #\")
+     (let ((last (position #\" text :from-end t)))
+       (if (zerop last)
+         (values nil nil t)
+         (let* ((after (subseq text (1+ last)))
+                (link (md-image-block-link
+                        (string-left-trim '(#\Space #\Tab) after))))
+           (if (and (plusp (length after)) (null link))
+             (values nil nil t)
+             (values (md-image-block-caption (subseq text 1 last))
+               link nil))))))
+    (t (let ((link (md-image-block-link text)))
+         (values nil link (null link))))))
+
+(defun md-image-block-line (line)
+  ":private: One picture line as (:url :type :path :name :kind
+:caption :link) — steps 1 to 6 of the grammar — :caption and :link
+nil when absent; the keyword :blank for a line of spaces, tabs, and
+carriage returns; nil for a malformed line. The path is the leading
+run of characters that are not a space, a tab, or a double quote."
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Return) line))
+         (end (position-if
+                (lambda (c) (member c '(#\Space #\Tab #\")))
+                trimmed))
+         (picture
+           (and (plusp (length trimmed))
+             (md-image-block-picture
+               (subseq trimmed 0 (or end (length trimmed)))))))
+    (cond
+      ((zerop (length trimmed)) :blank)
+      ((null picture) nil)
+      (t
+        (multiple-value-bind (caption link malformed)
+            (md-image-block-tail
+              (if end
+                (string-left-trim '(#\Space #\Tab)
+                  (subseq trimmed end))
+                ""))
+          (and (not malformed)
+            (append picture (list :caption caption :link link))))))))
+
+(defun md-image-block-lines (content)
+  ":private: CONTENT split on newline, each line through
+md-image-block-line (step 1 trims the carriage return a CRLF line
+ending leaves at a line's end), the blank lines dropped: the picture
+lines' results, nil standing for a malformed line."
+  (loop for line in (re:split "\\n" content)
+    for result = (md-image-block-line line)
+    unless (eq result :blank)
+    collect result))
+
+(defun md-image-block-one-type-p (entries)
+  ":private: T when every entry's :type is the first's, compared
+without regard to case."
+  (let ((type (string-downcase (getf (first entries) :type))))
+    (every (lambda (entry)
+             (string= type (string-downcase (getf entry :type))))
+      (rest entries))))
+
+(defun md-image-block (lang params content)
+  ":private: The image block one fenced code block names — (:kind
+:image | :image-list :width <integer> | nil :entries ((:url :type
+:path :name :kind :caption :link) …)) — or nil when it names none,
+which is an ordinary code block. LANG, PARAMS, and CONTENT are the
+3bmd code-block node's. First the carriage-return test, the app
+gate's rule on what 3bmd hands over: nil when LANG or CONTENT holds a
+carriage return that is not immediately followed by a newline. Then
+the info line. Then the non-blank lines of CONTENT, each through
+md-image-block-line: nil when there is no entry, a malformed line, a
+second entry under :image, or a :type that differs from the first's
+under string-downcase. The carriage-return test and the info test
+come first, so an ordinary code block costs one scan and one
+re:split."
+  (when (and (not (md-lone-carriage-return-p lang))
+             (not (md-lone-carriage-return-p content)))
+    (let ((info (md-image-block-info lang params)))
+      (when info
+        (let ((entries (md-image-block-lines content)))
+          (and entries
+            (every #'identity entries)
+            (or (eq (getf info :kind) :image-list)
+                (null (rest entries)))
+            (md-image-block-one-type-p entries)
+            (list :kind (getf info :kind)
+              :width (getf info :width)
+              :entries entries)))))))
+
+(defun md-lift-image-block (node)
+  ":private: NODE as the walker sees it: a top-level code block that
+names an image block becomes (:image-block :kind … :width … :entries
+(…)), each entry carrying the block's :width; every other node is
+returned as it is."
+  (let ((block
+          (and (consp node)
+            (eq (car node) '3bmd-code-blocks::code-block)
+            (md-image-block (getf (cdr node) :lang)
+              (getf (cdr node) :params)
+              (getf (cdr node) :content)))))
+    (if block
+      (let ((width (getf block :width)))
+        (list* :image-block
+          (list :kind (getf block :kind)
+            :width width
+            :entries
+            (loop for entry in (getf block :entries)
+              collect (append entry (list :width width))))))
+      node)))
+
+(defun md-lift-image-blocks (doc)
+  ":private: DOC with each top-level code block that names an image
+block lifted (md-lift-image-block); nested nodes are returned as
+they are, so a fence inside a list item or a blockquote stays what
+3bmd made of it."
+  (mapcar #'md-lift-image-block doc))
+
+(defun md-image-block-html (block)
+  ":private: An :image-block node's block as figures through the
+figure printers: for :image the one figure; for :image-list a
+<div class=\"gallery\"> row around them, in written order."
+  (let ((figures
+          (apply #'concatenate 'string
+            (mapcar #'render-figure (getf block :entries)))))
+    (if (eq (getf block :kind) :image)
+      figures
+      (format nil "<div class=\"gallery\">~a</div>" figures))))
+
+(defun md-image-block-plain (block)
+  ":private: An :image-block node's block as plain text: its captions
+joined with one space — captions, never paths, so a body's block
+never puts a file path into the meta description or the feed
+description. The empty string when no picture has a caption."
+  (format nil "~{~a~^ ~}"
+    (remove nil
+      (mapcar (lambda (entry) (getf entry :caption))
+        (getf block :entries)))))
+
+(defun md-image-block-preview (block)
+  ":private: (:url … :alt …) for the first picture of an :image-block
+node's block that the file route serves as an image, or nil when
+none is: :alt is media-caption-text of the entry."
+  (loop for entry in (getf block :entries)
+    when (eq (getf entry :kind) :image)
+    do (return (list :url (getf entry :url)
+                 :alt (media-caption-text entry)))))
+
+;;
+;; END Markdown image blocks
 ;;
 
 ;;
@@ -1640,17 +1938,41 @@ empty string when there is none."
     (format nil "<figcaption>~a</figcaption>" (html-escape caption))
     ""))
 
+(defun md-image-block-href (entry)
+  ":private: The href of an image-block entry's :link when
+public-url-policy keeps it — the walker's one URL policy, as for
+every Markdown link — else nil: a dropped link leaves the picture
+with no anchor, as a dropped Markdown link prints its label as text.
+Only an image-block entry carries :link; a widget's figure has none."
+  (let ((link (getf entry :link)))
+    (and (stringp link) (public-url-policy link))))
+
 (defun render-image-figure (entry)
   ":private: An image the route serves: <img> whose alt is the
 caption, else the file name — never the record title, which
 describes the page, not the picture — and a <figcaption> when there
 is a caption. A blank caption shows nothing under the figure: a path
-there would be the raw-path row back again."
-  (let ((caption (media-caption-text entry)))
-    (format nil "<figure><img src=\"~a\" alt=\"~a\">~a</figure>"
-      (html-attribute (getf entry :url))
-      (or (html-attribute caption)
-        (html-escape (getf entry :name)))
+there would be the raw-path row back again. Two keys an image-block
+entry carries and a widget's figure does not: :width, the picture's
+width in pixels and an upper bound (<figure style=\"width:<n>px;
+max-width:100%\"> and a width attribute on the <img>), and :link,
+an anchor around the <img> through html-anchor (target / rel for an
+absolute http(s) URL). Without either the output is exactly the
+widget figure's."
+  (let* ((caption (media-caption-text entry))
+         (width (getf entry :width))
+         (link (md-image-block-href entry))
+         (img
+           (format nil "<img src=\"~a\" alt=\"~a\"~@[ width=\"~d\"~]>"
+             (html-attribute (getf entry :url))
+             (or (html-attribute caption)
+               (html-escape (getf entry :name)))
+             width)))
+    (format nil "<figure~@[ style=\"width:~dpx;max-width:100%\"~]>~a~a</figure>"
+      width
+      (if link
+        (html-anchor link img :external (external-link-p link))
+        img)
       (media-figcaption caption))))
 
 (defun render-file-card (entry)
@@ -2265,6 +2587,177 @@ types or written public pages it lists types then written pages
 
 ;;
 ;; END Documents
+;;
+
+;;
+;; BEGIN App shell meta block
+;;
+
+(defun shell-meta ()
+  ":private: The gate and the values of the SPA shell's meta block in
+one read: nil — the shell is served as it stands — when *compiled-model*
+or *rbac* is nil, guest login is off, or :landing-page names no public
+:page t type with a content row; otherwise (list :title <site-chrome's
+:title> :description <page-description of the landing page's record>).
+Takes the same two reads render-root-document's first branch takes
+(public-home-page, then guest-page-record), so a non-nil answer and
+\"/p/ serves the landing page's document\" cannot drift apart on any
+read of the model or the row. They part in one case, and it is meant:
+PUBLIC_ORIGIN. public-route and render-page-document validate the
+origin before those reads, so on a bad PUBLIC_ORIGIN /p/ is the plain
+500 while this reads no origin and still answers its values — the
+block needs none, and gating on it would leave the app's root bare for
+exactly as long as the origin is misconfigured. Runs ahead of every
+file read: serve-frontend's shell-document calls this first, so a
+model it does not admit reads nothing and logs nothing.
+guest-page-record already requires (model-guest-allowed) through
+public-page-type-p."
+  (let* ((home (and *compiled-model* *rbac* (public-home-page)))
+         (rec (and home (guest-page-record home))))
+    (when rec
+      (list :title (getf (site-chrome) :title)
+        :description (page-description home rec)))))
+
+(defun render-shell-block (title description)
+  ":private: The <meta> tags the described shell carries before
+</head>, one per line and joined by newlines: meta description and
+og:description only when (html-attribute DESCRIPTION) is non-nil,
+og:title and og:site_name only when (html-attribute TITLE) is non-nil,
+og:type website and twitter:card summary always — in that order, in
+render-head's spellings and through its html-attribute escaping. The
+title is the site's alone (og:site_name's value), the description the
+landing page's own. No <title> (the shell keeps its element, and two
+are invalid), no canonical link and no og:url (the shell's address is
+the bare domain), no og:image."
+  (let ((title-attr (html-attribute title))
+        (description-attr (html-attribute description)))
+    (format nil "~{~a~^~%~}"
+      (append
+        (when description-attr
+          (list (format nil "<meta name=\"description\" content=\"~a\">"
+                    description-attr)))
+        (list "<meta property=\"og:type\" content=\"website\">")
+        (when title-attr
+          (list (format nil "<meta property=\"og:title\" content=\"~a\">"
+                    title-attr)))
+        (when description-attr
+          (list (format nil
+                    "<meta property=\"og:description\" content=\"~a\">"
+                    description-attr)))
+        (when title-attr
+          (list (format nil "<meta property=\"og:site_name\" content=\"~a\">"
+                    title-attr)))
+        (list "<meta name=\"twitter:card\" content=\"summary\">")))))
+
+(defparameter +shell-noscript+
+  "<noscript><p><a href=\"/p/\">Public site</a></p></noscript>"
+  "The described shell's link to the public site. Body content, never
+head content: HTML permits only link, style, and meta inside a
+<noscript> in <head>, an <a> there is non-conforming. It goes first in
+<body>, outside #root, so React owns its container as before — a
+crawler with no JavaScript reads a plain anchor, a browser with
+scripts off shows it above the empty root, and a browser with
+scripting on shows nothing.")
+
+(defparameter *shell-head-anchor* "(?i)</head\\s*>"
+  "The shell's first </head>, in any case and with whitespace before
+the > tolerated: the meta block goes immediately before it.")
+
+(defparameter *shell-body-anchor* "(?i)<body(?:\\s[^>]*)?>"
+  "The shell's first <body> start tag, attributes included: the
+<noscript> link goes immediately after it.")
+
+(defun shell-anchor (shell anchor)
+  ":private: The start and end positions of ANCHOR's first match in
+SHELL, nil for both when SHELL has none. Only the first occurrence is
+ever used."
+  (re:scan anchor shell))
+
+(defun shell-line-indent (shell pos)
+  ":private: The whitespace that precedes POS on its own line — the
+indentation of the line POS sits on when POS opens that line, and
+never crossing a newline."
+  (let ((start pos))
+    (loop while (and (plusp start)
+                  (find (char shell (1- start)) '(#\Space #\Tab)))
+      do (decf start))
+    (subseq shell start pos)))
+
+(defun shell-indent-lines (indent block)
+  ":private: BLOCK's lines joined by newlines, each indented two spaces
+past INDENT: children of the line the block joins, beside the line
+above it."
+  (format nil "~{~a  ~a~^~%~}"
+    (loop for line in (re:split "\\n" block)
+      collect indent
+      collect line)))
+
+(defun shell-insert-block (shell pos block indent)
+  ":private: SHELL with BLOCK spliced in at POS on lines of its own: a
+newline opens the block unless POS opens a line, one closes it unless
+the text at POS opens one, and every line is indented two spaces past
+INDENT. SHELL itself — nothing inserted — when POS or BLOCK is nil, or
+BLOCK is empty."
+  (if (and pos block (plusp (length block)))
+    (concatenate 'string
+      (subseq shell 0 pos)
+      (unless (or (zerop pos)
+                (char= (char shell (1- pos)) #\Newline))
+        (string #\Newline))
+      (shell-indent-lines indent block)
+      (unless (or (= pos (length shell))
+                (char= (char shell pos) #\Newline))
+        (string #\Newline))
+      (subseq shell pos))
+    shell))
+
+(defun shell-splice-head (shell block)
+  ":private: SHELL with BLOCK spliced before its first </head>: at the
+start of that line's indentation, so the tags sit as children of <head>
+beside the line above them. An anchor with text before it on its own
+line is joined where it stands, on lines of its own. SHELL itself when
+there is no </head> or BLOCK is nil or empty."
+  (let* ((start (nth-value 0 (shell-anchor shell *shell-head-anchor*)))
+         (indent (and start (shell-line-indent shell start))))
+    (shell-insert-block shell
+      (and start (- start (length indent)))
+      block
+      indent)))
+
+(defun shell-splice-body (shell block)
+  ":private: SHELL with BLOCK spliced immediately after its first <body>
+start tag, a child of the <body> line. SHELL itself when there is no
+<body> or BLOCK is nil or empty."
+  (multiple-value-bind (start end)
+      (shell-anchor shell *shell-body-anchor*)
+    (shell-insert-block shell end block
+      (and start (shell-line-indent shell start)))))
+
+(defun shell-with-block (shell head-block body-block)
+  ":private: SHELL with HEAD-BLOCK spliced immediately before the first
+</head> (any case) and BODY-BLOCK immediately after the first <body>
+start tag — each on lines of its own, indented two spaces past the
+line it joins, so they sit as children of <head> and <body> beside the
+line above them. Only the first occurrence of either anchor is used
+and every original byte is kept in order. A missing anchor leaves that
+insertion out, a nil or empty block inserts nothing, and a shell with
+no anchor for either block comes back as it went in."
+  (shell-splice-body (shell-splice-head shell head-block) body-block))
+
+(defun shell-with-meta (shell meta)
+  ":private: The described shell: SHELL with the meta block built from
+META's :title and :description before </head> and the <noscript> link
+to /p/ first in <body>; SHELL itself when META is nil. Takes the gate's
+values as an argument and never calls shell-meta — the gate has to run
+before the shell's file is read (serve-frontend's shell-document), so
+this is reached only on a model the gate admits."
+  (when meta
+    (shell-with-block shell
+      (render-shell-block (getf meta :title) (getf meta :description))
+      +shell-noscript+)))
+
+;;
+;; END App shell meta block
 ;;
 
 ;;
