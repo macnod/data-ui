@@ -29,13 +29,14 @@ import { viewFromRecord, viewsForType, planSave } from './savedViews'
 import type { SavedView } from './savedViews'
 import { hashPermalink, bestLinkUrl, hasPublicUrl,
          linkLabel } from './publicLink'
-import { slotFromInfo, headingStyleFromInfo } from './stylingHtml'
+import { slotFromInfo, headingStyleFromInfo, slotHtmlWithSources }
+  from './stylingHtml'
 import { faviconFromPublicInfo, applyFavicon } from './favicon'
 import { Markdown } from './Markdown'
 import { MarkdownWithToc } from './MarkdownWithToc'
 import { fieldCaptions } from './imageCaptions'
 import type { ImageCaption } from './imageCaptions'
-import { ImagePreview, LocalFileThumb, ThumbnailGrid }
+import { ImagePreview, LocalFileThumb, ThumbnailGrid, apiFileUrl }
   from './ImageWidgets'
 import { publicFileUrl } from './filePublicUrl'
 import { PageDescription } from './PageDescription'
@@ -2482,23 +2483,36 @@ function InvalidScopeNotice({ onClear }: {
   )
 }
 
+// A styling slot's HTML as the chrome sinks take it. On a
+// site with guest login off /p/files/ answers nothing, so the
+// slot's <img> sources load through /api/file as the
+// signed-in reader. apiFileUrl reads the access token when it
+// runs — here, in the render body, so a token rotation
+// rebuilds the URLs. Anywhere else, the sanitized string as
+// /api/info sent it.
+function slotHtml(html: string, privateSite: boolean): string {
+  return slotHtmlWithSources(html, privateSite ? apiFileUrl : null)
+}
+
 // The app header's h1: the styling banner (when set) or the title
 // as a home link. Props only, no state (the PageDescription
 // precedent); both logged-in render paths consume it so the branch
 // lives once.
-function AppTitle({ title, banner, onHome }: {
+function AppTitle({ title, banner, privateSite, onHome }: {
   title: string
   banner: string | null
+  privateSite: boolean
   onHome: () => void
 }) {
   if (banner) {
     // The banner may carry its own anchors; nesting them inside
     // a header link is invalid HTML. Home is the way home.
     // Sanitized server-side on write (and again on read); this
-    // is the only dangerouslySetInnerHTML in the app — do not
-    // route any other string through this component.
+    // and AppFooter's are the app's only two
+    // dangerouslySetInnerHTML sinks — do not route any other
+    // string through them. slotHtml changes img src values only.
     return <h1 className="banner"
-      dangerouslySetInnerHTML={{ __html: banner }} />
+      dangerouslySetInnerHTML={{ __html: slotHtml(banner, privateSite) }} />
   }
   return (
     <h1>
@@ -2513,10 +2527,13 @@ function AppTitle({ title, banner, onHome }: {
 // The styling footer slot (when set), rendered at the shell level
 // so it survives every view switch and form-open state. Same
 // server-contract invariant as AppTitle's banner.
-function AppFooter({ footer }: { footer: string | null }) {
+function AppFooter({ footer, privateSite }: {
+  footer: string | null
+  privateSite: boolean
+}) {
   if (!footer) return null
   return <footer className="app-footer"
-    dangerouslySetInnerHTML={{ __html: footer }} />
+    dangerouslySetInnerHTML={{ __html: slotHtml(footer, privateSite) }} />
 }
 
 function App() {
@@ -2861,6 +2878,15 @@ function App() {
   const [loggedIn, setLoggedIn] = useState(false)
   const [loggedInUser, setLoggedInUser] = useState('')
   const [guestAllowed, setGuestAllowed] = useState(false)
+  // True once /api/public-info has answered that guest login is
+  // off — a private site, where /p/files/ answers nothing and the
+  // styling slots' images load through /api/file. False until that
+  // answer and after a failed request: the slots then keep their
+  // /p/files/ sources, as they always have. Not !guestAllowed: that
+  // flag starts false on every site and is set only when the answer
+  // allows guests, so it would read as "private" on a public site
+  // until /api/public-info lands.
+  const [privateSite, setPrivateSite] = useState(false)
 
   // When token refresh fails, force return to login screen
   useEffect(() => {
@@ -2897,7 +2923,11 @@ function App() {
   // Re-render image URLs after a silent token rotation: <img>
   // srcs bypass apiFetch (no 401 retry), and fileUrl reads
   // getAccessToken() at render time — the bump is what makes
-  // that render happen. Registered from a mount effect, never
+  // that render happen. The :styling slots' images on a site
+  // with guest login off are among those URLs: slotHtml (above
+  // AppTitle) rebuilds them in the render bodies of AppTitle and
+  // AppFooter, which may not be memoized without the version
+  // threaded as a prop. Registered from a mount effect, never
   // the render body (a render-body assignment stacks stale
   // callbacks). Single-slot: this registration replaces any
   // earlier one, and the cleanup restores whatever was there
@@ -2960,6 +2990,7 @@ function App() {
         }
         const fav = faviconFromPublicInfo(json.result)
         if (fav) applyFavicon(document, fav)
+        setPrivateSite(json.result['guest-allowed'] !== true)
         // Strict true: plist-to-json emits [] for a bare nil, which
         // must not count as allowed.
         if (json.result['guest-allowed'] === true) {
@@ -5809,7 +5840,8 @@ function App() {
     return (
       <div>
         <div className="app-header">
-          <AppTitle title={title} banner={banner} onHome={returnToLanding} />
+          <AppTitle title={title} banner={banner} privateSite={privateSite}
+          onHome={returnToLanding} />
           <div className="view-switcher">
             {/* View switcher: Home/Admin/user (Settings) select
                 viewMode (Home via returnToLanding); the username
@@ -6078,7 +6110,7 @@ function App() {
               : 'No records'}
           </p>
         )}
-        <AppFooter footer={footer} />
+        <AppFooter footer={footer} privateSite={privateSite} />
       </div>
     )
   }
@@ -6292,7 +6324,8 @@ function App() {
   return (
     <div>
       <div className="app-header">
-        <AppTitle title={title} banner={banner} onHome={returnToLanding} />
+        <AppTitle title={title} banner={banner} privateSite={privateSite}
+          onHome={returnToLanding} />
         <div className="view-switcher">
           {/* View switcher: Home/Admin/user (Settings) select
               viewMode (Home via returnToLanding); the username
@@ -7605,7 +7638,7 @@ function App() {
         </span>
       </div>
       )}
-      <AppFooter footer={footer} />
+      <AppFooter footer={footer} privateSite={privateSite} />
     </div>
   )
 }

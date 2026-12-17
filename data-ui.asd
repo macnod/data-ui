@@ -110,4 +110,5 @@
                                 (:file "backlog-files-tests")
                                 (:file "date-time-tests")
                                 (:file "schema-evolution-tests")
-                                (:file "app-shell-tests")))))
+                                (:file "app-shell-tests")
+                                (:file "index-heal-tests")))))

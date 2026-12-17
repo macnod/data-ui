@@ -1627,6 +1627,22 @@ loaded first (harmless when already loaded)."
     (explain! results)
     (when collect results)))
 
+(defun run-index-heal-tests (&optional collect)
+  "create-tables heals missing indexes on existing tables and
+skips, never fails on, an index statement whose column is
+missing (tests/index-heal-tests.lisp). On test-model.
+index-heal-tests.lisp is loaded first (harmless when already
+loaded) for the focused in-image run after an edit, and
+action-tests.lisp because the fixture's buttons resolve their
+hooks at compile time."
+  (load (u:join-paths *package-root* "tests" "action-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "index-heal-tests.lisp"))
+  (let ((results
+          (with-model "test-model" nil
+            (run 'index-heal-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-tests ()
   "Run all test suites and print a consolidated summary at the end.
 Each run-* helper is called with collect t so its result objects
@@ -1715,7 +1731,8 @@ groups."
                    ("identity-wire"  . run-identity-wire-tests)
                    ("backlog-files" . run-backlog-files-tests)
                    ("date-time"     . run-date-time-tests)
-                   ("schema-evolution" . run-schema-evolution-tests))
+                   ("schema-evolution" . run-schema-evolution-tests)
+                   ("index-heal"    . run-index-heal-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

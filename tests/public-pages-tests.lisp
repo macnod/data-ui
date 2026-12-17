@@ -1702,6 +1702,28 @@ server's 400 needs a raw client)."
                 token))))
     (is (equal 200 (getf r :code)))))
 
+(test http-api-file-guest-off
+  "With guest login off /p/files/ shuts and /api/file still
+serves: the :styling slots on a private site load their images
+through /api/file (the SPA's slotHtmlWithSources), so this half
+of that premise is pinned beside the /p/files/ 404 that
+route-guest-off pins."
+  ;; setf, not let: the server handler runs in another thread
+  ;; and must see it (http-unavailable-and-guest-off).
+  (let ((saved-settings *top-level-settings*)
+        (public "/p/files/images/pp-cover-one.png")
+        (api "/api/file?type=images&path=/pp-cover-one.png"))
+    (unwind-protect
+        (progn
+          (setf *top-level-settings*
+            (list* :guest-allowed nil *top-level-settings*))
+          (is (equal 404 (getf (pp-http public) :code)))
+          (let ((token (login-and-get-token "admin" *admin-password*)))
+            (let ((r (pp-http (format nil "~a&token=~a" api token))))
+              (is (equal 200 (getf r :code)))
+              (is (plusp (length (getf r :body)))))))
+      (setf *top-level-settings* saved-settings))))
+
 (defun login-and-get-token (user password)
   "POST /api/login and return the access token."
   (multiple-value-bind (body code)

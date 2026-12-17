@@ -15,7 +15,8 @@ import { getAccessToken } from './api'
 import { captionFor } from './imageCaptions'
 import type { ImageCaption } from './imageCaptions'
 import { isBrowserImage, fileBadge, firstImageIndex } from './fileKind'
-import { IMAGE_BLOCK_DEFAULT_WIDTH } from './markdownImageBlock'
+import { IMAGE_BLOCK_DEFAULT_WIDTH, parseImageBlockLine }
+  from './markdownImageBlock'
 import type { ImageBlock, ImageBlockPicture } from './markdownImageBlock'
 
 export function ImagePreview({
@@ -75,6 +76,18 @@ export function fileUrl(type: string, path: string): string {
   const base = `/api/file?type=${encodeURIComponent(type)}`
     + `&path=${encodeURIComponent(path)}`
   return token ? `${base}&token=${encodeURIComponent(token)}` : base
+}
+
+// The /api/file URL for a public file path — /p/files/<type>/
+// <path>, what a file row's Copy file URL control hands the
+// author — or null when SOURCE is not one the public file
+// route could decode. The styling slots use it on a site with
+// guest login off, where /p/files/ answers nothing.
+export function apiFileUrl(source: string): string | null {
+  const located = parseImageBlockLine(source)
+  return 'picture' in located
+    ? fileUrl(located.picture.type, located.picture.path)
+    : null
 }
 
 // The non-image face of a stored file: a bordered box with the

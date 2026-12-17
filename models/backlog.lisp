@@ -22,10 +22,17 @@
 ;; drawer-stamp events (kind Event). Descriptions are never
 ;; :searchable — nothing index-bearing on the big text columns (a
 ;; plan is a whole file); search lives on titles and summaries.
-;; Notes are inserted with roles ["backlog-agents"
-;; "contributors"], mirroring plans; the public rows are items,
-;; states, tags, and authors, inserted with ["public"
-;; "backlog-agents" "contributors"] — the API pre-selects nothing.
+;; Rows are private by default: notes, plans, and agent-configs are
+;; inserted with roles ["backlog-agents" "contributors"] (the API
+;; pre-selects nothing), and going public is a deliberate act — the
+;; row gains "public" only after the publishing review (see the
+;; Public Backlog showcase item's journal). The reference tables
+;; (items, states, tags, authors, plan-kinds, note-kinds) carry
+;; "public" in :type-roles so the chips and joins render for guests
+;; on the rows that are public; notes, plans, and agent-configs
+;; carry it too so guests can read those tabs — row roles still
+;; gate which rows are visible. The public role itself is
+;; read-only, so type-roles never grant create/update/delete.
 ;;
 ;; Author: Rosie (glm-5.3) from the plan; Donnie Cameron
 ;; Created: 2026-11-15
@@ -229,7 +236,7 @@
    :agent-configs
    (:table t
      :create :auto :update :auto :delete :auto :display t
-     :type-roles ("backlog-agents")
+     :type-roles ("backlog-agents" "public")
      :default-sort (:name :asc)
      :views (:main (:tables (:agent-configs)))
      :fields
@@ -263,7 +270,7 @@
    :plan-kinds
    (:table t
      :create :auto :update :auto :delete :auto :display t
-     :type-roles ("backlog-agents" "contributors")
+     :type-roles ("backlog-agents" "contributors" "public")
      :default-sort (:name :asc)
      :views (:main (:tables (:plan-kinds)))
      :fields
@@ -284,7 +291,7 @@
    :note-kinds
    (:table t
      :create :auto :update :auto :delete :auto :display t
-     :type-roles ("backlog-agents" "contributors")
+     :type-roles ("backlog-agents" "contributors" "public")
      :default-sort (:name :asc)
      :views (:main (:tables (:note-kinds)))
      :fields
@@ -316,7 +323,7 @@
    :notes
    (:table t
      :create :auto :update :auto :delete :auto :display t
-     :type-roles ("backlog-agents" "contributors")
+     :type-roles ("backlog-agents" "contributors" "public")
      :default-sort (:date :desc)
      :views (:main (:tables (:notes :items :authors :note-kinds))
              :items (:tables (:items))
@@ -381,7 +388,7 @@
    :plans
    (:table t
      :create :auto :update :auto :delete :auto :display t
-     :type-roles ("backlog-agents" "contributors")
+     :type-roles ("backlog-agents" "contributors" "public")
      :default-sort (:updated-at :desc)
      :views (:main (:tables (:plans :items :authors :plan-kinds))
              :items (:tables (:items))

@@ -625,22 +625,26 @@ covered by ix_rt_notes_identity and is not reported."
 ;;; The identity index
 ;;; ---------------------------------------------------------------------------
 
-(se-test se-identity-index-absent-and-non-unique
-  "The identity index is compared and left alone. Dropped by hand:
-reported :missing, and still absent after the pass. Replaced by a
-non-unique index of the same name: reported :not-unique, and still
-non-unique afterwards. Recreated as declared: clean."
+(se-test se-identity-index-healed-and-non-unique
+  "The identity index is healed, then compared. Dropped by hand: the
+pass re-creates it as declared — unique, on the model's columns — and
+has nothing to report; the drift check reads the catalog after the
+index DDL, so the index the pass has just created is not reported
+:missing. Replaced by a non-unique index of the same name: reported
+:not-unique, and still non-unique afterwards — an index that exists
+under its name is never rewritten. Recreated as declared: clean."
   (se-seed 1)
   (let ((index (identity-index-name (se-table :notes)))
         (title (se-column :title)))
     (se-ddl (format nil "drop index ~a" index))
-    (let ((drift (se-drift (create-tables) :kind :identity-index-mismatch)))
-      (is (= 1 (length drift)))
-      (is (eq (getf (first drift) :reason) :missing))
-      (is (equal (getf (first drift) :expected) (list title)))
-      (is (null (getf (first drift) :actual))))
-    (is (null (se-index-rows (se-table :notes) index))
-      "the pass created nothing")
+    (is (equal (create-tables) '(:added nil :drift nil))
+      "the pass re-created the index and had nothing to report")
+    (is (equal (se-index-columns index) (list title))
+      "re-created as declared")
+    (is-true (every (lambda (row) (getf row :is-unique))
+                (se-index-rows (se-table :notes) index))
+      "and unique")
+    (se-ddl (format nil "drop index ~a" index))
     (se-ddl (format nil "create index ~a on ~a (~a)" index (se-table :notes)
               title))
     (let ((drift (se-drift (create-tables) :kind :identity-index-mismatch)))

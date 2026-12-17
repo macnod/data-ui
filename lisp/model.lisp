@@ -7288,16 +7288,19 @@ compiled model: create missing tables, indexes, and triggers
 (CREATE-TABLES), ensure declared and model roles exist, add missing type
 resources, system user settings, and root fs resources. Every step probes
 before it writes, so existing tables, rows, roles, and resources are never
-dropped or rewritten — safe to call at any time.
+dropped or rewritten beyond two add-only steps — safe to call at any time.
 
-One thing does change on an existing table: a Data UI-managed table
-(every type but the seven rbac-owned base tables) gains the nullable
-columns the compiled model declares and it lacks, each as an ALTER
-TABLE ... ADD COLUMN that leaves the rows standing. Everything else the
-model says and the table does not have is left for hand SQL and
-reported, never applied: NOT NULL and primary-key columns, column type
-and nullability changes, leftover columns, unique and foreign-key shape,
-the identity index. Returns CREATE-TABLES' report,
+Two things change on an existing table, both add-only: a Data UI-managed
+table (every type but the seven rbac-owned base tables) gains the nullable
+columns the compiled model declares and it lacks, each as an ALTER TABLE
+... ADD COLUMN that leaves the rows standing, and every table gains the
+identity index and sort indexes it lacks (CREATE [UNIQUE] INDEX IF NOT
+EXISTS; a statement naming a missing column is logged and skipped).
+Everything else the model says and the table does not have is left for
+hand SQL and reported, never applied: NOT NULL and primary-key columns,
+column type and nullability changes, leftover columns, unique and
+foreign-key shape, and an identity index that stands shaped differently
+than the model's. Returns CREATE-TABLES' report,
 (:added <entries> :drift <entries>).
 
 The purpose is healing schema and RBAC drift after a snapshot restore onto a
@@ -7919,6 +7922,33 @@ what it names."
   (apply #'pl:pwarn :in "create-tables" :state "schema drift" entry)
   entry)
 
+(defun ensure-indexes (type-key table-name index sort-indexes)
+  ":private: Run a type's index DDL (identity index + sort
+indexes) on every create-tables pass; the caller has confirmed
+the table exists. Every statement is CREATE [UNIQUE] INDEX IF
+NOT EXISTS, so a present index is a no-op — and a quiet one: the
+server answers it with an \"already exists, skipping\" notice,
+which cl-postgres signals as a warning, so that one notice is
+muffled here (the drop-table precedent) and a warm boot logs no
+warnings. A statement whose column does not exist (an unmigrated
+table, the usage_ip shape) is logged and skipped — index healing
+never becomes a boot failure (the record-usage swallow
+precedent)."
+  (a:with-rbac (*rbac*)
+    (dolist (ddl (remove nil (cons index sort-indexes)))
+      (handler-case
+        (handler-bind
+          ((warning
+             (lambda (w)
+               (when (search "already exists, skipping"
+                       (format nil "~a" w))
+                 (muffle-warning)))))
+          (db:query ddl))
+        (error (e)
+          (pl:pdebug :in "ensure-indexes"
+            :state "index skipped" :table table-name
+            :type-key type-key :ddl ddl :error e))))))
+
 (defun create-tables ()
   ":private: Create the compiled model's missing tables (with their
 triggers and indexes) and reconcile the tables that already stand:
@@ -7954,17 +7984,16 @@ pl:pinfo and every drift entry once with pl:pwarn."
                 where table_schema = 'public' and table_name = $1"
                table-name)
              :single))
-          (multiple-value-bind (added drift index-snapshot)
+          (multiple-value-bind (added drift)
               (sync-existing-table m type-key)
-            ;; Extension point, for "Separate index creation": its
-            ;; every-pass index DDL goes HERE — after column sync, so a
-            ;; newly added sortable column exists to index, and before
-            ;; identity-index-drift, so an identity index it has just
-            ;; created is not reported absent. This pass runs no index
-            ;; DDL: it compares the identity index on the post-sync
-            ;; snapshot and reports.
+            ;; "Separate index creation": every-pass index DDL, after
+            ;; column sync so a newly added sortable column exists to
+            ;; index. The index catalog is probed again below, so an
+            ;; identity index created here is not reported absent.
+            (ensure-indexes type-key table-name index sort-indexes)
             (let ((index-drift (identity-index-drift m type-key
-                                table-name index-snapshot)))
+                                table-name
+                                (db-table-indexes table-name))))
               (setf all-added (nconc all-added added)
                 all-drift (nconc all-drift
                             (mapcar #'report-schema-drift
@@ -7972,10 +8001,8 @@ pl:pinfo and every drift entry once with pl:pwarn."
         (t
           (a:with-rbac (*rbac*)
             (db:query table)
-            (db:query trigger)
-            (when index (db:query index))
-            (when sort-indexes
-              (loop for ddl in sort-indexes do (db:query ddl))))
+            (db:query trigger))
+          (ensure-indexes type-key table-name index sort-indexes)
           (pl:pdebug :in "create-tables"
             :state "added tables, indexes, and triggers"
             :table table-name :type-key type-key))))
