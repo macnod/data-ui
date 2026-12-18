@@ -5918,18 +5918,34 @@ function App() {
             </button>
           </div>
         </div>
-        <div style={{ marginBottom: '1rem', display: 'flex', gap: '0.25rem', borderBottom: '2px solid var(--border)' }}>
+        {/* The tab row is its own horizontal scroller, so the
+            row never extends the document sideways — an
+            unclipped row widens the document and the content
+            pane stays at x=0, the blank-screen cause. The
+            buttons do not shrink, so the bar overflows instead
+            of squashing, and their focus ring is drawn inside
+            the button because a scroll container would clip an
+            outset one. The click scroll keeps the active tab
+            visible and centered in the bar. */}
+        <div style={{ marginBottom: '1rem', display: 'flex', gap: '0.25rem', borderBottom: '2px solid var(--border)', overflowX: 'auto' }}>
           {activeTypes.map(t => (
             <button
               key={t.name}
-              onClick={() => changeType(t.name)}
+              onClick={e => {
+                const node = e.currentTarget
+                changeType(t.name)
+                node.scrollIntoView({ behavior: 'smooth', inline: 'center',
+                                      block: 'nearest' })
+              }}
               style={{
                 padding: '0.5rem 1rem',
                 border: 'none',
                 background: t.name === type ? 'var(--tab-active-bg)' : 'var(--tab-inactive-bg)',
                 borderBottom: t.name === type ? '2px solid var(--tab-border)' : 'none',
                 fontWeight: t.name === type ? 'bold' : 'normal',
-                cursor: 'pointer'
+                cursor: 'pointer',
+                flexShrink: 0,
+                outlineOffset: '-3px'
               }}
             >
               {t.name}
@@ -6410,18 +6426,34 @@ function App() {
         </div>
       </div>
 
-      <div style={{ marginBottom: '1rem', display: 'flex', gap: '0.25rem', borderBottom: '2px solid var(--border)' }}>
+      {/* The tab row is its own horizontal scroller, so the
+          row never extends the document sideways — an
+          unclipped row widens the document and the content
+          pane stays at x=0, the blank-screen cause. The
+          buttons do not shrink, so the bar overflows instead
+          of squashing, and their focus ring is drawn inside
+          the button because a scroll container would clip an
+          outset one. The click scroll keeps the active tab
+          visible and centered in the bar. */}
+      <div style={{ marginBottom: '1rem', display: 'flex', gap: '0.25rem', borderBottom: '2px solid var(--border)', overflowX: 'auto' }}>
         {activeTypes.map(t => (
           <button
             key={t.name}
-            onClick={() => changeType(t.name)}
+            onClick={e => {
+              const node = e.currentTarget
+              changeType(t.name)
+              node.scrollIntoView({ behavior: 'smooth', inline: 'center',
+                                    block: 'nearest' })
+            }}
             style={{
               padding: '0.5rem 1rem',
               border: 'none',
               background: t.name === type ? 'var(--tab-active-bg)' : 'var(--tab-inactive-bg)',
               borderBottom: t.name === type ? '2px solid var(--tab-border)' : 'none',
               fontWeight: t.name === type ? 'bold' : 'normal',
-              cursor: 'pointer'
+              cursor: 'pointer',
+              flexShrink: 0,
+              outlineOffset: '-3px'
             }}
           >
             {t.name}
