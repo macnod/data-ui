@@ -753,6 +753,14 @@ and no database: the suite binds *compiled-model* itself."
     (explain! results)
     (when collect results)))
 
+(defun run-hidden-by-default-tests (&optional collect)
+  "The :ui :hidden-by-default tests (hidden-by-default-tests.lisp).
+Compile-time and wire only — like run-identity-wire-tests, no model
+fixture and no database: the suite binds *compiled-model* itself."
+  (let ((results (run 'hidden-by-default-suite)))
+    (explain! results)
+    (when collect results)))
+
 (defun run-compose-tests (&optional collect)
   "Compose-string lifecycle hook and data-effect contract tests.
 Unit tests run bare (no model needed). Behavioral tests share a
@@ -1663,6 +1671,19 @@ hooks at compile time."
     (explain! results)
     (when collect results)))
 
+(defun run-articles-tests (&optional collect)
+  "\"New business types\" suite (tests/articles-tests.lisp): :now as
+a reserved default on a :timestamp field — an absent Posted stamps
+the moment of the insert through be-insert and the JSON wire —
+beside search over title, summary and body, the newest-first
+default sort, the summary limit, and the Pages / Help-page pair, on
+the articles-test fixture seeded by th-articles-seed."
+  (let ((results
+          (with-model "articles-test" #'th-articles-seed
+            (run 'articles-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-tests ()
   "Run all test suites and print a consolidated summary at the end.
 Each run-* helper is called with collect t so its result objects
@@ -1750,10 +1771,12 @@ groups."
                    ("id-array"      . run-id-array-tests)
                    ("insert-unknown-key" . run-insert-unknown-key-tests)
                    ("identity-wire"  . run-identity-wire-tests)
+                   ("hidden-by-default" . run-hidden-by-default-tests)
                    ("backlog-files" . run-backlog-files-tests)
                    ("date-time"     . run-date-time-tests)
                    ("schema-evolution" . run-schema-evolution-tests)
-                   ("index-heal"    . run-index-heal-tests))
+                   ("index-heal"    . run-index-heal-tests)
+                   ("articles"      . run-articles-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

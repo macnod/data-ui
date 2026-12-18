@@ -137,10 +137,12 @@
          :source (:view :main :table :files :column :name :agg :distinct)
          :join-table :item-files)
       :created-at
-       (:ui (:label "Created" :widget :textbox :read-only t)
+       (:ui (:label "Created" :widget :textbox :read-only t
+              :hidden-by-default t)
          :sortable t)
       :updated-at
-       (:ui (:label "Updated" :widget :textbox :read-only t)
+       (:ui (:label "Updated" :widget :textbox :read-only t
+              :hidden-by-default t)
          :sortable t))
      :list-form (:fields (:title :status :agent-config :tags
                          :contributors :plans :target-date
@@ -379,11 +381,24 @@
        (:type :text
          :ui (:label "Description" :widget :markdown)
          :source (:view :main :column :description :agg :first)
-         :column t))
+         :column t)
+      ;; Presentation override of the injected timestamps. Without
+      ;; it neither reaches the wire (no :ui, no widget); with it
+      ;; both columns are available and hidden until turned on.
+      :created-at
+       (:ui (:label "Created" :widget :textbox :read-only t
+              :hidden-by-default t))
+      :updated-at
+       (:ui (:label "Updated" :widget :textbox :read-only t
+              :hidden-by-default t)))
      :list-form (:fields (:title :item :kind :author :date :summary
                          :created-at :updated-at))
      :update-form (:fields t)
-     :view-form (:fields t) :add-form (:fields t))
+     :view-form (:fields t)
+     ;; Explicit: the override puts the timestamps on every
+     ;; t-fielded form, and the Add form does not want them.
+     :add-form (:fields (:title :item :kind :author :date :summary
+                         :description)))
 
    :plans
    (:table t
@@ -438,11 +453,24 @@
        (:type :text
          :ui (:label "Plan" :widget :markdown)
          :source (:view :main :column :description :agg :first)
-         :column t))
+         :column t)
+      ;; Presentation override of the injected timestamps. Without
+      ;; it neither reaches the wire (no :ui, no widget); with it
+      ;; both columns are available and hidden until turned on.
+      :created-at
+       (:ui (:label "Created" :widget :textbox :read-only t
+              :hidden-by-default t))
+      :updated-at
+       (:ui (:label "Updated" :widget :textbox :read-only t
+              :hidden-by-default t)))
      :list-form (:fields (:title :item :kind :author :summary
                          :created-at :updated-at))
      :update-form (:fields t)
-     :view-form (:fields t) :add-form (:fields t))
+     :view-form (:fields t)
+     ;; Explicit: the override puts the timestamps on every
+     ;; t-fielded form, and the Add form does not want them.
+     :add-form (:fields (:title :item :kind :author :summary
+                         :description)))
 
    :files
    (:table t
@@ -480,7 +508,16 @@
          :ui (:label "Items" :widget :checkbox-list)
          :source (:view :main :table :items :column :title :agg :distinct)
          :source-all (:table :items :column :title :agg :list)
-         :join-table :item-files))
+         :join-table :item-files)
+      ;; Presentation override of the injected timestamps. Without
+      ;; it neither reaches the wire (no :ui, no widget); with it
+      ;; both columns are available and hidden until turned on.
+      :created-at
+       (:ui (:label "Created" :widget :textbox :read-only t
+              :hidden-by-default t))
+      :updated-at
+       (:ui (:label "Updated" :widget :textbox :read-only t
+              :hidden-by-default t)))
      :list-form (:fields (:name :caption :items :created-at :updated-at))
      :update-form (:fields (:file :name :caption :description :items))
      :view-form (:fields t)

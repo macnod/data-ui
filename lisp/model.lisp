@@ -106,6 +106,12 @@ returns S. If S is not a string or a number, this function returns NIL."
          (equal (u:tree-get *compiled-model* type-key :fields
                   field-key :type) :uuid))
         nil)
+      ;; :now is the same kind of reserved default, on :timestamp fields;
+      ;; runtime values are always timestamp strings, but full-data fills
+      ;; the reserved keyword before validation runs, so exempt it here.
+      ((and (equal value :now)
+         (equal (getf field-def :type) :timestamp))
+        nil)
       (t
         (let* ((field-type-key (u:tree-get *compiled-model*
                                  type-key :fields field-key :type))
@@ -1955,7 +1961,7 @@ master gate is membership only — :heading is page-only in v1 and
 
 (defparameter *ui-keys*
   '(:label :widget :read-only :hide-label :help :precision :options :table
-     :filter-with :enabled-when :directory-type :caption)
+     :filter-with :enabled-when :directory-type :caption :hidden-by-default)
   "Closed set of legal keys on a field :ui plist. An author key not in this list
 is a compile error.")
 
@@ -3077,6 +3083,15 @@ otherwise."
         ":hide-label must be t or nil, got ~s."
         ~hl))))
 
+(defun valid-hidden-by-default-value (ui)
+  "Check that :hidden-by-default, if present, is t or nil. Signals via
+report-ve otherwise."
+  (let ((hbd (getf ui :hidden-by-default :missing)))
+    (unless (or (eq hbd :missing) (eq hbd t) (null hbd))
+      (report-ve "valid-hidden-by-default-value"
+        ":hidden-by-default must be t or nil, got ~s."
+        ~hbd))))
+
 (defun valid-help-value (ui)
   "Check that :help, if present, is a non-blank string (blank renders an empty
 panel). Signals via report-ve otherwise. The :missing sentinel is load-bearing:
@@ -3337,13 +3352,16 @@ Rejects:
   - :read-only with non-boolean values
   - :read-only nil on :image-list or non-path :image (post-MVP)
   - :read-only t on :image with IMAGE-UPLOAD-PATH-P true (takes uploads)
-  - :help that is not a string, is blank, or rides :hide-label t"
+  - :help that is not a string, is blank, or rides :hide-label t
+  - :hidden-by-default with non-boolean values"
   ;; Reject dead keys before anything else
   (valid-ui-keys ui)
   ;; Validate :read-only value if present
   (valid-read-only-value ui)
   ;; Validate :hide-label value if present
   (valid-hide-label-value ui)
+  ;; Validate :hidden-by-default value if present
+  (valid-hidden-by-default-value ui)
   ;; Validate :options shape/widget if present
   (valid-options-value ui)
   ;; Validate per-key values for the remaining checked keys

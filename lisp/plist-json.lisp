@@ -64,6 +64,7 @@
 (register-json-boolean-key :not-null)
 (register-json-boolean-key :path)
 (register-json-boolean-key :identity)
+(register-json-boolean-key :hidden-by-default)
 
 
 (defun plist-to-json-plist (plist &key (nil-value "[]"))

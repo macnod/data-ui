@@ -112,4 +112,6 @@
                                 (:file "date-time-tests")
                                 (:file "schema-evolution-tests")
                                 (:file "app-shell-tests")
-                                (:file "index-heal-tests")))))
+                                (:file "index-heal-tests")
+                                (:file "hidden-by-default-tests")
+                                (:file "articles-tests")))))

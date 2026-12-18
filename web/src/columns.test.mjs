@@ -21,6 +21,7 @@ const mod = await import(
   + Buffer.from(out).toString('base64'))
 const { columnsStorageKey, deleteColumnStorageKey,
         parseHiddenColumns, visibleListFields,
+        defaultHiddenColumns, effectiveHiddenColumns,
         supportsColumnVisibility } = mod
 
 let passed = 0
@@ -143,6 +144,102 @@ ok('support: forms-bearing page shape → true (unreachable on the list path)', 
   // ever consults this predicate — documented, not guarded.
   assert.equal(supportsColumnVisibility(
     { 'view-form': {}, records: [] }), true)
+})
+
+// ---- defaultHiddenColumns / effectiveHiddenColumns ----
+// One list form carrying every shape the default read must
+// tell apart: a flagged field (two, so form order is a real
+// claim), an explicit false, an absent key, the [] an
+// unregistered nil would arrive as, and the form-level
+// 'hide-list' key (never a field).
+const flaggedForm = {
+  'hide-list': true,
+  'updated-at': { label: 'Updated', 'hidden-by-default': true },
+  title: { label: 'Title' },
+  body: { label: 'Body', 'hidden-by-default': false },
+  status: { label: 'Status' },
+  'created-at': { label: 'Created', 'hidden-by-default': true },
+  extra: { label: 'Extra', 'hidden-by-default': [] }
+}
+
+ok('default: no list-form → []', () => {
+  assert.deepEqual(defaultHiddenColumns(undefined), [])
+})
+ok('default: the flagged fields, in form order', () => {
+  // 'updated-at' precedes 'created-at' in the form on
+  // purpose: the default follows the form, never a canonical
+  // order of its own.
+  assert.deepEqual(defaultHiddenColumns(flaggedForm),
+    ['updated-at', 'created-at'])
+})
+ok("default: 'hide-list' is never a field", () => {
+  const form = { 'hide-list': true,
+    title: { 'hidden-by-default': true } }
+  assert.deepEqual(defaultHiddenColumns(form), ['title'])
+})
+ok('default: false, an absent key and [] are not flags', () => {
+  const form = {
+    a: { 'hidden-by-default': false },
+    b: {},
+    c: { 'hidden-by-default': [] }
+  }
+  assert.deepEqual(defaultHiddenColumns(form), [])
+})
+
+ok('effective: null (no entry) → the model default', () => {
+  assert.deepEqual(effectiveHiddenColumns(null, flaggedForm),
+    ['updated-at', 'created-at'])
+})
+ok("effective: '' (no entry) → the model default", () => {
+  assert.deepEqual(effectiveHiddenColumns('', flaggedForm),
+    ['updated-at', 'created-at'])
+})
+ok('effective: a stored list is the complete answer', () => {
+  // It omits both default-hidden names, and still wins: only a
+  // browser with no entry gets the default.
+  assert.deepEqual(effectiveHiddenColumns('["title"]', flaggedForm),
+    ['title'])
+})
+ok("effective: '[]' → [], never the default", () => {
+  // The write paths store "[]" for nothing-hidden, so an emptied
+  // entry must not fall back to the default it replaced.
+  assert.deepEqual(effectiveHiddenColumns('[]', flaggedForm), [])
+})
+ok('effective: a corrupt entry keeps its all-visible reading', () => {
+  assert.deepEqual(effectiveHiddenColumns('["created",', flaggedForm),
+    [])
+})
+ok('effective: a non-array entry keeps its all-visible reading', () => {
+  assert.deepEqual(effectiveHiddenColumns('{"created":1}', flaggedForm),
+    [])
+})
+ok('effective: no entry and no list-form → []', () => {
+  // The App.tsx gate: an undefined list-form is "no default
+  // here" — the Columns control does not render (a rollup, or an
+  // ordinary type declaring no forms, could not bring a column
+  // back).
+  assert.deepEqual(effectiveHiddenColumns(null, undefined), [])
+})
+ok('effective: a stored entry with no list-form → the stored set', () => {
+  assert.deepEqual(
+    effectiveHiddenColumns('["title","body"]', undefined),
+    ['title', 'body'])
+})
+
+// ---- the chain App.tsx calls ----
+ok('chain: no stored entry drops the flagged fields', () => {
+  const keys = Object.keys(flaggedForm)
+    .filter(k => k !== 'hide-list')
+  assert.deepEqual(
+    visibleListFields(keys, effectiveHiddenColumns(null, flaggedForm)),
+    ['title', 'body', 'status', 'extra'])
+})
+ok("chain: a stored '[]' keeps every key", () => {
+  const keys = Object.keys(flaggedForm)
+    .filter(k => k !== 'hide-list')
+  assert.deepEqual(
+    visibleListFields(keys, effectiveHiddenColumns('[]', flaggedForm)),
+    keys)
 })
 
 console.log(`\n${passed} tests passed`)

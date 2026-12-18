@@ -132,7 +132,9 @@ TYPE-KEY. NIL and :NULL are accepted for nullable fields (fields
 without :not-null t). :GENERATE-UUID is accepted as the declared
 default on :uuid fields (the compiler maps it to uuid_generate_v4()
 in DDL and db-value passes it through for author fields, mirroring
-the base-model :id default)."
+the base-model :id default). :NOW is likewise accepted as the
+declared default on :timestamp fields (db-value stamps it as the
+moment of the insert, as :spawn's :close :now does)."
   (let* ((field-def (u:tree-get *compiled-model* type-key :fields field-key))
          (not-null (getf field-def :not-null)))
     (cond
@@ -141,6 +143,10 @@ the base-model :id default)."
       ((and (equal value :generate-uuid)
          (equal (getf field-def :type) :uuid)
          (equal (getf field-def :default) :generate-uuid))
+        t)
+      ((and (equal value :now)
+         (equal (getf field-def :type) :timestamp)
+         (equal (getf field-def :default) :now))
         t)
       (t
         (let* ((expected-type (getf field-def :type))

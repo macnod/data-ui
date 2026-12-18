@@ -14,9 +14,11 @@ Repo at [github.com/macnod/data-ui](https://github.com/macnod/data-ui).
 
 Data UI compiles a small model into a complete, RBAC-backed application (database, API, React frontend, Kubernetes deployment) in one command.
 
-- **Evaluating as an investor or partner?** [Live demos](#live-demos) → [The Big Idea](#the-big-idea) → [Current Status](#current-status-september-2026) → [Road to MVP](#road-to-mvp) → [Business & Monetization](#business--monetization), then [docs/competitive-landscape.md](docs/competitive-landscape.md) for the field.
-- **Need an application built?** Client engagements open after the MVP (target: December 31, 2026). Early conversations welcome: [Contact](#contact).
+- **Evaluating as an investor or partner?** Start with the website: [data-ui.com](https://data-ui.com).
+- **Need an application built?** [Let's talk](https://data-ui.com), or email [donnie@data-ui.com](mailto:donnie@data-ui.com?subject=Data%20UI%20project%20inquiry).
 - **Engineer, or evaluating the tech?** Read top to bottom; the meat starts at [Overview](#overview) and the [Example Model](#example-model).
+
+The website at [data-ui.com](https://data-ui.com) is itself a Data UI application: [see its model in Model Bank](https://modelbank.demo.data-ui.com/#/app?type=models&id=c4c7a08f-4b46-4f98-9c05-abd720fa9154&sort=name). The model is not a file in this repository.
 
 ## Table of Contents
 
@@ -545,7 +547,7 @@ The project is in active development, and the core claim is now demonstrated end
 - **Scoping** is implemented at both the view level and the field level. View-level `:scope :user` filters `be-list` results to records owned by the current user. Field-level scoping (`:scope :user` on a field's `:source`) filters aggregated field values to the current user (e.g. "my rating" on Model Bank). It does not control field visibility or editability in the UI.
 - **Write-through** (`:write-to` + `:identity t`) is implemented: related- table upserts run from `be-insert` / `be-update` (best-effort, non- transactional). Used by Model Bank ratings. Some edge cases (e.g. clear-to-NULL) remain open.
 - **Action hooks** (`:button` fields + `:action`, `POST /api/actions`, companion status column, sync/async protocol) are implemented. The `:deploy-model` registry entry powers Model Bank deploy-from-record (role-gated to `deployer`, writes to `models/local/`); `:generate-model` calls an LLM to author a model from a description (role-gated to `ai-user`).
-- **List UX**: clickable column sorting (`:sortable t`), free-text search with negative terms (`:searchable t`, "Not…" box), `:default-sort`, filter chips on M2M checkbox values, user-controlled column visibility (the Columns control — per-browser, per model+type localStorage, rollups excluded, ✕ delete column off by default), pagination driven by `total`, named per-user saved list views on the filter bar (shared by URL).
+- **List UX**: clickable column sorting (`:sortable t`), free-text search with negative terms (`:searchable t`, "Not…" box), `:default-sort`, filter chips on M2M checkbox values, user-controlled column visibility (the Columns control — per-browser, per model+type localStorage, rollups excluded, ✕ delete column off by default), model-declared default-hidden columns (`:ui :hidden-by-default t`: available in the Columns control, hidden until the user turns it on), pagination driven by `total`, named per-user saved list views on the filter bar (shared by URL).
 - **Rollup types** (`:rollup t` + `:grain`): read-only analytical types served from `GROUP BY` SQL (e.g. books-by-rating).
 - **Model features in active use** (exercised by `models/modelbank.lisp` and `models/books.lisp`): tree-structured types with filesystem backing (`:tree`, `:is-leaf`, `:parent-type`, `:fs-backed`), path fields (`:path`), auto-populated fields (`:autofill :user`), per-user settings types (`:user-setting`), write-through ratings (`:write-to`, `:identity`), action buttons (`:button`, `:action`), `:compose` server-side field composition, static selects (`:ui :options`), and UI hints for code blocks, images, image lists, and star ratings (`:widget :stars`).
 - File handling: uploading, listing, and deleting files and directories works end-to-end (uploads use a two-phase flow: `multipart/form-data` POST to `/api/upload`, then a JSON `/api/insert` carrying the returned `file-token`). File **update** is not yet implemented and may be deferred past the MVP.
@@ -635,7 +637,7 @@ After the MVP, to fund continued development and provide additional value to use
 - The production-grade Marketplace
 - Professional support, SLAs, and custom development services for clients
 
-If you're building internal tools or client apps and want help, feel free to reach out; engagements begin after the MVP (December 31, 2026).
+If you're building internal tools or client apps and want help, I'd like to hear from you: [let's talk](https://data-ui.com), or email [donnie@data-ui.com](mailto:donnie@data-ui.com?subject=Data%20UI%20project%20inquiry).
 
 Contributions and feedback are very welcome; this is still early stage!
 
@@ -649,7 +651,7 @@ Contributions and feedback are very welcome; this is still early stage!
 
 ## Contact
 
-Donnie Cameron, macnod@gmail.com, [Contact](https://sinistercode.com/public/donnie/contact)
+Donnie Cameron, Sinister Code. To talk about an application you need built, see [the website](https://data-ui.com) or email [donnie@data-ui.com](mailto:donnie@data-ui.com?subject=Data%20UI%20project%20inquiry).
 
 
 ## License

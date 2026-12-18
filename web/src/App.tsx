@@ -12,8 +12,8 @@ import { chipClickAction, refNavTarget, lookupKey,
          suppressChipClick } from './chipNav'
 import type { ChipClick } from './chipNav'
 import { columnsStorageKey, deleteColumnStorageKey,
-         parseHiddenColumns, visibleListFields,
-         supportsColumnVisibility } from './columns'
+         defaultHiddenColumns, effectiveHiddenColumns,
+         visibleListFields, supportsColumnVisibility } from './columns'
 import { rowLabel } from './rowLabel'
 import FilePath from './FilePath'
 import SearchSelect from './SearchSelect'
@@ -98,6 +98,10 @@ interface Field {
   // :help wire value (fe-fields passes :ui through verbatim):
   // markdown string; absent / empty / non-string render nothing.
   help?: string
+  // :hidden-by-default wire value (fe-fields passes :ui through
+  // verbatim): a list-column default; the Add / Edit / View forms
+  // ignore it.
+  'hidden-by-default'?: boolean
   sortable?: boolean
   searchable?: boolean
   // :not-null wire value (fe-fields): JSON boolean via the
@@ -963,7 +967,11 @@ function Region({ spec, parentId, onShowAll }: {
   // somehow lacks one from rendering a zero-column table.
   const columnForm = formFieldKeys(listForm).length > 0
     ? listForm! : viewForm
-  const columnFieldKeys = formFieldKeys(columnForm)
+  // A child region has no Columns control, so a default-hidden column
+  // is dropped here; expanding a row still renders the child's view
+  // form, where the value stays readable.
+  const columnFieldKeys = visibleListFields(
+    formFieldKeys(columnForm), defaultHiddenColumns(columnForm))
   const totalPages = Math.max(1,
     Math.ceil(total / PAGE_SIZE))
   const page = Math.floor(offset / PAGE_SIZE) + 1
@@ -4567,18 +4575,19 @@ function App() {
     const next = hiddenColumns.includes(name)
       ? hiddenColumns.filter(n => n !== name)
       : [...hiddenColumns, name]
-    const key = columnsStorageKey(modelName, type)
-    if (next.length === 0) {
-      clearStored(key)
-    } else {
-      writeStored(key, JSON.stringify(next))
-    }
+    // Always store the array, "[]" included: an absent entry means
+    // "use the model default", so clearing an emptied entry would
+    // re-hide every default-hidden column.
+    writeStored(columnsStorageKey(modelName, type),
+                JSON.stringify(next))
     bumpHiddenColumns(v => v + 1)
   }
 
   const showAllColumns = () => {
     if (!modelName) return
-    clearStored(columnsStorageKey(modelName, type))
+    // All visible, never the model default: the explicit empty
+    // array, not a cleared entry.
+    writeStored(columnsStorageKey(modelName, type), '[]')
     bumpHiddenColumns(v => v + 1)
   }
 
@@ -6157,11 +6166,24 @@ function App() {
   // no-op (pre-login belt-and-suspenders: no table renders
   // before /api/info lands). Stored names not in the live
   // listFields drop out here (model drift ignored by
-  // construction; new fields appear automatically).
-  const hiddenColumns = modelName
-    ? parseHiddenColumns(
-        readStored(columnsStorageKey(modelName, type)))
-    : []
+  // construction; new fields appear automatically). No stored
+  // entry → the model default: the list-form fields flagged
+  // :hidden-by-default (effectiveHiddenColumns, columns.ts).
+  // Rollup exclusion via the forms-presence proxy (see
+  // columns.ts): a rollup never carries forms, so it never
+  // gets the control; an ordinary type declaring no forms is
+  // wrongly excluded too — accepted v1 scope.
+  const supportsColumns =
+    supportsColumnVisibility(data.result)
+  // No stored entry → the model's :hidden-by-default default, and
+  // only where the Columns control renders (a rollup or a form-less
+  // ordinary type could never bring a column back). A stored array
+  // is the complete answer, "[]" included.
+  const hiddenColumns = effectiveHiddenColumns(
+    modelName
+      ? readStored(columnsStorageKey(modelName, type))
+      : null,
+    supportsColumns ? data.result['list-form'] : undefined)
   // The ✕ column's stored preference: "true" = shown, absent
   // = hidden (the default — the amendment). Page-level
   // anyDeletable still gates the column itself; this is only
@@ -6176,12 +6198,6 @@ function App() {
     name: f,
     label: data.result['list-form']![f].label || f
   }))
-  // Rollup exclusion via the forms-presence proxy (see
-  // columns.ts): a rollup never carries forms, so it never
-  // gets the control; an ordinary type declaring no forms is
-  // wrongly excluded too — accepted v1 scope.
-  const supportsColumns =
-    supportsColumnVisibility(data.result)
   // Description block lookup; both list-mode render sites (main
   // return + the "No records" early-return shell) consume it.
   const typeInfo = types.find(t => t.name === type)

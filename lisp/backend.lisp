@@ -635,9 +635,10 @@ actual column in the associated table, such as fields that have a non-nil
                         ((or (null value) (eq value :null)) :null)
                         ((eq value :generate-uuid) (u:uuid))
                         (t value)))
-               (:timestamp (if (or (null value) (eq value :null))
-                             :null
-                             value))
+               (:timestamp (cond
+                             ((eq value :now) (dt:timestamp-string))
+                             ((or (null value) (eq value :null)) :null)
+                             (t value)))
                (:list value)
                (t (report-ve "db-value"
                     "Invalid value ~s for field ~s ~s with field type ~s"
