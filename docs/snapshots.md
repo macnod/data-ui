@@ -7,10 +7,10 @@ All commands run from the repo root via `scripts/data-ui snapshot …`. For the 
 ## The grammar
 
 ```sh
-scripts/data-ui snapshot save    <name> <src-address>
+scripts/data-ui snapshot save    [<site>:]<name> <src-address>
 scripts/data-ui snapshot restore <name> <dst-address>
-scripts/data-ui snapshot list
-scripts/data-ui snapshot copy    <src-name> <dst-name> [<model>]
+scripts/data-ui snapshot list    [<site>:]
+scripts/data-ui snapshot copy    [<site>:]<src-name> [<site>:]<dst-name> [<model>]
 scripts/data-ui snapshot drop    <name>
 scripts/data-ui snapshot migrate        # one-time maintenance
 ```
@@ -24,7 +24,9 @@ Every address is `<qualifier>:<name>`, both tokens mandatory — no defaults, no
 
 Inside an item's clone a `dev:` address is refused: it names the development database, which an item's clone never touches.
 
-The second token is the SOURCE on `save` and the DESTINATION on `restore` — same position, same vocabulary, role fixed by the verb. The one-arg forms (`snapshot save books-1`, `snapshot restore books`) are hard errors that name both legal shapes. Snapshot names share the profile charset `^[A-Za-z0-9][A-Za-z0-9_-]*$` (colon illegal), so a name can never masquerade as an address.
+The second token is the SOURCE on `save` and the DESTINATION on `restore` — same position, same vocabulary, role fixed by the verb. The one-arg forms (`snapshot save books-1`, `snapshot restore books`) are hard errors that name both legal shapes. Snapshot names share the profile charset `^[A-Za-z0-9][A-Za-z0-9_-]*$`: a colon in a name slot is a site prefix (`prod-2:keep-1`, another site's pool — see below), never an address, so a name can never masquerade as an address.
+
+**Site prefixes.** `<site>:` before a snapshot *name* names another site's pool: `list prod-2:` lists a site's whole pool, `save prod-2:keep-1 prd:backlog` saves on the spot (the address is resolved on the site that owns the pool), and `copy` takes a prefix on either name — `copy prod-2:keep-1 keep-1` pulls, `copy keep-1 prod-2:keep-1` pushes, `copy prod-2:a prod-2:b` copies within that site, and two other sites relay through the invoking host. No prefix, or a prefix naming this site, means this site's pool. The site is its ssh Host alias and its marker's name — there is no map of sites — and before anything moves the verb reads the site's own marker back over ssh and refuses a mismatch, so a stale alias can never copy to the wrong site. An address is never prefixed, and `restore` and `drop` stay site-local: copy the snapshot into this site's pool first, then restore it here. The transport's checks and the production-only rule are under [Copying a snapshot](#copying-a-snapshot); the command reference is [cli.md](cli.md#snapshot).
 
 ## Examples
 
@@ -283,6 +285,10 @@ scripts/data-ui snapshot restore hannah-todos-seed prd:todos-hannah
 
 Retargeting is a deliberate assertion that the data fits the named model; restore still checks the archive and re-stamps the destination's admin password as usual. Drop the copy when the test instance is gone.
 
+**Across sites** the same verb moves a triple between two sites' pools: `copy prod-2:<name> <name>` pulls it into this site's pool, `copy <name> prod-2:<name>` pushes it there (either name may carry the `<site>:` prefix — the grammar is under [The grammar](#the-grammar)). The transport is scp with a size and sha256 check per file: a pull is verified here against the source site's own digests, a push is verified on the destination before anything moves. The files land on temp names (`.tmp-*`: invisible to `list`, immune to the backup prune) and move onto the slot names only once every file verified, the dump last — the pool's visibility marker — so a failed transfer leaves nothing behind; a cleanup that cannot run after a network partition leaves a `.tmp-*` for a hand `rm`. An existing destination is refused unless `FORCE=1` (forwarded when typed), and `FORCE` never overrides a failed check. The landed `.meta` gains `copied-from-site=<site>` beside `copied-from=<src>`, only when the source pool is on another site: within one pool the `.meta` is what it always was. ssh and scp never prompt. A copy never restores — the verb prints the restore line, and the restore runs where the pool is, by hand. A site whose production clone predates these verbs answers `did not answer the site protocol`: its next deploy carries them.
+
+The site rule: a production-only site (`SITE_PRODUCTION_ONLY` — prod-2) exchanges pools only with other production-only sites. On prod-2 any operand naming `evo-x2:` is refused; from evo-x2 both directions with prod-2 work; and the move runbook's prod-2-pulls-evo-x2 data stays on the S3 `recover` path. Every file is hashed on both sides and sent whole, so a large files tar takes minutes, once per copy.
+
 ### One-time migration
 
 `snapshots migrate` renames legacy profile-keyed slots (`<p>-golden` etc.) to `stg-<p>-*` and stubs their `.meta`, idempotently per file. Run it as the state's owner (macnod, never sudo — a root-written stub blocks the next save).
@@ -293,7 +299,7 @@ Retargeting is a deliberate assertion that the data fits the named model; restor
 
 Constraints:
 
-- **Deploy host only.** The verb dies with a clear message on any other machine (cluster truth and the snapshot pool live on `$DEPLOY_HOST`; there is no ssh re-exec). Run it from a checkout — the verb `cd`s to the repo root itself, like the demo verbs.
+- **Deploy host only.** The verb dies with a clear message on any other machine (cluster truth and the snapshot pool live on `$DEPLOY_HOST`; `restore` and `sweep-orphans` have no ssh re-exec — a site-prefixed `save`, `save prod-2:keep-1 prd:backlog` run from evo-x2, is the one exception: it is re-run on the site that owns the pool, so the address resolves where its namespace lives). Run it from a checkout — the verb `cd`s to the repo root itself, like the demo verbs.
 - **A `prd:` restore takes downtime — by design.** Every check that can fail (model match, archive TOC, postgres reachable) runs *before* anything is scaled; a corrupt archive or a mismatch dies with prod still up. The restore then scales the app Deployment to 0, waits until the pod is gone (the files PVC is RWO), does the safety dump / schema drop / `--single-transaction` restore / files swap / admin re-stamp, scales back to 1, and requires HTTP 200 on `/health` before reporting success — and only then, with the app serving, runs the post-restore orphan sweep. Never a live-app restore — ratified: downtime beats it while there are no transactions. The sweep is the one deliberate exception to the never-live rule: it runs after the success line, the app is up, and its verdict never changes the restore's outcome or the app's availability (see the orphan-sweep section above; exit 1 = the sweep refused, the restore itself completed).
 - **The EXIT trap bounds availability, not data validity.** Kill the process mid-restore and the trap puts back any mid-swap files tree, scales the app back to 1, and prints which state holds: drop-not-started (database untouched), drop-started (database NOT guaranteed valid — the message names the `prd-<name>-prerestore` slot as the manual undo), or restored (only the coda was cut short). `kill -9` is the one exception: nothing runs, the app stays at 0, and the manual revive is `kubectl -n dataui-<name> scale deploy/dataui-<name> --replicas=1`.
 - **The admin password is the Secret's.** Restore re-stamps from the cluster Secret's `admin-password` key, so after any restore the working login is the Secret's value (see [Admin passwords](#admin-passwords-precautions)).
@@ -309,7 +315,23 @@ scripts/data-ui snapshot restore chores-initial prd:chores
 
 ## Cross-site restores (prod-2)
 
-`prd:` snapshot verbs are **site-local**: the resolver reads cluster truth and the snapshot pool on the deploy host, so a `prd:` verb on prod-2 addresses prod-2's cluster, and evo-x2's `prd:` verbs cannot reach prod-2 (and vice versa). A cross-site restore is therefore two steps on the destination site: the backup script stages the other site's objects into the local pool, then the normal restore machinery takes over — the examples below land it in `prd:` (back into a cluster) and in `dev:` (an audit on the destination site's own environment).
+`prd:` snapshot verbs are **site-local**: the resolver reads cluster truth and the snapshot pool on the deploy host, so a `prd:` verb on prod-2 addresses prod-2's cluster, and evo-x2's `prd:` verbs cannot reach prod-2 (and vice versa). The snapshot *pool* of either site is one verb away, though — `snapshot copy` takes a `<site>:` prefix on either name ([the grammar](#the-grammar)) — so a cross-site restore is two steps on the destination site: copy the set into the local pool, then the normal restore machinery takes over. Run from evo-x2, both directions work. The audit — pull prod-2's set into evo-x2's pool, then restore it into development:
+
+```sh
+scripts/data-ui snapshot list prod-2:
+scripts/data-ui snapshot copy prod-2:prd-backlog-<ts> prd-backlog-<ts>
+scripts/data-ui snapshot restore prd-backlog-<ts> dev:backlog
+```
+
+The landing — push a set from evo-x2's pool to prod-2's, then restore it there, on prod-2:
+
+```sh
+scripts/data-ui snapshot copy dev-backlog-seed prod-2:dev-backlog-seed
+# on prod-2:
+scripts/data-ui snapshot restore dev-backlog-seed prd:backlog
+```
+
+`recover` is the other road, and the only one by which prod-2 itself pulls evo-x2's data: a production-only site exchanges pools only with other production-only sites, so it takes an `evo-x2:` operand from nowhere ([the site rule](#copying-a-snapshot)), and the backup script is untouched by that rule. It stages the other site's objects into the local pool, then the normal restore machinery takes over — landing in `prd:` (back into a cluster) and in `dev:` (an audit on the destination site's own environment):
 
 ```sh
 # on prod-2: stage evo-x2's freshest set, then restore what it printed
@@ -317,7 +339,7 @@ RESTORE_SITE=evo-x2 ~/bin/backlog-backup recover
 scripts/data-ui snapshot restore prd-backlog-<ts> prd:backlog
 ```
 
-The mirror — stage prod-2's set on evo-x2 to audit the moved app's data, no cluster involved:
+The mirror — stage prod-2's set on evo-x2, the S3 way when no ssh alias is at hand:
 
 ```sh
 # on evo-x2: stage prod-2's freshest set, then restore it into development

@@ -13,6 +13,10 @@
 ;;
 ;; - Rate: Rate models and sort them by average rating.
 ;;
+;; - Tags: Tag models with a topic or a kind of app, and narrow the gallery
+;;   by a tag. Any models-user can create, rename and delete tags, and can
+;;   tag a model they can edit; guest reads them.
+;;
 ;; For Deploy, you must be a member of the deployer role (granted by
 ;; admin only). Being a member of models-user does not allow deploying.
 ;;
@@ -26,7 +30,7 @@
 ;;
 '(:title "Model Bank"
    :name "modelbank"
-   :version "0.2"
+   :version "0.3"
    :domain "modelbank-p.demo.data-ui.com"
    :domain-stg "modelbank.demo.data-ui.com"
    ;; WARNING: :repl must be nil in production
@@ -47,7 +51,9 @@
        :create :auto :update :auto :delete :auto :display t
        :type-roles ("models-user" "public")
        :default-sort (:name :asc)
-       :views (:main (:tables (:models :images :ratings :users)))
+       :views (:main (:tables (:models :images :ratings :users
+                               :model-tags :tags))
+               :tags (:tables (:tags)))
        :fields
        (:name
          (:type :text :identity t :searchable t :sortable t
@@ -80,6 +86,13 @@
          (:type :list
            :ui (:label "Images" :widget :image-list)
            :source (:view :main :table :images :column :name :agg :distinct))
+         :tags
+         (:type :list
+           :ui (:label "Tags" :widget :checkbox-list)
+           :validations (:join-items-exist)
+           :source (:view :main :table :tags :column :name :agg :distinct)
+           :source-all (:view :tags :table :tags :column :name :agg :list)
+           :join-table :model-tags)
          :rating
          (:type :integer
            :ui (:label "My Rating" :widget :stars)
@@ -104,10 +117,11 @@
            :ui (:label "Generate Model" :widget :button)
            :action (:generate-model :description-field :description
                                     :model-field :model)))
-       :list-form (:fields (:name :user :description :model :images :average-rating))
+       :list-form (:fields (:name :user :description :model :images :tags
+                             :average-rating))
        :update-form (:fields t)
        :view-form (:fields t)
-       :add-form (:fields (:name :description :model :images :rating)))
+       :add-form (:fields (:name :description :model :images :tags :rating)))
 
      :images
      (:table t
@@ -115,7 +129,7 @@
        :tree t :is-leaf t :parent-type :directories :fs-backed t
        :type-roles ("models-user" "public")
        :default-sort (:name :asc)
-       :views (:main (:tables (:images :users :models) :scope :user)
+       :views (:main (:tables (:images :users :models))
                 :users (:tables (:users) :scope :user)
                 :models (:tables (:models) :scope :user))
        :fields
@@ -191,6 +205,35 @@
        :update-form (:fields t)
        :view-form (:fields t)
        :add-form (:fields t))
+
+     :tags
+     (:table t
+       :create :auto :update :auto :delete :auto :display t
+       :type-roles ("models-user" "public")
+       :default-sort (:name :asc)
+       :views (:main (:tables (:tags)))
+       :fields
+       (:name
+         (:type :text :identity t :sortable t :searchable t
+           :ui (:label "Tag" :widget :textbox)
+           :validations (:required)
+           :source (:view :main :column :name :agg :first)
+           :column t :not-null t :unique t)
+         :description
+         (:type :text
+           :ui (:label "Description" :widget :markdown)
+           :source (:view :main :column :description :agg :first)
+           :column t))
+       :list-form (:fields t)
+       :update-form (:fields t)
+       :view-form (:fields t)
+       :add-form (:fields t))
+
+     :model-tags
+     (:table t :is-joiner t :internal t
+       :fields
+       (:reference (:target :models)
+         :reference (:target :tags)))
 
      :hot-models
      (:rollup t

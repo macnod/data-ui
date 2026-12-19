@@ -14,7 +14,7 @@
 #   launch [--fresh-data|--adopt-data|--from-snapshot] [--az AZ]
 #          [--scratch] [--ami ID]  A6: production (or scratch)
 #                                  instance + data volume + post-image
-#   publish-eip                    A7: associate the Elastic IP; add
+#   publish-eip                    A7: associate the Elastic IP; replace
 #                                  the ~/.ssh/config alias
 #   snapshots-policy               A8: DLM hourly snapshots of the
 #                                  tagged data volume (retain 48)
@@ -640,6 +640,70 @@ cmd_launch() {
 # publish-eip — A7
 # ---------------------------------------------------------------------------
 
+ssh_config_drop_alias() { # ssh_config_drop_alias ALIAS — stdin → stdout, minus the alias's stanza
+    # A Host stanza runs from its Host line to the next Host or Match
+    # line (either keyword, case-insensitively — ssh reads both the
+    # same). One whose Host pattern list holds ALIAS as an exact token
+    # is dropped whole, so `Host *.prod-2` and `Host prod-2*` stay: ssh
+    # honors the first stanza that matches, so an older appended one
+    # would leave a newer address silently ignored. A dropped stanza at
+    # the top of the file leaves the blank line that separated it from
+    # the next one; blank lines ahead of the first kept line go too.
+    awk -v alias="$1" '
+        /^[ \t]*[Hh][Oo][Ss][Tt]([ \t]|$)/ {
+            drop = 0
+            for (i = 2; i <= NF; i++) {
+                n = split($i, p, ",")
+                for (j = 1; j <= n; j++) if (p[j] == alias) drop = 1
+            }
+        }
+        /^[ \t]*[Mm][Aa][Tt][Cc][Hh]([ \t]|$)/ { drop = 0 }
+        !drop && (kept || $0 !~ /^[ \t]*$/) { print; kept = 1 }
+    '
+}
+
+ssh_config_trim_trailing_blanks() { # stdin → stdout, without the trailing blank lines
+    awk '{ l[NR] = $0 }
+         END { n = NR; while (n > 0 && l[n] ~ /^[ \t]*$/) n--
+               for (i = 1; i <= n; i++) print l[i] }'
+}
+
+ssh_config_set_alias() { # ssh_config_set_alias FILE ALIAS LINE...
+    # Replace the ALIAS stanza of FILE with one built from the LINEs
+    # (indented four spaces): the file without any earlier ALIAS stanza
+    # and without its trailing blank lines, one blank line, then the
+    # fresh `Host ALIAS` — so a second run is byte-identical. A missing
+    # FILE is created, mode 600. The rewrite is `cat temp > file`: the
+    # mode and the inode survive (the stamp_demo_class rule), so an
+    # editor or a watcher on the file is not left holding a replaced
+    # inode, and ~/.ssh/config never widens past 600.
+    local file="$1" alias="$2"
+    shift 2
+    local tmp
+    if [ ! -f "$file" ]; then
+        (umask 077; : > "$file")
+    fi
+    tmp=$(mktemp) || die "cannot make a temp file for ${file}."
+    if [ -s "$file" ]; then
+        ssh_config_drop_alias "$alias" < "$file" | ssh_config_trim_trailing_blanks > "$tmp"
+    else
+        : > "$tmp"
+    fi
+    {
+        if [ -s "$tmp" ]; then
+            cat "$tmp"
+            echo
+        fi
+        echo "Host ${alias}"
+        local line
+        for line in "$@"; do
+            echo "    ${line}"
+        done
+    } > "$tmp.new"
+    cat "$tmp.new" > "$file"
+    rm -f "$tmp" "$tmp.new"
+}
+
 cmd_publish_eip() {
     resolve_common
     local INSTANCE_ID GOT
@@ -657,13 +721,15 @@ cmd_publish_eip() {
     # the stale key may be filed under the alias name as well as the
     # IP (ssh keys known_hosts by the name as typed); clear both.
     ssh-keygen -R prod-2 >/dev/null 2>&1 || true
-    cat >> ~/.ssh/config <<EOF
-
-Host prod-2
-    HostName $EIP
-    User macnod
-    IdentityFile ${KEY_PUB%.pub}
-EOF
+    ssh_config_set_alias "$HOME/.ssh/config" prod-2 \
+        "HostName $EIP" "User macnod" "IdentityFile ${KEY_PUB%.pub}"
+    # ssh keeps the first value it obtains, so one effective stanza
+    # means this lookup answers the new address: an earlier stanza or
+    # pattern that still matches the alias would answer with another.
+    local GOT_HOSTNAME
+    GOT_HOSTNAME=$(ssh -G -F "$HOME/.ssh/config" prod-2 | awk '$1 == "hostname" { print $2 }')
+    [ "$GOT_HOSTNAME" = "$EIP" ] \
+        || die "the ~/.ssh/config alias 'prod-2' does not resolve to ${EIP} after the rewrite: an earlier stanza or pattern still matches the alias"
     ssh -o StrictHostKeyChecking=accept-new prod-2 true \
         || die "ssh prod-2 failed after the alias install."
     echo "Elastic IP ${EIP} -> ${INSTANCE_ID}; alias 'prod-2' verified."

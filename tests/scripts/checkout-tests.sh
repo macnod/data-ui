@@ -195,6 +195,7 @@ setup_harness() {
              "$STUB/journal" "$STUB/systemd-units"
     : > "$STUB/systemctl.log"; : > "$STUB/sudo.log"; : > "$STUB/ros.log"
     : > "$STUB/ssh.log"; : > "$STUB/npm.log"; : > "$STUB/docker.log"
+    : > "$STUB/scp.log"
     sd_set_unit "dataui-reset.timer" enabled active
     sd_set_unit "dataui-reset.service" disabled inactive
     # A plausible host haproxy config, so bootstrap's greps behave.
@@ -931,8 +932,22 @@ EOF
 #!/bin/bash
 # ssh stub: records the full command and evaluates the remote command
 # string with bash -c — the same single reparse the remote login shell
-# performs. Set STUB_NO_SSH_EXEC=1 to record only.
+# performs. Set STUB_NO_SSH_EXEC=1 to record only; $STUB/ssh-fails
+# exits 1; $STUB/ssh-unreachable answers like a host nobody can reach
+# (its message on stderr, exit 255). The destination is the first
+# argument that is neither an option nor the value of an -o.
+host=""; skip=0
+for a in "$@"; do
+    if (( skip )); then skip=0; continue; fi
+    if [[ "$a" == "-o" ]]; then skip=1; continue; fi
+    [[ "$a" == -* ]] && continue
+    host="$a"; break
+done
 printf 'ssh %q\n' "$*" >> "$STUB/ssh.log"
+if [[ -f "$STUB/ssh-unreachable" ]]; then
+    echo "ssh: connect to host ${host} port 22: No route to host" >&2
+    exit 255
+fi
 [[ -f "$STUB/ssh-fails" ]] && exit 1
 if [[ "${STUB_NO_SSH_EXEC:-}" == "1" ]]; then exit 0; fi
 if [[ "${1:-}" == "-t" || "${1:-}" == "-tt" ]]; then shift; fi
@@ -951,6 +966,18 @@ cmd="${@: -1}"
 real=$(hostname)
 marker="${STUB%/stub}/state/site"
 [[ -s "$marker" ]] && real=$(head -n1 "$marker")
+# A simulated second site: with STUB_REMOTE_SITES set and a root
+# for the destination (make_remote_site), the "remote" is that site —
+# its marker is the arrival site, and every forwarded DATA_UI_STATE
+# pin in the command is retargeted to its root, so the site's script
+# reads its own pool (and its own marker: the cross-site snapshot
+# verbs check it). Otherwise the stub behaves exactly as it did.
+if [[ -n "${STUB_REMOTE_SITES:-}" && -n "$host" && -d "${STUB_REMOTE_SITES}/${host}" ]]; then
+    site_root="${STUB_REMOTE_SITES}/${host}"
+    [[ -s "${site_root}/site" ]] && real=$(head -n1 "${site_root}/site")
+    shopt -s extglob
+    cmd=${cmd//DATA_UI_STATE=+([A-Za-z0-9._\/-])/DATA_UI_STATE=$site_root}
+fi
 shopt -s extglob
 cmd=${cmd//DEPLOY_HOST=+([A-Za-z0-9._-])/DEPLOY_HOST=$real}
 if [[ -n "${STAGING_HOST:-}" && "$STAGING_HOST" != "$real" ]]; then
@@ -977,13 +1004,47 @@ EOF
 
     _write_stub "$bin/scp" <<'EOF'
 #!/bin/bash
-# scp stub: copies to the local path behind host:path.
+# scp stub: copies to/from the local path behind host:path. An -o and
+# its value are skipped (never read as an operand); a host: prefix is
+# stripped from either operand only before the first slash, which is
+# scp's own rule. $STUB/scp.log holds one `scp <src> <dst>` line per
+# call, operands as given. Knobs: $STUB/scp-fails (exit 1, copies
+# nothing) and $STUB/scp-flip (copies, then flips one byte in the
+# middle of the destination: the size holds, only a hash check can
+# catch it).
 args=()
-for a in "$@"; do [[ "$a" == -* ]] || args+=("$a"); done
+skip=0
+for a in "$@"; do
+    if (( skip )); then skip=0; continue; fi
+    if [[ "$a" == "-o" ]]; then skip=1; continue; fi
+    [[ "$a" == -* ]] && continue
+    args+=("$a")
+done
 src="${args[0]}"
 dst="${args[1]}"
-dst="${dst#*:}"
+echo "scp ${src} ${dst}" >> "$STUB/scp.log"
+[[ -f "$STUB/scp-fails" ]] && exit 1
+strip_host() {
+    local op="$1" before_slash="${1%%/*}" before_colon="${1%%:*}"
+    if [[ -n "$before_colon" && "$before_colon" != "$op" \
+          && ( "$before_slash" == "$op" || ${#before_colon} -lt ${#before_slash} ) ]]; then
+        printf '%s\n' "${op#*:}"
+    else
+        printf '%s\n' "$op"
+    fi
+}
+src="$(strip_host "$src")"
+dst="$(strip_host "$dst")"
 cp -- "$src" "$dst"
+if [[ -f "$STUB/scp-flip" && -f "$dst" ]]; then
+    size=$(stat -c %s "$dst")
+    if (( size > 0 )); then
+        off=$((size / 2))
+        byte=$(dd if="$dst" bs=1 skip="$off" count=1 2>/dev/null | od -An -tu1 | tr -d ' ')
+        printf "$(printf '\\%03o' $(( byte ^ 255 )))" \
+            | dd of="$dst" bs=1 seek="$off" conv=notrunc status=none
+    fi
+fi
 EOF
 
     _write_stub "$bin/systemctl" <<'EOF'
@@ -1368,6 +1429,15 @@ make_ns_fixture() { # make_ns_fixture NAME [NODEPORT]
     echo "adminpw" > "$STUB/k8s/secret/dataui-$name-secrets/admin-password"
     echo "jwt" > "$STUB/k8s/secret/dataui-$name-secrets/jwt-secret"
     echo "$H/state/k8s/$name/files" > "$STUB/k8s/pv/dataui-$name-demo-files-pv"
+}
+
+make_remote_site() { # make_remote_site ROOT SITE — a second site for the ssh stub
+    # Its root holds the snapshot pool and the site marker: with
+    # STUB_REMOTE_SITES naming the parent, the stub plays this site for
+    # every ssh to SITE (its marker is the arrival site, a forwarded
+    # DATA_UI_STATE is retargeted to the root).
+    mkdir -p "$1/snapshots"
+    printf '%s\n' "$2" > "$1/site"
 }
 
 start_swank_fake() {
@@ -2912,8 +2982,11 @@ test_snapshot_copy_triple_and_retarget() {
     expect_ok env FORCE=1 run_cli snapshot copy stg-todos-golden taken
     assert_eq "$(cat "$P/taken.dump")" "dump-golden"
     assert_file "$P/taken.meta"
-    # invalid names (both slots, and the model)
-    expect_die "Invalid snapshot name 'stg:todos'" run_cli snapshot copy stg:todos x2
+    # invalid names (both slots, and the model). A colon is a site
+    # prefix now: the address in a name slot stays a local refusal —
+    # an address qualifier is not a site — with no ssh.
+    expect_die "is an address qualifier, not a site" run_cli snapshot copy stg:todos x2
+    assert_eq "$(cat "$STUB/ssh.log" "$STUB/scp.log" | wc -l)" "0" "the address-in-a-name-slot typo never reaches ssh or scp"
     expect_die "Invalid snapshot name '-bad'" run_cli snapshot copy stg-todos-golden -bad
     expect_die "Invalid model name 'a:b'" run_cli snapshot copy stg-todos-golden x3 a:b
     expect_die "same name" run_cli snapshot copy stg-todos-golden stg-todos-golden
@@ -2973,6 +3046,322 @@ test_routing_wrong_hosts_fail_before_mutation() {
     CLI_STAGING_HOST="otherhost" expect_die "must name the same host" run_cli staging update
     assert_no_file "$H/repos/staging.lock" "no lockfile created"
     assert_no_dir "$H/repos/staging" "no clone made"
+}
+
+# ---------------------------------------------------------------------------
+# Cross-site snapshot verbs: a <site>: prefix on a snapshot name. The
+# second site is the ssh stub's (STUB_REMOTE_SITES): a root with a pool
+# and a marker of its own, played for every ssh to that site. Needles
+# against ssh.log are %q-escaped, as the swank tests' are.
+# ---------------------------------------------------------------------------
+
+site_copy_fixture() { # the two-site world the snapshot site tests run in
+    # The local sandbox is evo-x2 by its marker (never the host's
+    # name), a production clone stands for the launcher rule, and
+    # prod-2 is a simulated second site with a pool of its own.
+    write_site_marker evo-x2
+    git -C "$H" clone -q -o public "$H/public.git" repos/production
+    make_remote_site "$H/sites/prod-2" prod-2
+    export STUB_REMOTE_SITES="$H/sites"
+}
+
+pool_temps() { # pool_temps DIR... — how many .tmp-* temps the pools hold
+    local d n=0
+    for d in "$@"; do
+        n=$(( n + $(ls -A "$d" 2>/dev/null | grep -c '^\.tmp-') ))
+    done
+    echo "$n"
+}
+
+site_triple() { # site_triple DIR NAME — a hand-made triple in a pool
+    printf 'dump-%s\n' "$2" > "$1/$2.dump"
+    printf 'files-%s\n' "$2" > "$1/$2.files.tar.gz"
+    printf 'model=todos\nsource-address=prd:todos\ntimestamp=2026-12-01T00:00:00Z\n' > "$1/$2.meta"
+}
+
+test_snapshot_site_grammar_and_local_prefix() {
+    # The site-prefix grammar: every malformed shape dies with its own
+    # message before any ssh or scp, and a prefix naming this site (or
+    # none) is this site's pool — no ssh at all.
+    local P="$H/state/snapshots"
+    mkdir -p "$P"
+    write_site_marker evo-x2
+    : > "$STUB/ssh.log"; : > "$STUB/scp.log"
+    expect_die "snapshot list lists a whole pool: 'snapshot list [<site>:]' takes no snapshot name" \
+        run_cli snapshot list prod-2
+    expect_die "Invalid snapshot 'a:b:c': extra colon" run_cli snapshot copy a:b:c x
+    expect_die "Invalid snapshot ':x': empty site before the colon" run_cli snapshot copy :x y
+    expect_die "Invalid site 'Prod-2' in 'Prod-2:x'" run_cli snapshot copy Prod-2:x y
+    expect_die "Invalid snapshot 'prod-2:': empty snapshot name" run_cli snapshot copy prod-2: y
+    expect_die "Invalid snapshot name '-bad'" run_cli snapshot copy prod-2:-bad y
+    expect_die "takes no snapshot name" run_cli snapshot list prod-2:x
+    expect_die "snapshot restore takes a local snapshot name: 'prod-2:x' carries a site prefix" \
+        run_cli snapshot restore prod-2:x dev:todos
+    expect_die "snapshot drop is site-local and takes no site prefix" run_cli snapshot drop prod-2:x
+    assert_eq "$(cat "$STUB/ssh.log" "$STUB/scp.log" | wc -l)" "0" \
+        "every grammar refusal is local: no ssh, no scp"
+    assert_no_file "$P/x.dump" "nothing written under a malformed name"
+    assert_no_file "$P/y.dump" "nothing written over a malformed name"
+    # A prefix naming this site is no prefix: the in-pool copy, its
+    # .meta without copied-from-site, and the plain listing.
+    echo dump-a > "$P/a.dump"
+    printf 'model=todos\n' > "$P/a.meta"
+    expect_ok run_cli snapshot copy evo-x2:a b
+    cmp -s "$P/a.dump" "$P/b.dump" || fail "a local-prefixed copy must land the same bytes"
+    assert_eq "$(cat "$P/b.meta")" "$(printf 'model=todos\ncopied-from=a')" \
+        "one site's pool: no copied-from-site"
+    expect_ok run_cli snapshot list evo-x2:
+    local prefixed="$LAST_OK_OUTPUT"
+    expect_ok run_cli snapshot list
+    assert_eq "$prefixed" "$LAST_OK_OUTPUT" "a local site prefix lists what no prefix lists"
+    assert_contains "$LAST_OK_OUTPUT" "Snapshots in $P:" "today's header"
+    assert_eq "$(grep -cE '^  [ab]  ' <<< "$LAST_OK_OUTPUT")" "2" "today's rows: both names"
+    assert_eq "$(cat "$STUB/ssh.log" "$STUB/scp.log" | wc -l)" "0" \
+        "a local site prefix makes zero ssh calls"
+}
+
+test_snapshot_site_list_and_save_relay() {
+    # list <site>: relays a site's whole pool; save <site>:<name>
+    # <address> saves on the site that owns the pool, so a prd:
+    # address resolves where its namespace lives. The relay is the
+    # forwarder's, minus the two host pins: the harness exports both,
+    # and neither may cross. (On the kubectl stub the dump lands
+    # empty: the assertion is the files and the .meta keys.)
+    site_copy_fixture
+    local R="$H/sites/prod-2/snapshots" P="$H/state/snapshots"
+    echo dump-remote-only > "$R/remote-only.dump"
+    local out
+    out=$(run_cli snapshot list prod-2: 2>&1) || fail "list prod-2: failed: $out"
+    assert_contains "$out" "Snapshots on 'prod-2':" "the header names the site"
+    assert_contains "$out" "remote-only" "a name only the remote pool holds"
+    assert_no_file "$P/remote-only.dump" "listing copies nothing"
+    make_ns_fixture todos
+    : > "$STUB/ssh.log"
+    expect_ok run_cli snapshot save prod-2:keep-x prd:todos
+    assert_file "$R/keep-x.dump" "the dump lands in the remote pool"
+    assert_file "$R/keep-x.meta" "and its .meta"
+    assert_contains "$(cat "$R/keep-x.meta")" "model=todos" "the .meta carries the model"
+    assert_contains "$(cat "$R/keep-x.meta")" "source-address=prd:todos" "and the address"
+    assert_no_file "$P/keep-x.dump" "nothing lands in the local pool"
+    local log id_at save_at
+    log=$(cat "$STUB/ssh.log")
+    assert_contains "$log" 'snapshot\ site\ id' "the site is checked before the relay"
+    assert_contains "$log" 'snapshot\ save\ keep-x\ prd:todos' "and the save runs there"
+    id_at=$(grep -n 'snapshot\\ site\\ id' "$STUB/ssh.log" | head -1 | cut -d: -f1)
+    save_at=$(grep -n 'snapshot\\ save\\ keep-x' "$STUB/ssh.log" | head -1 | cut -d: -f1)
+    if [[ -z "$id_at" || -z "$save_at" ]] || (( id_at >= save_at )); then
+        fail "the identity check must precede the relay (ssh.log lines ${id_at:-?} and ${save_at:-?})"
+    fi
+    assert_not_contains "$log" "DEPLOY_HOST=" "the invoking host's DEPLOY_HOST stays home"
+    assert_not_contains "$log" "STAGING_HOST=" "and so does its STAGING_HOST"
+}
+
+test_snapshot_site_copy_pull() {
+    # copy prod-2:<name> <name> — a pull: the triple verified file by
+    # file against the source site's own digests, identical bytes here,
+    # provenance added, the source untouched, the restore line printed,
+    # no temp left in either pool.
+    site_copy_fixture
+    local R="$H/sites/prod-2/snapshots" P="$H/state/snapshots"
+    mkdir -p "$P"
+    site_triple "$R" keep-1
+    local before; before=$(cd "$R" && sha256sum keep-1.*)
+    : > "$STUB/scp.log"
+    expect_ok run_cli snapshot copy prod-2:keep-1 keep-1
+    assert_contains "$LAST_OK_OUTPUT" "Copied snapshot 'prod-2:keep-1' → 'keep-1':" "the operands as typed"
+    cmp -s "$R/keep-1.dump" "$P/keep-1.dump" || fail "the pulled dump must be identical"
+    cmp -s "$R/keep-1.files.tar.gz" "$P/keep-1.files.tar.gz" || fail "the pulled tar must be identical"
+    assert_eq "$(cat "$P/keep-1.meta")" \
+        "$(printf 'model=todos\nsource-address=prd:todos\ntimestamp=2026-12-01T00:00:00Z\ncopied-from=keep-1\ncopied-from-site=prod-2')" \
+        "the source .meta plus the hop and the site it came from"
+    assert_eq "$(cd "$R" && sha256sum keep-1.*)" "$before" "the source is untouched"
+    local scp_log kind
+    scp_log=$(cat "$STUB/scp.log")
+    assert_eq "$(wc -l <<< "$scp_log")" "3" "one scp per file of the triple"
+    for kind in dump files.tar.gz meta; do
+        assert_contains "$scp_log" "scp prod-2:$R/keep-1.$kind $P/.tmp-" \
+            "the $kind came from prod-2's pool into a temp here"
+    done
+    assert_contains "$LAST_OK_OUTPUT" "restore it with: data-ui snapshot restore keep-1 <dst-address>" \
+        "the restore line"
+    assert_eq "$(pool_temps "$P" "$R")" "0" "no temp in either pool"
+    # A DB-only source lands DB-only.
+    echo dump-db-only > "$R/db-only.dump"
+    expect_ok run_cli snapshot copy prod-2:db-only db-only
+    cmp -s "$R/db-only.dump" "$P/db-only.dump" || fail "the DB-only dump must be identical"
+    assert_no_file "$P/db-only.meta"
+    assert_no_file "$P/db-only.files.tar.gz"
+    # A retarget: the model replaced, the old one recorded.
+    expect_ok run_cli snapshot copy prod-2:keep-1 seed todos-hannah
+    assert_contains "$(cat "$P/seed.meta")" "model=todos-hannah"
+    assert_contains "$(cat "$P/seed.meta")" "copied-model-from=todos"
+    assert_contains "$(cat "$P/seed.meta")" "copied-from-site=prod-2"
+    # An existing local destination is refused with nothing transferred;
+    # FORCE=1 overwrites it.
+    echo old > "$P/taken.dump"
+    local n; n=$(wc -l < "$STUB/scp.log")
+    expect_die "already exists; FORCE=1" run_cli snapshot copy prod-2:keep-1 taken
+    assert_eq "$(cat "$P/taken.dump")" "old" "the refusal wrote nothing"
+    assert_eq "$(wc -l < "$STUB/scp.log")" "$n" "the refusal came before any scp"
+    expect_ok env FORCE=1 run_cli snapshot copy prod-2:keep-1 taken
+    cmp -s "$R/keep-1.dump" "$P/taken.dump" || fail "FORCE=1 must land the pulled dump"
+    assert_file "$P/taken.meta"
+    assert_eq "$(pool_temps "$P" "$R")" "0" "still no temp in either pool"
+}
+
+test_snapshot_site_copy_push() {
+    # copy <name> prod-2:<name> — a push: the site stages temps, scp
+    # fills them, and the site verifies every file before anything
+    # moves; the .meta built here records copied-from-site=evo-x2.
+    site_copy_fixture
+    local R="$H/sites/prod-2/snapshots" P="$H/state/snapshots"
+    mkdir -p "$P"
+    site_triple "$P" keep-1
+    local before; before=$(cd "$P" && sha256sum keep-1.*)
+    : > "$STUB/ssh.log"; : > "$STUB/scp.log"
+    expect_ok run_cli snapshot copy keep-1 prod-2:keep-1
+    cmp -s "$P/keep-1.dump" "$R/keep-1.dump" || fail "the pushed dump must be identical"
+    cmp -s "$P/keep-1.files.tar.gz" "$R/keep-1.files.tar.gz" || fail "the pushed tar must be identical"
+    assert_eq "$(cat "$R/keep-1.meta")" \
+        "$(printf 'model=todos\nsource-address=prd:todos\ntimestamp=2026-12-01T00:00:00Z\ncopied-from=keep-1\ncopied-from-site=evo-x2')" \
+        "the source .meta plus the hop and this site's name"
+    local log stage_at commit_at
+    log=$(cat "$STUB/ssh.log")
+    assert_contains "$log" 'snapshot\ site\ stage\ keep-1\ dump\ files.tar.gz\ meta' "the three files staged"
+    assert_contains "$log" 'snapshot\ site\ commit\ keep-1' "then committed"
+    stage_at=$(grep -n 'snapshot\\ site\\ stage' "$STUB/ssh.log" | head -1 | cut -d: -f1)
+    commit_at=$(grep -n 'snapshot\\ site\\ commit' "$STUB/ssh.log" | head -1 | cut -d: -f1)
+    if [[ -z "$stage_at" || -z "$commit_at" ]] || (( stage_at >= commit_at )); then
+        fail "stage must precede commit (ssh.log lines ${stage_at:-?} and ${commit_at:-?})"
+    fi
+    assert_contains "$LAST_OK_OUTPUT" "Copied snapshot 'keep-1' → 'prod-2:keep-1':" "the operands as typed"
+    assert_contains "$LAST_OK_OUTPUT" "  prod-2:$R/keep-1.dump" "the landed paths name the site"
+    assert_contains "$LAST_OK_OUTPUT" "restore it with: data-ui snapshot restore keep-1 <dst-address>" \
+        "the restore line"
+    assert_eq "$(cd "$P" && sha256sum keep-1.*)" "$before" "the local source is untouched"
+    assert_eq "$(pool_temps "$P" "$R")" "0" "no temp in either pool"
+    # An existing remote destination is refused by stage, before any
+    # scp; FORCE=1 overwrites it.
+    : > "$STUB/ssh.log"
+    local n; n=$(wc -l < "$STUB/scp.log")
+    expect_die "already exists; FORCE=1" run_cli snapshot copy keep-1 prod-2:keep-1
+    assert_eq "$(wc -l < "$STUB/scp.log")" "$n" "stage refuses before any scp"
+    assert_not_contains "$(cat "$STUB/ssh.log")" 'snapshot\ site\ commit' "and nothing is asked to commit"
+    echo changed > "$P/keep-1.dump"
+    expect_ok env FORCE=1 run_cli snapshot copy keep-1 prod-2:keep-1
+    cmp -s "$P/keep-1.dump" "$R/keep-1.dump" || fail "FORCE=1 must land the new dump"
+    # A forced push of a DB-only source drops the remote stale tar and .meta.
+    echo dump-db-only > "$P/db-only.dump"
+    expect_ok env FORCE=1 run_cli snapshot copy db-only prod-2:keep-1
+    assert_eq "$(cat "$R/keep-1.dump")" "dump-db-only"
+    assert_no_file "$R/keep-1.files.tar.gz" "the stale tar is dropped"
+    assert_no_file "$R/keep-1.meta" "and the stale .meta"
+    assert_contains "$LAST_OK_OUTPUT" "(no .meta: source 'db-only' has none)"
+    assert_eq "$(pool_temps "$P" "$R")" "0" "still no temp in either pool"
+}
+
+test_snapshot_site_copy_verification_and_cleanup() {
+    # The transport's checks and its cleanup: a byte flipped in flight
+    # fails the hash check on a pull and on a push, with nothing landed
+    # and no temp anywhere; a failed scp aborts the remote stage; a
+    # site that is not the one named, cannot be reached, or predates
+    # the verbs is refused by name before any transfer.
+    site_copy_fixture
+    local R="$H/sites/prod-2/snapshots" P="$H/state/snapshots"
+    mkdir -p "$P"
+    site_triple "$R" keep-1
+    site_triple "$P" local-1
+    # A flipped byte on a pull: the size holds, the sha256 does not.
+    touch "$STUB/scp-flip"
+    expect_die "failed verification after transfer" run_cli snapshot copy prod-2:keep-1 flipped-local
+    assert_no_file "$P/flipped-local.dump" "nothing landed locally"
+    assert_eq "$(pool_temps "$P" "$R")" "0" "no temp in either pool"
+    # A flipped byte on a push: the site's commit refuses it.
+    expect_die "failed verification after transfer" run_cli snapshot copy local-1 prod-2:flipped-remote
+    assert_no_file "$R/flipped-remote.dump" "nothing landed on the site"
+    assert_eq "$(pool_temps "$P" "$R")" "0" "no temp in either pool"
+    assert_file "$P/local-1.dump" "the local source stands"
+    rm -f "$STUB/scp-flip"
+    # A failed scp on a push: the staged temps go back by abort.
+    touch "$STUB/scp-fails"
+    : > "$STUB/ssh.log"
+    expect_die "transfer of 'failed-push.dump' to 'prod-2' failed; nothing written" \
+        run_cli snapshot copy local-1 prod-2:failed-push
+    assert_contains "$(cat "$STUB/ssh.log")" 'snapshot\ site\ abort' "the stage was aborted"
+    assert_no_file "$R/failed-push.dump" "nothing landed on the site"
+    assert_eq "$(pool_temps "$P" "$R")" "0" "no remote temp left"
+    rm -f "$STUB/scp-fails"
+    # The remote marker names another site: a stale alias, refused.
+    printf 'prod-3\n' > "$H/sites/prod-2/site"
+    : > "$STUB/scp.log"
+    expect_die "Site 'prod-2' is 'prod-3' (its own marker)" run_cli snapshot copy prod-2:keep-1 x
+    assert_eq "$(cat "$STUB/scp.log" | wc -l)" "0" "nothing transferred"
+    printf 'prod-2\n' > "$H/sites/prod-2/site"
+    # Unreachable: ssh's own message (255), the prod-2 hint only for prod-2.
+    touch "$STUB/ssh-unreachable"
+    expect_die "Cannot reach 'prod-2' via ssh" run_cli snapshot copy prod-2:keep-1 x
+    assert_contains "$LAST_DIE_OUTPUT" "run 'ops/prod-2-aws.sh ssh-allow'" "the prod-2 hint"
+    expect_die "Cannot reach 'site-b' via ssh" run_cli snapshot copy site-b:keep-1 x
+    assert_not_contains "$LAST_DIE_OUTPUT" "ssh-allow" "no hint for any other site"
+    assert_eq "$(cat "$STUB/scp.log" | wc -l)" "0" "nothing transferred"
+    rm -f "$STUB/ssh-unreachable"
+    # No answer at all, and a production clone predating the verbs.
+    export STUB_NO_SSH_EXEC=1
+    expect_die "did not answer the site protocol" run_cli snapshot copy prod-2:keep-1 x
+    unset STUB_NO_SSH_EXEC
+    cat > "$H/repos/production/scripts/data-ui" <<'EOF'
+#!/bin/bash
+echo "Usage: data-ui {command}" >&2
+exit 1
+EOF
+    expect_die "did not answer the site protocol" run_cli snapshot copy prod-2:keep-1 x
+    assert_eq "$(cat "$STUB/scp.log" | wc -l)" "0" "nothing transferred"
+    assert_eq "$(pool_temps "$P" "$R")" "0" "no temp in either pool"
+}
+
+test_snapshot_site_copy_relay_two_remotes() {
+    # Both names on one other site: the in-pool copy, run there (one
+    # identity check, one relayed verb, nothing through this host). Two
+    # other sites: a relay through this host — fetch, verify, deliver,
+    # remove — with the provenance of the source's site.
+    site_copy_fixture
+    make_remote_site "$H/sites/site-b" site-b
+    local R="$H/sites/prod-2/snapshots" B="$H/sites/site-b/snapshots" P="$H/state/snapshots"
+    mkdir -p "$P"
+    echo dump-a > "$R/a.dump"
+    printf 'model=todos\n' > "$R/a.meta"
+    : > "$STUB/ssh.log"; : > "$STUB/scp.log"
+    expect_ok run_cli snapshot copy prod-2:a prod-2:b
+    assert_contains "$LAST_OK_OUTPUT" "Not on 'prod-2'; copying there."
+    cmp -s "$R/a.dump" "$R/b.dump" || fail "the copy there must land the same bytes"
+    assert_eq "$(cat "$R/b.meta")" "$(printf 'model=todos\ncopied-from=a')" "an in-pool copy there: no site key"
+    assert_eq "$(wc -l < "$STUB/ssh.log")" "2" "one identity check and one relayed copy"
+    assert_contains "$(cat "$STUB/ssh.log")" 'snapshot\ copy\ a\ b' "the relayed in-pool copy"
+    assert_eq "$(cat "$STUB/scp.log" | wc -l)" "0" "nothing travels through this host"
+    # Two other sites.
+    : > "$STUB/ssh.log"; : > "$STUB/scp.log"
+    expect_ok run_cli snapshot copy prod-2:a site-b:b
+    cmp -s "$R/a.dump" "$B/b.dump" || fail "the relayed dump must be identical"
+    assert_eq "$(cat "$B/b.meta")" "$(printf 'model=todos\ncopied-from=a\ncopied-from-site=prod-2')" \
+        "the provenance names the site the data came from"
+    assert_no_file "$P/b.dump" "nothing in the local pool"
+    assert_contains "$LAST_OK_OUTPUT" "Copied snapshot 'prod-2:a' → 'site-b:b':"
+    local log
+    log=$(cat "$STUB/ssh.log")
+    assert_contains "$log" 'prod-2\ bash\ -c' "prod-2 is reached"
+    assert_contains "$log" 'site-b\ bash\ -c' "and so is site-b"
+    assert_eq "$(grep -c 'snapshot\\ site\\ id' "$STUB/ssh.log")" "2" "each site's identity is checked"
+    assert_eq "$(grep -c 'snapshot\\ site\\ stat' "$STUB/ssh.log")" "1" "the source is read once"
+    assert_eq "$(grep -c 'snapshot\\ site\\ stage' "$STUB/ssh.log")" "1" "the destination is staged once"
+    # Two files, each fetched from prod-2 and delivered to site-b.
+    assert_eq "$(cat "$STUB/scp.log" | wc -l)" "4" "the dump and the .meta travel through this host, both ways"
+    local scp_log kind
+    scp_log=$(cat "$STUB/scp.log")
+    for kind in dump meta; do
+        assert_contains "$scp_log" "scp prod-2:$R/a.$kind $P/.tmp-" "the $kind is fetched from prod-2 into a temp here"
+    done
+    assert_eq "$(grep -c "^scp $P/\.tmp-.* site-b:" "$STUB/scp.log")" "2" "and each is delivered to site-b from a temp here"
+    assert_eq "$(pool_temps "$P" "$R" "$B")" "0" "no temp anywhere"
 }
 
 # ---------------------------------------------------------------------------
@@ -4645,10 +5034,22 @@ test_site_production_only_boundary() {
         : > "$STUB/kubectl.log"; : > "$STUB/sudo.log"; : > "$STUB/npm.log"
         out=$(run_prod2 $shape 2>&1); st=$?
         (( st != 0 )) || fail "production-only must refuse: ${shape}"
-        assert_contains "$out" "production-only" "refusal message for: ${shape}"
+        assert_contains "$out" "is an evo-x2 verb" "refusal message for: ${shape}"
         assert_not_contains "$out" "Routing to the staging checkout" "no routing for: ${shape}"
         assert_eq "$(cat "$STUB/kubectl.log" "$STUB/sudo.log" "$STUB/npm.log" 2>/dev/null | wc -l)" "0" \
             "no mutation or stub calls for: ${shape}"
+    done
+    # The site rule: a snapshot operand naming evo-x2 dies at the same
+    # boundary with its own message — needled on a phrase only it
+    # carries (the message above already holds both "production-only"
+    # and "evo-x2", and expect_die-style needles are substrings).
+    for shape in "snapshot copy evo-x2:a b" "snapshot copy b evo-x2:a" \
+                 "snapshot list evo-x2:" "snapshot save evo-x2:x prd:backlog"; do
+        : > "$STUB/ssh.log"; : > "$STUB/scp.log"
+        out=$(run_prod2 $shape 2>&1); st=$?
+        (( st != 0 )) || fail "a snapshot operand naming evo-x2 must be refused here: ${shape}"
+        assert_contains "$out" "never with evo-x2" "the site rule's message for: ${shape}"
+        assert_eq "$(cat "$STUB/ssh.log" "$STUB/scp.log" | wc -l)" "0" "no ssh or scp for: ${shape}"
     done
     # profile install-model never routes: it proceeds past the boundary
     # (into its own missing-model error, not the boundary's).
@@ -4684,6 +5085,21 @@ test_site_production_only_boundary_routing_shapes() {
     out=$(run_prod2 snapshot restore nope prd:todos 2>&1); st=$?
     assert_not_contains "$out" "production-only" "prd: restores pass the boundary"
     (( st != 0 )) || fail "prd: restore of a missing snapshot must fail inside the verb"
+    # The site rule keeps other production sites open and the site's
+    # own pool local: neither is the boundary's to refuse — each dies
+    # inside the verb instead — and the remote half answers here.
+    export STUB_NO_SSH_EXEC=1
+    out=$(run_prod2 snapshot copy keep-1 prod-3:keep-1 2>&1); st=$?
+    assert_not_contains "$out" "production-only" "another production site is not refused at the boundary"
+    assert_contains "$out" "did not answer the site protocol" "it dies inside the verb (no such site here)"
+    unset STUB_NO_SSH_EXEC
+    out=$(run_prod2 snapshot copy prod-2:a b 2>&1); st=$?
+    assert_not_contains "$out" "production-only" "the site's own pool passes the boundary"
+    assert_contains "$out" "not found" "and the copy dies inside the verb"
+    (( st != 0 )) || fail "a missing source on the site's own pool must fail"
+    out=$(run_prod2 snapshot site id 2>&1)
+    assert_eq "$out" "$(printf 'data-ui-site: protocol=1\ndata-ui-site: site=prod-2')" \
+        "the remote half answers two tagged lines"
 }
 
 test_forwarder_entry_env_membership() {
@@ -5991,6 +6407,9 @@ source_aws_fns() { # extract testable functions from ops/prod-2-aws.sh
                     /^clone_repo()/,/^}/p; /^model_domain_of()/,/^}/p;
                     /^app_record_names_json()/,/^}/p;
                     /^cmd_site_policy()/,/^}/p;
+                    /^ssh_config_drop_alias()/,/^}/p;
+                    /^ssh_config_trim_trailing_blanks()/,/^}/p;
+                    /^ssh_config_set_alias()/,/^}/p;
                     /^app_address_statement()/,/^ecr_lifecycle_file()/ {
                         /^ecr_lifecycle_file()/!p
                     }' \
@@ -6345,6 +6764,90 @@ test_aws_fn_scalar_runs_script_functions() {
     out=$(fn_scalar probe probe_fn 2>&1); st=$?
     (( st != 0 )) || fail "empty output must die"
     assert_contains "$out" "empty/None" "empty dies"
+}
+
+test_publish_eip_replaces_ssh_stanza() {
+    # publish-eip replaces the ~/.ssh/config stanza instead of
+    # appending one (ssh honors the first stanza that matches, so an
+    # older appended one would leave a new address silently ignored).
+    # Through the three functions, on a fixture file: the stanza
+    # collapses, survives its neighbours, lands once, and a second run
+    # changes nothing.
+    source_aws_fns
+    local cfg="$H/ssh-config" ino after keep
+    local -a lines=("HostName 9.9.9.9" "User macnod" "IdentityFile /keys/prod-2")
+    local stanza
+    stanza=$(printf 'Host prod-2\n    HostName 9.9.9.9\n    User macnod\n    IdentityFile /keys/prod-2')
+    # Three identical stanzas (what appending left behind) collapse
+    # into one carrying the new address; mode 600 and the inode
+    # survive, and a second run is byte-identical.
+    cat > "$cfg" <<'EOF'
+Host github-work
+    HostName work.example.com
+
+Host prod-2
+    HostName 1.1.1.1
+    User macnod
+    IdentityFile /keys/prod-2
+
+Host prod-2
+    HostName 1.1.1.1
+    User macnod
+    IdentityFile /keys/prod-2
+
+Host prod-2
+    HostName 1.1.1.1
+    User macnod
+    IdentityFile /keys/prod-2
+EOF
+    chmod 600 "$cfg"
+    ino=$(stat -c %i "$cfg")
+    ssh_config_set_alias "$cfg" prod-2 "${lines[@]}"
+    assert_eq "$(cat "$cfg")" \
+        "$(printf 'Host github-work\n    HostName work.example.com\n\n%s' "$stanza")" \
+        "three stanzas collapse into one carrying the new address"
+    assert_eq "$(stat -c %a "$cfg")" "600" "mode 600 survives"
+    assert_eq "$(stat -c %i "$cfg")" "$ino" "the inode survives (the same-inode rewrite)"
+    cp "$cfg" "$H/ssh-config.first"
+    ssh_config_set_alias "$cfg" prod-2 "${lines[@]}"
+    cmp -s "$cfg" "$H/ssh-config.first" || fail "a second run must be byte-identical"
+    # Only the alias's own stanza goes: patterns that merely contain
+    # it, a Match block, and every other stanza survive byte-identical.
+    cat > "$cfg" <<'EOF'
+Host *.prod-2
+    HostName wildcard-before
+
+Match host backup
+    HostName match-block
+
+host prod-2 backup
+    HostName old
+    User olduser
+
+Host prod-2*
+    ForwardAgent yes
+EOF
+    ssh_config_set_alias "$cfg" prod-2 "${lines[@]}"
+    after=$(cat "$cfg")
+    for keep in "Host *.prod-2
+    HostName wildcard-before" "Match host backup
+    HostName match-block" "Host prod-2*
+    ForwardAgent yes"; do
+        assert_contains "$after" "$keep" "a neighbouring stanza survives byte-identically"
+    done
+    assert_not_contains "$after" "olduser" "the lowercase two-pattern alias stanza is dropped"
+    assert_eq "$(grep -c '^Host prod-2$' "$cfg")" "1" "exactly one alias stanza stands"
+    # A missing file is created, mode 600, holding just the stanza.
+    rm -f "$H/missing-config"
+    ssh_config_set_alias "$H/missing-config" prod-2 "${lines[@]}"
+    assert_eq "$(cat "$H/missing-config")" "$stanza" "a new file holds just the stanza"
+    assert_eq "$(stat -c %a "$H/missing-config")" "600" "created mode 600"
+    # A stanza at the top ends up after the others with one blank
+    # separator, and several trailing blank lines become one.
+    printf 'Host prod-2\n    HostName OLD\n\nHost other\n    HostName o\n\n\n\n' > "$cfg"
+    ssh_config_set_alias "$cfg" prod-2 "${lines[@]}"
+    assert_eq "$(cat "$cfg")" "$(printf 'Host other\n    HostName o\n\n%s' "$stanza")" \
+        "the fresh stanza follows the others, one blank line between"
 }
 
 source_host_fns() { # extract testable functions from ops/prod-2-host.sh
@@ -7025,6 +7528,12 @@ main() {
     t routing_preserved_and_local_defaults
     t routing_inner_arms_enter_staging_first
     t snapshot_copy_triple_and_retarget
+    t snapshot_site_grammar_and_local_prefix
+    t snapshot_site_list_and_save_relay
+    t snapshot_site_copy_pull
+    t snapshot_site_copy_push
+    t snapshot_site_copy_verification_and_cleanup
+    t snapshot_site_copy_relay_two_remotes
     t routing_named_repl_db_psql_run_no_npm
     t routing_active_profile_repl_refusal_mutates_nothing
     t routing_wrong_hosts_fail_before_mutation
@@ -7158,6 +7667,7 @@ main() {
     t aws_site_policy_covers_each_lineage
     t aws_site_policy_verb_reapplies
     t aws_fn_scalar_runs_script_functions
+    t publish_eip_replaces_ssh_stanza
     t host_ros_replay_is_clean
     t host_quicklisp_pin_mirrors_dockerfile
     t ci_quicklisp_pin_mirrors_dockerfile

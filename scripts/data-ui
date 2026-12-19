@@ -427,11 +427,11 @@ swank list
     matching <production-site>). Units are started, not enabled, and are the
     only state.
 
-snapshot save <name> <src-address>
+snapshot save [<site>:]<name> <src-address>
          restore <name> <dst-address>
          sweep-orphans <dst-address>
-         list
-         copy <src-name> <dst-name> [<model>]
+         list [<site>:]
+         copy [<site>:]<src-name> [<site>:]<dst-name> [<model>]
          drop <name>
          migrate
     Save or restore a snapshot between explicit environments. Every
@@ -481,6 +481,20 @@ snapshot save <name> <src-address>
     prd:todos-hannah.
     migrate is a one-time maintenance verb (idempotent): renames
     legacy profile-keyed slots to stg-<p>-* and stubs their .meta.
+    A <site>: prefix on a snapshot NAME (list, save, copy) names
+    that site's pool — the site is its ssh Host alias, and its
+    marker's name — and no prefix means this site's pool: copy
+    prod-2:keep-1 keep-1 pulls, copy keep-1 prod-2:keep-1 pushes,
+    and list prod-2: lists a site's whole pool. The site's own
+    marker is read back over ssh before anything moves, so a stale
+    alias cannot copy to the wrong site. Across sites a copy is scp
+    plus a size and sha256 check per file, staged to temp names and
+    moved onto the slot names only when every file verified. A
+    production-only site exchanges pools only with other
+    production-only sites, never with evo-x2. restore and drop stay
+    site-local (their name takes no prefix), and 'snapshot site
+    <op>' is internal: the remote half of a cross-site verb, never
+    typed.
     FORCE=1 skips confirmations, lets 'copy' overwrite an existing
     destination, and is the only escape for
     'save' + unreachable dev: /api/info; it never overrides a
@@ -1189,6 +1203,110 @@ function valid_snapshot_name {
     local name="$1"
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] \
         || die "Invalid snapshot name '${name}' (must match ^[A-Za-z0-9][A-Za-z0-9_-]*$)"
+}
+
+#
+# Site prefixes (the cross-site snapshot verbs)
+#
+# <site>: before a snapshot NAME names another site's pool — `prod-2:`
+# is prod-2's, no prefix is this site's. It never qualifies an address
+# (dev: / stg: / itm: / prd: keep their grammar in
+# resolve_snapshot_address), and a site name can hold no colon, so the
+# in-pool `copy <src-name> <dst-name>` and a transfer cannot be
+# confused. The site name IS the ssh Host alias (deploys already
+# depend on it: DEPLOY_HOST=prod-2 is run literally as `ssh prod-2`)
+# and the marker's grammar: there is no map of sites.
+#
+
+function snapshot_valid_site {
+    # The text before the colon of TOKEN (a site-prefixed operand): the
+    # marker's grammar, which is also the site's ssh Host alias. The
+    # four address qualifiers are not site names — `stg:todos` in a
+    # name slot stays the typo it always was, refused here and locally
+    # (the script's fail-fast rule), never run as `ssh stg`.
+    local token="$1" site="${1%%:*}"
+    case "$site" in
+        dev|stg|itm|prd)
+            die "'${site}:' is an address qualifier, not a site: snapshot names never carry an address. A site prefix is the site's name (e.g. prod-2:); no prefix means this site's pool."
+            ;;
+    esac
+    [[ "$site" =~ ^[a-z][a-z0-9-]*$ ]] \
+        || die "Invalid site '${site}' in '${token}': must match ^[a-z][a-z0-9-]*\$ (the site's marker and its ssh Host alias, e.g. prod-2)."
+}
+
+function parse_snapshot_operand {
+    # parse_snapshot_operand TOKEN — a snapshot operand of list, save
+    # and copy: <name>, or <site>:<name>. Sets two globals (the
+    # script's convention, like ADDRESS_MODEL): OP_SITE, empty when
+    # unprefixed, and OP_NAME, always the bare name. With
+    # OPERAND_ALLOW_EMPTY_NAME=1 (list alone: `list prod-2:`) an empty
+    # name after a site is legal. Dies on every other malformed shape
+    # before ssh, temp files or the pool.
+    local token="$1" site name
+    OP_SITE=""
+    OP_NAME="$token"
+    if [[ "$token" != *:* ]]; then
+        valid_snapshot_name "$token"
+        return 0
+    fi
+    [[ "$token" != *:*:* ]] \
+        || die "Invalid snapshot '${token}': extra colon. A site prefix is <site>:<name>, one colon."
+    site="${token%%:*}"
+    name="${token#*:}"
+    [[ -n "$site" ]] \
+        || die "Invalid snapshot '${token}': empty site before the colon."
+    [[ -n "$name" || -n "${OPERAND_ALLOW_EMPTY_NAME:-}" ]] \
+        || die "Invalid snapshot '${site}:': empty snapshot name."
+    snapshot_valid_site "$token"
+    if [[ -n "$name" ]]; then
+        valid_snapshot_name "$name"
+    fi
+    OP_SITE="$site"
+    OP_NAME="$name"
+}
+
+function snapshot_site_is_local {
+    # True for an unprefixed operand or one naming this site itself
+    # (the marker's name, the hostname when unstamped): both are this
+    # site's pool, reached with no ssh.
+    local site="$1"
+    [[ -z "$site" || "$site" == "$(local_site)" ]]
+}
+
+function snapshot_argv_names_site {
+    # snapshot_argv_names_site SITE ARGS... — true when any argument
+    # carries a SITE: prefix. The production-only boundary reads it on
+    # the verb's arguments (the script's $3 onward).
+    local site="$1" a
+    shift
+    for a in "$@"; do
+        if [[ "$a" == "$site:"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+function snapshot_valid_kind {
+    # True when KIND is one of a snapshot's three files.
+    local kind="$1"
+    case "$kind" in
+        dump|files.tar.gz|meta) return 0 ;;
+    esac
+    return 1
+}
+
+function snapshot_kind_path {
+    # snapshot_kind_path NAME KIND — the pool path of one file of a
+    # snapshot, for dump, files.tar.gz or meta. The one place the
+    # kinds' file names live; false for any other kind.
+    local name="$1" kind="$2"
+    case "$kind" in
+        dump) echo "${SNAPSHOT_DIR}/${name}.dump" ;;
+        files.tar.gz) snapshot_files_path "$name" ;;
+        meta) meta_path "$name" ;;
+        *) return 1 ;;
+    esac
 }
 
 function resolve_snapshot_address {
@@ -3033,7 +3151,10 @@ function remote_forward_env_string {
     # exports) stay local, so the remote site's own defaults win on
     # its side. Emitted as shell-quoted VAR=... words for the remote
     # bash; the whole remote script travels as ONE argument that
-    # survives exactly one reparse.
+    # survives exactly one reparse. Optional arguments name variables
+    # to leave out: only the cross-site snapshot relay passes any
+    # (DEPLOY_HOST STAGING_HOST, in site_ssh); called with none, the
+    # output is what it always was.
     local -a fwd=()
     local v
     for v in DRY_RUN FORCE REBUILD MOVE \
@@ -3046,6 +3167,7 @@ function remote_forward_env_string {
              STAGING_HEALTH_TIMEOUT; do
         [[ -n "${!v:-}" ]] || continue
         [[ "${DATA_UI_ENTRY_ENV:-}" == *" $v "* ]] || continue
+        [[ " $* " == *" $v "* ]] && continue
         fwd+=("$v=$(printf '%q' "${!v}")")
     done
     local IFS=' '
@@ -5922,6 +6044,551 @@ function snapshot_drop {
     echo "Deleted snapshot '${name}'"
 }
 
+#
+# Cross-site snapshot verbs: the site protocol
+#
+# The invoking side (site_ssh, snapshot_site_check, snapshot_copy_cross)
+# runs `snapshot site <op>` on a site's own production clone and reads
+# machine answers back. Every protocol line begins SITE_TAG and the
+# invoking side reads tagged lines only, so a chatty login profile
+# cannot break the parse. SITE_PROTOCOL is the number `snapshot site
+# id` answers with: a site on another number is refused by name, never
+# parsed.
+SITE_PROTOCOL=1
+SITE_TAG='data-ui-site: '
+
+# Per-kind answers of the site protocol, keyed by kind (dump,
+# files.tar.gz, meta): a key's presence is the file's presence.
+declare -A SITE_BYTES=() SITE_SHA=() SITE_TMP=()
+SITE_POOL=""
+
+# What snapshot_copy_cleanup removes on exit — the EXIT trap of a
+# cross-site copy: the local temps this run made (the source's three as
+# fetched, the destination's .meta as built), each empty until it
+# exists; and, once a remote `stage` succeeded, the site and the temp
+# names it handed back, which `abort` sends back.
+COPY_DUMP_TMP=""; COPY_FILES_TMP=""; COPY_SMETA_TMP=""; COPY_META_TMP=""
+COPY_STAGED_SITE=""; COPY_STAGED_TMPS=()
+
+function site_emit {
+    # site_emit WORDS... — one protocol line.
+    printf '%s%s\n' "$SITE_TAG" "$*"
+}
+
+function site_ssh {
+    # site_ssh SITE ARGS... — one verb argv on SITE, through the
+    # forwarder's launcher: the site's own production clone's
+    # scripts/data-ui, else its bootstrap clone's
+    # (remote_launcher_script — the deploy forwarder's rule). Built as
+    # remote_deploy builds its command, the MODEL_FILE cleanup left
+    # out. The environment crosses as it does for a deploy
+    # (remote_forward_env_string: an allowlisted variable only when the
+    # operator set it, so FORCE=1 reaches a remote stage when it was
+    # typed), minus the two host pins: DEPLOY_HOST and STAGING_HOST
+    # name the INVOKING machine, and a relayed verb runs on the site
+    # that owns the pool, where the site's own value must win (a
+    # relayed `save <site>:<name> prd:<instance>` would otherwise die
+    # in require_haproxy_host).
+    #
+    # SITE is shifted off first: the launcher must receive the verb
+    # argv alone — left in, the remote command is `prod-2 snapshot
+    # site id` and the site's script reads prod-2 as its action.
+    # `export` and the `;` are both load-bearing (remote_deploy's
+    # comment): the launcher text begins with `set -e` and runs the
+    # site's script as a child, so bare assignments would reach neither.
+    #
+    # ssh never prompts (BatchMode; a first-ever connection learns the
+    # host key, a changed key still refuses — swank_resolve_site's
+    # options). No -t: these verbs have no sudo and no confirmation,
+    # and the helper answers must keep stdout and stderr apart. Returns
+    # ssh's status; stdout and stderr are the caller's.
+    local site="$1"
+    shift
+    local env_str script
+    env_str=$(remote_forward_env_string DEPLOY_HOST STAGING_HOST)
+    script="${env_str:+export ${env_str}; }$(remote_launcher_script "$@")"
+    checkout_run_without_locks ssh -o BatchMode=yes -o ConnectTimeout=10 \
+        -o StrictHostKeyChecking=accept-new "$site" "bash -c $(printf '%q' "$script")"
+}
+
+function site_scp {
+    # site_scp FROM TO — one file over scp, never prompting (the
+    # options site_ssh runs ssh with). Returns scp's status.
+    scp -o BatchMode=yes -o ConnectTimeout=10 \
+        -o StrictHostKeyChecking=accept-new "$1" "$2"
+}
+
+function snapshot_site_check {
+    # snapshot_site_check SITE — the first ssh of every cross-site
+    # operation: `snapshot site id` there, the answer read back. The
+    # remote prints its own local_site (its marker; its hostname when
+    # unstamped — the one definition of a site's name the script has),
+    # and it must equal the typed name: a stale alias can never copy
+    # to the wrong site. A site that predates the verbs fails here
+    # with the cause named, not a usage dump.
+    local site="$1" out rc protocol="" got="" line rest extra
+    out=$(site_ssh "$site" snapshot site id)
+    rc=$?
+    if (( rc == 255 )); then
+        extra=""
+        if [[ "$site" == "prod-2" ]]; then
+            extra=" (prod-2 ssh is home-/32-gated; run 'ops/prod-2-aws.sh ssh-allow' if your IP changed)"
+        fi
+        die "Cannot reach '${site}' via ssh.${extra}"
+    fi
+    while IFS= read -r line; do
+        if [[ "$line" != "$SITE_TAG"* ]]; then
+            continue
+        fi
+        rest="${line#"$SITE_TAG"}"
+        case "$rest" in
+            protocol=*) protocol="${rest#protocol=}" ;;
+            site=*) got="${rest#site=}" ;;
+        esac
+    done <<< "$out"
+    if [[ -z "$protocol" ]]; then
+        die "Site '${site}' did not answer the site protocol (exit ${rc}): unreachable, or its production clone predates the cross-site snapshot verbs — it would have printed its own usage above. Update that site (its next deploy does) and retry."
+    fi
+    if [[ "$protocol" != "$SITE_PROTOCOL" ]]; then
+        die "Site protocol mismatch: '${site}' speaks protocol ${protocol}, this script speaks ${SITE_PROTOCOL}."
+    fi
+    if [[ "$got" != "$site" ]]; then
+        die "Site '${site}' is '${got}' (its own marker): refusing — a stale alias must not copy to the wrong site."
+    fi
+}
+
+function snapshot_site_path_ok {
+    # snapshot_site_path_ok SITE PATH — true when a path the site
+    # answered with (its pool, a temp name) is one this verb can send
+    # through scp: absolute, letters digits . _ - / only. Anything
+    # else is not parsed and not guessed at.
+    local site="$1" path="$2"
+    if [[ ! "$path" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+        die "the snapshot pool on '${site}' is '${path}', which this verb cannot send through scp (letters, digits, . _ - / only)."
+    fi
+}
+
+function snapshot_site_read_stat {
+    # snapshot_site_read_stat SITE — a `snapshot site stat` answer
+    # (stdin) into SITE_POOL and, per present file, SITE_BYTES and
+    # SITE_SHA. Tagged lines only; every path checked.
+    local site="$1" line rest kind bytes sha
+    SITE_POOL=""
+    SITE_BYTES=()
+    SITE_SHA=()
+    while IFS= read -r line; do
+        if [[ "$line" != "$SITE_TAG"* ]]; then
+            continue
+        fi
+        rest="${line#"$SITE_TAG"}"
+        case "$rest" in
+            pool=*)
+                SITE_POOL="${rest#pool=}"
+                snapshot_site_path_ok "$site" "$SITE_POOL"
+                ;;
+            file\ *)
+                read -r _ kind bytes sha <<< "$rest"
+                if ! snapshot_valid_kind "$kind" \
+                    || [[ ! "$bytes" =~ ^[0-9]+$ || ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+                    die "Site '${site}' answered the site protocol oddly ('${rest}'); refusing."
+                fi
+                SITE_BYTES[$kind]="$bytes"
+                SITE_SHA[$kind]="$sha"
+                ;;
+        esac
+    done
+    if [[ -z "$SITE_POOL" || -z "${SITE_SHA[dump]:-}" ]]; then
+        die "Site '${site}' answered the site protocol without describing its pool; refusing."
+    fi
+}
+
+function snapshot_site_read_stage {
+    # snapshot_site_read_stage SITE — a `snapshot site stage` answer
+    # (stdin) into SITE_POOL and, per staged kind, SITE_TMP. Tagged
+    # lines only; every path checked.
+    local site="$1" line rest kind path
+    SITE_POOL=""
+    SITE_TMP=()
+    while IFS= read -r line; do
+        if [[ "$line" != "$SITE_TAG"* ]]; then
+            continue
+        fi
+        rest="${line#"$SITE_TAG"}"
+        case "$rest" in
+            pool=*)
+                SITE_POOL="${rest#pool=}"
+                snapshot_site_path_ok "$site" "$SITE_POOL"
+                ;;
+            tmp\ *)
+                read -r _ kind path <<< "$rest"
+                if ! snapshot_valid_kind "$kind"; then
+                    die "Site '${site}' answered the site protocol oddly ('${rest}'); refusing."
+                fi
+                snapshot_site_path_ok "$site" "$path"
+                SITE_TMP[$kind]="$path"
+                ;;
+        esac
+    done
+    if [[ -z "$SITE_POOL" ]]; then
+        die "Site '${site}' answered the site protocol without naming its pool; refusing."
+    fi
+}
+
+function snapshot_file_digest {
+    # snapshot_file_digest PATH — "<bytes> <sha256>" of one pool file,
+    # the pair every transfer verifies on both sides (the forwarder's
+    # MODEL_FILE pattern). A regular file that is not a symlink, else
+    # dies. Read it through snapshot_read_digest: a die inside a
+    # command substitution ends only the substitution.
+    local path="$1"
+    if [[ ! -f "$path" || -L "$path" ]]; then
+        die "'${path}' is not a regular file."
+    fi
+    echo "$(stat -c %s "$path") $(sha256sum "$path" | cut -d' ' -f1)"
+}
+
+function snapshot_read_digest {
+    # snapshot_read_digest PATH — snapshot_file_digest's pair into two
+    # globals, DIGEST_BYTES and DIGEST_SHA. The helper's status: its
+    # die printed from the substitution, and the caller exits on the
+    # status so its EXIT trap still runs.
+    local digest
+    digest=$(snapshot_file_digest "$1") || return $?
+    read -r DIGEST_BYTES DIGEST_SHA <<< "$digest"
+}
+
+function snapshot_site_require_pool {
+    # The remote half's pool check: this site's pool must exist. The
+    # arm never creates it (mkdir belongs to save, and to a copy whose
+    # destination is local).
+    if [[ ! -d "$SNAPSHOT_DIR" ]]; then
+        die "no snapshot pool at ${SNAPSHOT_DIR} on this site."
+    fi
+}
+
+function snapshot_site_arm {
+    # snapshot_site_arm OP ARGS... — the remote half of the cross-site
+    # snapshot verbs, the other end of site_ssh: machine-read through
+    # tagged lines. Internal — never typed; the invoking side is the
+    # only caller. Nothing in this arm writes to stdout but site_emit
+    # (an answer is parsed whole), errors go to stderr with exit 1,
+    # and every path and check comes from the pool's own helpers — the
+    # arm hardcodes none. The ops pass the production-only boundary by
+    # design: on a production-only site they are that site's own pool
+    # work (an evo-x2 operand dies on the invoking side, before ssh).
+    #
+    #   id                   protocol=<n>, site=<this site's name>
+    #   stat NAME            pool=<dir>, then file <kind> <bytes>
+    #                        <sha256> per present file, dump first
+    #   stage NAME KIND...   pool=<dir>, then tmp <kind> <path>: one
+    #                        mode-600 temp per kind in this pool, after
+    #                        the destination checks
+    #   commit NAME SPEC...  verify every staged file (SPEC is
+    #                        <kind>:<tmp-basename>:<bytes>:<sha256>),
+    #                        then move the triple onto its slot names
+    #   abort TMP-NAME...    remove those temps; never a slot name
+    local op="${1:-}"
+    shift || true
+    local usage="snapshot site: id|stat|stage|commit|abort (internal — the remote half of a cross-site snapshot verb)."
+    local name kind base path bytes sha spec i seen got verdict digest
+    local -a site_kinds=(dump files.tar.gz meta)
+    local -a kinds=() tmps=() want_bytes=() want_sha=()
+    local has_dump=0 dump_tmp="" files_tmp="" meta_tmp=""
+    case "$op" in
+        id)
+            if (( $# != 0 )); then
+                die "$usage"
+            fi
+            site_emit "protocol=${SITE_PROTOCOL}"
+            site_emit "site=$(local_site)"
+            ;;
+        stat)
+            if (( $# != 1 )); then
+                die "$usage"
+            fi
+            name="$1"
+            valid_snapshot_name "$name"
+            snapshot_site_require_pool
+            # The dump is required; a sidecar is reported when present.
+            # Present means a regular file that is not a symlink, for
+            # every kind.
+            path="$(snapshot_kind_path "$name" dump)"
+            if [[ ! -e "$path" && ! -L "$path" ]]; then
+                die "snapshot '${name}' not found at ${path}."
+            fi
+            if [[ ! -f "$path" || -L "$path" ]]; then
+                die "'${path}' is not a regular file."
+            fi
+            site_emit "pool=${SNAPSHOT_DIR}"
+            for kind in "${site_kinds[@]}"; do
+                path="$(snapshot_kind_path "$name" "$kind")"
+                if [[ "$kind" != dump && ! -e "$path" && ! -L "$path" ]]; then
+                    continue
+                fi
+                if [[ ! -f "$path" || -L "$path" ]]; then
+                    die "'${path}' is not a regular file."
+                fi
+                digest=$(snapshot_file_digest "$path") || exit "$?"
+                site_emit "file ${kind} ${digest}"
+            done
+            ;;
+        stage)
+            if (( $# < 2 )); then
+                die "$usage"
+            fi
+            name="$1"
+            shift
+            valid_snapshot_name "$name"
+            snapshot_site_require_pool
+            # Each KIND one of the three, none twice, and a dump.
+            for kind in "$@"; do
+                if ! snapshot_valid_kind "$kind"; then
+                    die "snapshot site stage: '${kind}' is not a snapshot file kind."
+                fi
+                for seen in "${kinds[@]}"; do
+                    if [[ "$seen" == "$kind" ]]; then
+                        die "snapshot site stage: '${kind}' named twice."
+                    fi
+                done
+                kinds+=("$kind")
+            done
+            for kind in "${kinds[@]}"; do
+                if [[ "$kind" == dump ]]; then
+                    has_dump=1
+                fi
+            done
+            if (( ! has_dump )); then
+                die "snapshot site stage: a dump is required."
+            fi
+            # The destination check, in the in-pool copy's words.
+            if [[ -z "${FORCE:-}" ]]; then
+                for kind in "${site_kinds[@]}"; do
+                    path="$(snapshot_kind_path "$name" "$kind")"
+                    if [[ -e "$path" || -L "$path" ]]; then
+                        die "snapshot '${name}' already exists; FORCE=1 overwrites it."
+                    fi
+                done
+            fi
+            # One temp per kind; a later one that fails removes the
+            # earlier ones, so a refused stage leaves nothing.
+            for kind in "${kinds[@]}"; do
+                path=$(mktemp "${SNAPSHOT_DIR}/.tmp-XXXXXX") || path=""
+                if [[ -z "$path" ]]; then
+                    if (( ${#tmps[@]} )); then
+                        rm -f "${tmps[@]}"
+                    fi
+                    die "cannot create a temp file in ${SNAPSHOT_DIR}."
+                fi
+                tmps+=("$path")
+            done
+            site_emit "pool=${SNAPSHOT_DIR}"
+            for i in "${!kinds[@]}"; do
+                site_emit "tmp ${kinds[$i]} ${tmps[$i]}"
+            done
+            ;;
+        commit)
+            if (( $# < 2 )); then
+                die "$usage"
+            fi
+            name="$1"
+            shift
+            valid_snapshot_name "$name"
+            snapshot_site_require_pool
+            for spec in "$@"; do
+                IFS=: read -r kind base bytes sha <<< "$spec"
+                if ! snapshot_valid_kind "$kind"; then
+                    die "snapshot site commit: '${spec}' does not name a snapshot file kind."
+                fi
+                if [[ ! "$base" =~ ^\.tmp-[A-Za-z0-9]{6}$ ]]; then
+                    die "snapshot site commit: '${base}' is not a pool temp name."
+                fi
+                if [[ ! "$bytes" =~ ^[0-9]+$ || ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+                    die "snapshot site commit: malformed spec '${spec}'."
+                fi
+                for seen in "${kinds[@]}"; do
+                    if [[ "$seen" == "$kind" ]]; then
+                        die "snapshot site commit: '${kind}' named twice."
+                    fi
+                done
+                kinds+=("$kind")
+                tmps+=("${SNAPSHOT_DIR}/${base}")
+                want_bytes+=("$bytes")
+                want_sha+=("$sha")
+            done
+            for i in "${!kinds[@]}"; do
+                case "${kinds[$i]}" in
+                    dump) dump_tmp="${tmps[$i]}"; has_dump=1 ;;
+                    files.tar.gz) files_tmp="${tmps[$i]}" ;;
+                    meta) meta_tmp="${tmps[$i]}" ;;
+                esac
+            done
+            if (( ! has_dump )); then
+                die "snapshot site commit: a dump is required."
+            fi
+            # Again: a destination created since `stage` is still
+            # refused, and the staged temps go with the refusal.
+            if [[ -z "${FORCE:-}" ]]; then
+                for kind in "${site_kinds[@]}"; do
+                    path="$(snapshot_kind_path "$name" "$kind")"
+                    if [[ -e "$path" || -L "$path" ]]; then
+                        rm -f "${tmps[@]}"
+                        die "snapshot '${name}' already exists; FORCE=1 overwrites it."
+                    fi
+                done
+            fi
+            # Every staged file verified — size, then sha256 — before
+            # anything moves; one failure removes them all.
+            verdict=""
+            for i in "${!tmps[@]}"; do
+                path="${tmps[$i]}"
+                if [[ ! -f "$path" || -L "$path" ]]; then
+                    verdict="${kinds[$i]} of snapshot '${name}' failed verification after transfer ('${path}' is not a regular file); nothing written."
+                    break
+                fi
+                got=$(stat -c %s "$path")
+                if [[ "$got" != "${want_bytes[$i]}" ]]; then
+                    verdict="${kinds[$i]} of snapshot '${name}' failed verification after transfer (size wanted ${want_bytes[$i]}, got ${got}); nothing written."
+                    break
+                fi
+                got=$(sha256sum "$path" | cut -d' ' -f1)
+                if [[ "$got" != "${want_sha[$i]}" ]]; then
+                    verdict="${kinds[$i]} of snapshot '${name}' failed verification after transfer (sha256 mismatch); nothing written."
+                    break
+                fi
+            done
+            if [[ -n "$verdict" ]]; then
+                rm -f "${tmps[@]}"
+                die "$verdict"
+            fi
+            # scp into an existing temp may reset its mode, and dumps
+            # carry password hashes: pool files are 600.
+            chmod 600 "${tmps[@]}"
+            snapshot_commit_triple "$name" "$dump_tmp" "$files_tmp" "$meta_tmp"
+            exit 0
+            ;;
+        abort)
+            if (( $# < 1 )); then
+                die "$usage"
+            fi
+            # Only pool temp names, never a slot name; every name is
+            # checked before any is removed, and a temp already gone is
+            # fine.
+            for base in "$@"; do
+                if [[ ! "$base" =~ ^\.tmp-[A-Za-z0-9]{6}$ ]]; then
+                    die "snapshot site abort: '${base}' is not a pool temp name."
+                fi
+            done
+            for base in "$@"; do
+                rm -f "${SNAPSHOT_DIR}/${base}"
+            done
+            exit 0
+            ;;
+        *)
+            die "$usage"
+            ;;
+    esac
+}
+
+function snapshot_write_copy_meta {
+    # snapshot_write_copy_meta OUT SRC-META-PATH SRC MODEL FROM-SITE —
+    # the .meta of a copy, written to a staged path: every source key
+    # rides along (parsed, never sourced — meta_read's rule), the hop
+    # keys are replaced never stacked, model= is replaced when a
+    # retarget MODEL is given, copied-from=<src> records the hop, and
+    # copied-from-site=<from-site> is written only when the source pool
+    # is on another site (an empty FROM-SITE is the in-pool copy, whose
+    # .meta is byte-for-byte what it always was). A source without a
+    # .meta and no MODEL writes nothing here: the caller stages no
+    # meta. Returns the write's status.
+    #
+    # if-forms and a status check, never an `[[ ]] &&` chain: the
+    # script has no set -e, and a chain left false would read as a
+    # failed write.
+    local out="$1" src_meta="$2" src="$3" model="$4" from_site="$5"
+    local old_model=""
+    local -a strip=(-e '/^copied-from=/d' -e '/^copied-from-site=/d'
+                    -e '/^copied-model-from=/d')
+    if [[ -n "$model" ]]; then
+        strip+=(-e '/^model=/d')
+    fi
+    if ! {
+        if [[ -f "$src_meta" ]]; then
+            sed "${strip[@]}" "$src_meta"
+            old_model="$(sed -n 's/^model=//p' "$src_meta" | tail -n1)"
+        fi
+        if [[ -n "$model" ]]; then
+            echo "model=${model}"
+        fi
+        echo "copied-from=${src}"
+        if [[ -n "$from_site" ]]; then
+            echo "copied-from-site=${from_site}"
+        fi
+        if [[ -n "$model" && -n "$old_model" && "$model" != "$old_model" ]]; then
+            echo "copied-model-from=${old_model}"
+        fi
+    } > "$out"; then
+        return 1
+    fi
+}
+
+function snapshot_commit_triple {
+    # snapshot_commit_triple DST DUMP-TMP FILES-TMP META-TMP — move a
+    # fully staged triple onto its slot names; an empty FILES-TMP or
+    # META-TMP means that file was not staged, and a destination file
+    # of a kind not staged goes (a forced copy drops a stale files side
+    # or .meta, as it always did). One helper serves the in-pool copy
+    # and both transfer directions. The dump moves LAST: it is the
+    # pool's visibility marker (`snapshot list`, `copy` and `restore`
+    # all key on it), so the slot stays invisible until its sidecars
+    # are in place — the order the backup scripts land theirs in.
+    local dst="$1" dump_tmp="$2" files_tmp="$3" meta_tmp="$4"
+    local dfiles dmeta
+    dfiles="$(snapshot_files_path "$dst")"
+    dmeta="$(meta_path "$dst")"
+    if [[ -z "$files_tmp" ]]; then
+        rm -f "$dfiles"
+    fi
+    if [[ -z "$meta_tmp" ]]; then
+        rm -f "$dmeta"
+    fi
+    if [[ -n "$files_tmp" ]]; then
+        mv "$files_tmp" "$dfiles"
+    fi
+    if [[ -n "$meta_tmp" ]]; then
+        mv "$meta_tmp" "$dmeta"
+    fi
+    mv "$dump_tmp" "${SNAPSHOT_DIR}/${dst}.dump"
+}
+
+function snapshot_copy_cleanup {
+    # EXIT-trap backstop for a cross-site copy: armed when the first
+    # thing that needs removing comes to exist (a remote `stage`, or
+    # the first local temp) and disarmed before the success echo — the
+    # prd_restore_trap pattern. NOT a rollback mechanism: it is the
+    # backstop for signals and for body dies between stage and commit.
+    # The local temps go; and while a remote `stage` stands
+    # uncommitted, its temps go too, by `abort` — best-effort, like
+    # the forwarder's own temp directory: after a network partition
+    # that ssh cannot run, and a stale .tmp-* there waits for a hand
+    # rm (it is invisible to `snapshot list` and immune to the backup
+    # prune). Never dies.
+    local -a leftovers=()
+    local t
+    if [[ -n "${COPY_STAGED_SITE:-}" ]]; then
+        site_ssh "$COPY_STAGED_SITE" snapshot site abort "${COPY_STAGED_TMPS[@]}" >/dev/null 2>&1
+        COPY_STAGED_SITE=""
+        COPY_STAGED_TMPS=()
+    fi
+    for t in "${COPY_DUMP_TMP:-}" "${COPY_FILES_TMP:-}" "${COPY_SMETA_TMP:-}" "${COPY_META_TMP:-}"; do
+        if [[ -n "$t" ]]; then
+            leftovers+=("$t")
+        fi
+    done
+    if (( ${#leftovers[@]} )); then
+        rm -f "${leftovers[@]}"
+    fi
+}
+
 function snapshot_copy {
     # Copies a snapshot triple to a new name in the same pool: <src>
     # <dst> [<model>]. The source is never modified. With <model>, the
@@ -5937,16 +6604,53 @@ function snapshot_copy {
     # moved onto the slot names only when the whole triple staged, as
     # save does. An existing <dst> is refused unless FORCE=1, and a
     # forced copy drops a stale files side the source lacks.
-    local src="$1" dst="$2" model="${3:-}"
+    #
+    # Either name may carry a site prefix (<site>:<name> — another
+    # site's pool; a prefix naming this site, or none, is this site's
+    # pool). Both names in one pool run the copy above, in that pool:
+    # here, or relayed verbatim when that pool is another site's. Any
+    # other pair is a transfer — snapshot_copy_cross: a pull, a push,
+    # or a relay through this host.
+    local src_token="$1" dst_token="$2" model="${3:-}"
+    local src_site="" dst_site="" src dst
     local sdump sfiles smeta ddump dfiles dmeta
-    local dump_tmp meta_tmp files_tmp old_model
-    valid_snapshot_name "$src"
-    valid_snapshot_name "$dst"
+    local dump_tmp meta_tmp files_tmp
+    parse_snapshot_operand "$src_token"
+    src_site="$OP_SITE"
+    src="$OP_NAME"
+    parse_snapshot_operand "$dst_token"
+    dst_site="$OP_SITE"
+    dst="$OP_NAME"
+    if snapshot_site_is_local "$src_site"; then
+        src_site=""
+    fi
+    if snapshot_site_is_local "$dst_site"; then
+        dst_site=""
+    fi
     if [[ -n "$model" ]]; then
         [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] \
             || die "Invalid model name '${model}' (must match ^[A-Za-z0-9][A-Za-z0-9_-]*$)"
     fi
-    [[ "$src" != "$dst" ]] || die "snapshot copy: source and destination are the same name '${src}'."
+    # The same pool and the same name: nothing to copy, whichever way
+    # each was spelled (a local site prefix included).
+    if [[ "$src_site" == "$dst_site" && "$src" == "$dst" ]]; then
+        die "snapshot copy: source and destination are the same name '${src}'."
+    fi
+    if [[ -n "$src_site" || -n "$dst_site" ]]; then
+        if [[ -n "$src_site" && "$src_site" == "$dst_site" ]]; then
+            # Both names in one other site's pool: the in-pool copy,
+            # run there.
+            snapshot_site_check "$src_site"
+            echo "Not on '${src_site}'; copying there."
+            site_ssh "$src_site" snapshot copy "$src" "$dst" ${model:+"$model"} \
+                || die "The copy on '${src_site}' failed."
+        else
+            # One pool here and one on another site (a pull or a
+            # push), or two other sites (a relay through this host).
+            snapshot_copy_cross "$src_site" "$src" "$dst_site" "$dst" "$model"
+        fi
+        return $?
+    fi
     sdump="${SNAPSHOT_DIR}/${src}.dump"
     sfiles="$(snapshot_files_path "$src")"
     smeta="$(meta_path "$src")"
@@ -5973,39 +6677,12 @@ function snapshot_copy {
     fi
     if [[ -f "$smeta" || -n "$model" ]]; then
         meta_tmp=$(mktemp "${SNAPSHOT_DIR}/.tmp-XXXXXX")
-        old_model="$(meta_read "$src" model)"
-        if ! {
-                if [[ -f "$smeta" ]]; then
-                    # Parsed, never sourced; earlier copy keys are
-                    # replaced, not stacked.
-                    grep -v -E '^(copied-from|copied-model-from)=' "$smeta" \
-                        | { if [[ -n "$model" ]]; then grep -v '^model='; else cat; fi; } \
-                        || true
-                fi
-                if [[ -n "$model" ]]; then
-                    echo "model=${model}"
-                fi
-                echo "copied-from=${src}"
-                if [[ -n "$model" && -n "$old_model" \
-                      && "$model" != "$old_model" ]]; then
-                    echo "copied-model-from=${old_model}"
-                fi
-             } > "$meta_tmp"; then
+        if ! snapshot_write_copy_meta "$meta_tmp" "$smeta" "$src" "$model" ""; then
             rm -f "$dump_tmp" "$files_tmp" "$meta_tmp"
             die "could not write .meta; snapshot '${dst}' not written."
         fi
     fi
-    mv "$dump_tmp" "$ddump"
-    if [[ -n "$files_tmp" ]]; then
-        mv "$files_tmp" "$dfiles"
-    else
-        rm -f "$dfiles"
-    fi
-    if [[ -n "$meta_tmp" ]]; then
-        mv "$meta_tmp" "$dmeta"
-    else
-        rm -f "$dmeta"
-    fi
+    snapshot_commit_triple "$dst" "$dump_tmp" "$files_tmp" "$meta_tmp"
     echo "Copied snapshot '${src}' → '${dst}':"
     echo "  ${ddump}"
     if [[ -n "$files_tmp" ]]; then
@@ -6016,6 +6693,261 @@ function snapshot_copy {
     else
         echo "  (no .meta: source '${src}' has none)"
     fi
+}
+
+function snapshot_copy_cross {
+    # snapshot_copy_cross SRC-SITE SRC DST-SITE DST MODEL — a copy
+    # whose two pools are not one: a pull (a remote source), a push (a
+    # remote destination), or a relay through this host (two other
+    # sites — the pull and the push composed: the files are fetched
+    # into this pool's temps, verified, delivered and removed). Either
+    # site is empty for this site's pool; a site named is remote and
+    # checked first. Pure copy: no restore, no fresh save (taking one
+    # is `save`'s job, reachable across sites) — the verb moves an
+    # existing triple and prints the restore line.
+    #
+    # Order: every refusal before any byte moves — each site's
+    # identity, the source's existence and digests, the destination's
+    # existence — then fetch, verify, deliver, commit. Transport is
+    # scp plus a size and sha256 check per file (the forwarder's
+    # MODEL_FILE pattern): a pull is verified here against the source
+    # site's `stat`; a push is verified on the destination by `commit`
+    # against the digests sent with it. A source replaced while it is
+    # read, or a byte flipped in flight, fails the check and aborts
+    # the copy with nothing landed. Temps are the pool's own .tmp-XXXXXX
+    # names on both sides, and snapshot_copy_cleanup (the EXIT trap)
+    # removes them on any exit.
+    #
+    # The dump lands last and only after every file verified. An
+    # existing destination is refused unless FORCE=1 — locally for a
+    # pull, by the remote `stage` for a push, and again by `commit`;
+    # FORCE never overrides a failed verification.
+    local src_site="$1" src="$2" dst_site="$3" dst="$4" model="$5"
+    local kind fname bytes sha from tmp pool out rc
+    local sdump sfiles smeta ddump dfiles dmeta
+    local ldump lfiles="" lsmeta="" src_pool="" src_has_meta=0
+    local from_site landed_model="" has_meta_dst=0
+    local -a site_kinds=(dump files.tar.gz meta)
+    local -a land_kinds=() specs=()
+    local -A src_bytes=() src_sha=()
+    COPY_DUMP_TMP=""; COPY_FILES_TMP=""; COPY_SMETA_TMP=""; COPY_META_TMP=""
+    COPY_STAGED_SITE=""; COPY_STAGED_TMPS=()
+
+    if [[ -n "$src_site" ]]; then
+        snapshot_site_check "$src_site"
+    fi
+    if [[ -n "$dst_site" ]]; then
+        snapshot_site_check "$dst_site"
+    fi
+
+    # --- the source: which files it has, and their bytes and sha256.
+    # A remote source is described by its own site (`stat`); a local
+    # one is digested here, its .meta by path (it is never sent as it
+    # stands: the destination's is built below).
+    if [[ -n "$src_site" ]]; then
+        out=$(site_ssh "$src_site" snapshot site stat "$src"); rc=$?
+        if (( rc != 0 )); then
+            die "Snapshot '${src}' could not be read on '${src_site}' (exit ${rc}); nothing written."
+        fi
+        snapshot_site_read_stat "$src_site" <<< "$out"
+        src_pool="$SITE_POOL"
+        for kind in "${site_kinds[@]}"; do
+            if [[ -n "${SITE_SHA[$kind]:-}" ]]; then
+                src_bytes[$kind]="${SITE_BYTES[$kind]}"
+                src_sha[$kind]="${SITE_SHA[$kind]}"
+            fi
+        done
+        if [[ -n "${src_sha[meta]:-}" ]]; then
+            src_has_meta=1
+        fi
+    else
+        sdump="$(snapshot_kind_path "$src" dump)"
+        sfiles="$(snapshot_files_path "$src")"
+        smeta="$(meta_path "$src")"
+        if [[ ! -f "$sdump" ]]; then
+            die "snapshot '${src}' not found at ${sdump}."
+        fi
+        ldump="$sdump"
+        snapshot_read_digest "$sdump" || exit "$?"
+        src_bytes[dump]="$DIGEST_BYTES"
+        src_sha[dump]="$DIGEST_SHA"
+        if [[ -f "$sfiles" ]]; then
+            lfiles="$sfiles"
+            snapshot_read_digest "$sfiles" || exit "$?"
+            src_bytes[files.tar.gz]="$DIGEST_BYTES"
+            src_sha[files.tar.gz]="$DIGEST_SHA"
+        fi
+        if [[ -f "$smeta" ]]; then
+            lsmeta="$smeta"
+            src_has_meta=1
+        fi
+    fi
+    # What lands: the dump, the files tar when the source has one, and
+    # a .meta when the source has one or a retarget asks for one (a
+    # meta-less source without <model> stays meta-less, as in the pool).
+    land_kinds+=(dump)
+    if [[ -n "${src_sha[files.tar.gz]:-}" ]]; then
+        land_kinds+=(files.tar.gz)
+    fi
+    if (( src_has_meta )) || [[ -n "$model" ]]; then
+        land_kinds+=(meta)
+    fi
+
+    # --- the destination.
+    ddump="$(snapshot_kind_path "$dst" dump)"
+    dfiles="$(snapshot_files_path "$dst")"
+    dmeta="$(meta_path "$dst")"
+    if [[ -n "$dst_site" ]]; then
+        # The site checks the slot itself and hands back temp names in
+        # its own pool; from here to a successful `commit`, any exit
+        # sends them back by `abort`.
+        out=$(site_ssh "$dst_site" snapshot site stage "$dst" "${land_kinds[@]}"); rc=$?
+        if (( rc != 0 )); then
+            die "Snapshot '${dst}' could not be staged on '${dst_site}' (exit ${rc}); nothing written."
+        fi
+        # From here to a successful `commit`, any exit sends the staged
+        # temps back by `abort` (snapshot_copy_cleanup).
+        COPY_STAGED_SITE="$dst_site"
+        trap snapshot_copy_cleanup EXIT
+        snapshot_site_read_stage "$dst_site" <<< "$out"
+        for kind in "${land_kinds[@]}"; do
+            if [[ -z "${SITE_TMP[$kind]:-}" ]]; then
+                # Never guessed at: a missing temp would send scp to a
+                # bare `site:` — the home directory.
+                die "Site '${dst_site}' staged no temp for the ${kind} of snapshot '${dst}'; nothing written."
+            fi
+            fname="$(basename "${SITE_TMP[$kind]}")"
+            COPY_STAGED_TMPS+=("$fname")
+        done
+    else
+        mkdir -p "$SNAPSHOT_DIR"
+        if [[ -e "$ddump" || -e "$dfiles" || -e "$dmeta" ]] && [[ -z "$FORCE" ]]; then
+            die "snapshot '${dst}' already exists; FORCE=1 overwrites it."
+        fi
+    fi
+
+    # --- the fetch: a remote source, file by file into this pool, each
+    # one verified against the source site's own digests.
+    if [[ -n "$src_site" ]]; then
+        mkdir -p "$SNAPSHOT_DIR"
+        trap snapshot_copy_cleanup EXIT
+        for kind in "${site_kinds[@]}"; do
+            if [[ -z "${src_sha[$kind]:-}" ]]; then
+                continue
+            fi
+            fname="$(basename "$(snapshot_kind_path "$src" "$kind")")"
+            tmp=$(mktemp "${SNAPSHOT_DIR}/.tmp-XXXXXX")
+            if [[ -z "$tmp" ]]; then
+                die "cannot create a temp file in ${SNAPSHOT_DIR}; nothing written."
+            fi
+            case "$kind" in
+                dump) COPY_DUMP_TMP="$tmp" ;;
+                files.tar.gz) COPY_FILES_TMP="$tmp" ;;
+                meta) COPY_SMETA_TMP="$tmp" ;;
+            esac
+            if ! site_scp "$src_site:$src_pool/$fname" "$tmp"; then
+                die "transfer of '${fname}' from '${src_site}' failed; nothing written."
+            fi
+            snapshot_read_digest "$tmp" || exit "$?"
+            if [[ "$DIGEST_BYTES" != "${src_bytes[$kind]}" ]]; then
+                die "${kind} of snapshot '${src}' failed verification after transfer (size wanted ${src_bytes[$kind]}, got ${DIGEST_BYTES}); nothing written."
+            fi
+            if [[ "$DIGEST_SHA" != "${src_sha[$kind]}" ]]; then
+                die "${kind} of snapshot '${src}' failed verification after transfer (sha256 mismatch); nothing written."
+            fi
+        done
+        ldump="$COPY_DUMP_TMP"
+        lfiles="$COPY_FILES_TMP"
+        lsmeta="$COPY_SMETA_TMP"
+    fi
+
+    # --- the destination's .meta: built here, on every path, where the
+    # source's can be read — a pool path, or the temp it was just
+    # pulled into — so no provenance keys travel as protocol arguments.
+    if [[ " ${land_kinds[*]} " == *" meta "* ]]; then
+        mkdir -p "$SNAPSHOT_DIR"
+        trap snapshot_copy_cleanup EXIT
+        from_site="${src_site:-$(local_site)}"
+        tmp=$(mktemp "${SNAPSHOT_DIR}/.tmp-XXXXXX")
+        if [[ -z "$tmp" ]]; then
+            die "cannot create a temp file in ${SNAPSHOT_DIR}; nothing written."
+        fi
+        COPY_META_TMP="$tmp"
+        if ! snapshot_write_copy_meta "$COPY_META_TMP" "$lsmeta" "$src" "$model" "$from_site"; then
+            die "could not write .meta; snapshot '${dst}' not written."
+        fi
+        has_meta_dst=1
+    fi
+
+    # --- the delivery.
+    if [[ -z "$dst_site" ]]; then
+        if [[ -n "$COPY_META_TMP" ]]; then
+            landed_model="$(sed -n 's/^model=//p' "$COPY_META_TMP" | tail -n1)"
+        fi
+        snapshot_commit_triple "$dst" "$ldump" "$lfiles" "$COPY_META_TMP"
+        # The temps are the slot files now: nothing of theirs is left
+        # to remove but the fetched source .meta.
+        COPY_DUMP_TMP=""; COPY_FILES_TMP=""; COPY_META_TMP=""
+        pool="$SNAPSHOT_DIR"
+    else
+        # One scp per file onto its staged temp, then the site verifies
+        # every one before anything moves.
+        for kind in "${land_kinds[@]}"; do
+            case "$kind" in
+                dump) from="$ldump" ;;
+                files.tar.gz) from="$lfiles" ;;
+                meta) from="$COPY_META_TMP" ;;
+            esac
+            if [[ "$kind" == meta ]]; then
+                snapshot_read_digest "$from" || exit "$?"
+                bytes="$DIGEST_BYTES"
+                sha="$DIGEST_SHA"
+            else
+                bytes="${src_bytes[$kind]}"
+                sha="${src_sha[$kind]}"
+            fi
+            fname="$(basename "$(snapshot_kind_path "$dst" "$kind")")"
+            if ! site_scp "$from" "$dst_site:${SITE_TMP[$kind]}"; then
+                die "transfer of '${fname}' to '${dst_site}' failed; nothing written."
+            fi
+            specs+=("${kind}:$(basename "${SITE_TMP[$kind]}"):${bytes}:${sha}")
+        done
+        if [[ -n "$COPY_META_TMP" ]]; then
+            landed_model="$(sed -n 's/^model=//p' "$COPY_META_TMP" | tail -n1)"
+        fi
+        if ! site_ssh "$dst_site" snapshot site commit "$dst" "${specs[@]}"; then
+            die "Snapshot '${dst}' was not committed on '${dst_site}'; nothing written."
+        fi
+        COPY_STAGED_SITE=""
+        COPY_STAGED_TMPS=()
+        pool="$SITE_POOL"
+    fi
+
+    # Disarmed before the success echo: nothing staged stands, and the
+    # local temps that remain (a relay's fetched files, a push's built
+    # .meta) go now.
+    snapshot_copy_cleanup
+    trap - EXIT
+
+    local src_op="$src" dst_op="$dst" prefix=""
+    if [[ -n "$src_site" ]]; then
+        src_op="${src_site}:${src}"
+    fi
+    if [[ -n "$dst_site" ]]; then
+        dst_op="${dst_site}:${dst}"
+        prefix="${dst_site}:"
+    fi
+    echo "Copied snapshot '${src_op}' → '${dst_op}':"
+    echo "  ${prefix}${pool}/$(basename "$(snapshot_kind_path "$dst" dump)")"
+    if [[ -n "${src_sha[files.tar.gz]:-}" ]]; then
+        echo "  ${prefix}${pool}/$(basename "$(snapshot_kind_path "$dst" files.tar.gz)")"
+    fi
+    if (( has_meta_dst )); then
+        echo "  ${prefix}${pool}/$(basename "$(snapshot_kind_path "$dst" meta)") (model: ${landed_model})"
+    else
+        echo "  (no .meta: source '${src}' has none)"
+    fi
+    echo "restore it with: $SCRIPT_NAME snapshot restore ${dst} <dst-address>   # dev:<model>, stg:<profile> or prd:<instance>"
 }
 
 function snapshot_migrate {
@@ -8695,6 +9627,13 @@ function production_only_refuses {
                     [[ "${3:-}" == stg:* ]] && return 0
                     ;;
             esac
+            # The site rule: a production-only site exchanges pools
+            # only with other production-only sites. An operand
+            # naming evo-x2 is refused here; the boundary's message
+            # repeats this test to name the rule.
+            if snapshot_argv_names_site evo-x2 "${@:3}"; then
+                return 0
+            fi
             return 1
             ;;
     esac
@@ -8841,7 +9780,13 @@ fi
 # the staging/demo/profile shapes die HERE — before route_for_staging
 # is ever consulted — with no mutation and no routing, so no
 # staging-routable shape can exec another checkout past the boundary.
+# A snapshot operand naming evo-x2 dies here too, with the site rule:
+# production_only_refuses answers only 0 or 1, so its clause's test is
+# repeated to pick the message.
 if [[ -n "${SITE_PRODUCTION_ONLY:-}" ]] && production_only_refuses "$@"; then
+    if [[ "$ACTION" == "snapshot" ]] && snapshot_argv_names_site evo-x2 "${@:3}"; then
+        die "This site is production-only: it exchanges snapshot pools only with other production-only sites, never with evo-x2. Run the copy from evo-x2 (both directions work there); evo-x2 → prod-2 data moves on the S3 recover path (docs/deployment.md → Production Backups)."
+    fi
     die "This site is production-only; '${ACTION}' is an evo-x2 verb (staging, demos, Model Bank, and profiles live there). Run it on evo-x2."
 fi
 
@@ -9115,7 +10060,9 @@ case "$ACTION" in
     snapshot)
         # stg: addresses may have routed here (the staging checkout);
         # dev: and prd: stay on their invoking script. Either way, run
-        # from the invoking script's canonical root.
+        # from the invoking script's canonical root. A site prefix on a
+        # snapshot NAME (<site>:<name>) names another site's pool; an
+        # address is never prefixed.
         cd "$(canonical_checkout_root)" 2>/dev/null || true
         sub="${2:-}"
         case "$sub" in
@@ -9125,12 +10072,26 @@ case "$ACTION" in
                            "Legal address shapes: ${LEGAL_ADDRESSES}."
                 [[ -z "${5:-}" ]] \
                     || die "snapshot save takes exactly two arguments (name, source address)."
-                snapshot_save_pair "$3" "$4"
+                parse_snapshot_operand "$3"
+                if snapshot_site_is_local "$OP_SITE"; then
+                    snapshot_save_pair "$OP_NAME" "$4"
+                else
+                    # The address is resolved on the site that owns the
+                    # pool: the save runs there, as the verb stands.
+                    snapshot_site_check "$OP_SITE"
+                    echo "Not on '${OP_SITE}'; saving there."
+                    site_ssh "$OP_SITE" snapshot save "$OP_NAME" "$4" \
+                        || die "The save on '${OP_SITE}' failed."
+                fi
                 ;;
             restore)
                 [[ -n "${3:-}" && -n "${4:-}" ]] \
                     || die "snapshot restore needs a name and a destination address: '$SCRIPT_NAME snapshot restore <name> <dst-address>' (e.g. books-1 stg:books, stg-books-golden dev:books, todos-prd-1 prd:todos)." \
                            "Legal address shapes: ${LEGAL_ADDRESSES}."
+                # A restore's name is already local to the address's
+                # site: copy the snapshot into this pool first.
+                [[ "$3" != *:* ]] \
+                    || die "snapshot restore takes a local snapshot name: '${3}' carries a site prefix. Copy it into this site's pool first ('$SCRIPT_NAME snapshot copy ${3} <name>'), then restore it here."
                 [[ -z "${5:-}" ]] \
                     || die "snapshot restore takes exactly two arguments (name, destination address)."
                 snapshot_restore "$3" "$4"
@@ -9154,23 +10115,51 @@ case "$ACTION" in
                 exit $?
                 ;;
             list)
-                [[ -z "${3:-}" ]] \
-                    || die "snapshot list takes no arguments."
-                snapshot_list
+                # No operand is this site's pool; `list <site>:` is
+                # that site's, relayed (the scp convention: a site and
+                # an empty name). A whole pool has no snapshot name.
+                if [[ -z "${3:-}" ]]; then
+                    snapshot_list
+                else
+                    OPERAND_ALLOW_EMPTY_NAME=1
+                    parse_snapshot_operand "$3"
+                    unset OPERAND_ALLOW_EMPTY_NAME
+                    if [[ -n "$OP_NAME" ]]; then
+                        die "snapshot list lists a whole pool: 'snapshot list [<site>:]' takes no snapshot name."
+                    fi
+                    if snapshot_site_is_local "$OP_SITE"; then
+                        snapshot_list
+                    else
+                        snapshot_site_check "$OP_SITE"
+                        echo "Snapshots on '${OP_SITE}':"
+                        site_ssh "$OP_SITE" snapshot list \
+                            || die "The listing on '${OP_SITE}' failed."
+                    fi
+                fi
                 ;;
             drop)
                 [[ -n "${3:-}" ]] \
                     || die "snapshot drop needs a snapshot name: '$SCRIPT_NAME snapshot drop <name>'."
+                # Site-local by design: dropping is a decision about a
+                # pool, made where the pool is.
+                [[ "$3" != *:* ]] \
+                    || die "snapshot drop is site-local and takes no site prefix: run it on the site, or leave the snapshot there."
                 [[ -z "${4:-}" ]] \
                     || die "snapshot drop takes exactly one argument (the snapshot name)."
                 snapshot_drop "$3"
                 ;;
             copy)
                 [[ -n "${3:-}" && -n "${4:-}" ]] \
-                    || die "snapshot copy needs a source and a destination name: '$SCRIPT_NAME snapshot copy <src-name> <dst-name> [<model>]' (e.g. stg-todos-golden hannah-todos-seed todos-hannah)."
+                    || die "snapshot copy needs a source and a destination name: '$SCRIPT_NAME snapshot copy <src-name> <dst-name> [<model>]' (e.g. stg-todos-golden hannah-todos-seed todos-hannah)." \
+                           "Either name may carry a site prefix: prod-2:keep-1 keep-1."
                 [[ -z "${6:-}" ]] \
                     || die "snapshot copy takes two or three arguments (source name, destination name, optional model)."
                 snapshot_copy "$3" "$4" "${5:-}"
+                ;;
+            site)
+                # Internal: the remote half of the cross-site verbs,
+                # run by site_ssh on the site's own clone. Never typed.
+                snapshot_site_arm "${@:3}"
                 ;;
             migrate)
                 [[ -z "${3:-}" ]] \
@@ -9183,20 +10172,27 @@ Usage: $SCRIPT_NAME snapshot {save|restore|sweep-orphans|list|copy|drop|migrate}
 
 Save or restore a snapshot between explicit environments.
 
-    save <name> <src-address>      e.g. books-1 dev:books
+    save [<site>:]<name> <src-address>   e.g. books-1 dev:books,
+                                         prod-2:books-1 prd:books
     restore <name> <dst-address>   e.g. books-1 stg:books
     sweep-orphans <dst-address>    re-run the post-restore orphan
                                    sweep (read resources, report,
                                    gate, delete, verify); e.g.
                                    prd:todos. Runs without a
                                    restore, never quiesces the app.
-    list                           shared pool; names + provenance + timestamp
-    copy <src> <dst> [<model>]     copy the triple; <model> retargets .meta
+    list [<site>:]                 a pool's names + provenance +
+                                    timestamp: this site's, or a
+                                    site's whole pool (prod-2:)
+    copy [<site>:]<src-name> [<site>:]<dst-name> [<model>]
+                                   copy the triple, in one pool or
+                                    across sites; <model> retargets .meta
                                    (e.g. stg-todos-golden hannah-todos-seed
                                    todos-hannah, for prd:todos-hannah)
     drop <name>                    removes .dump + .files.tar.gz + .meta
     migrate                        one-time: rename legacy slots,
                                    stub .meta (idempotent)
+    site <op>                      internal, never typed: the remote
+                                    half of a cross-site verb
 
 Addresses are <qualifier>:<name>, both tokens mandatory on save /
 restore — no defaults, no unqualified fallback. Qualifiers: dev
@@ -9208,6 +10204,15 @@ the verb scales the app to 0 for a restore, see docs/snapshots.md).
 The one-arg muscle-memory forms are hard errors; the message
 names the legal shapes.
 
+A <site>: prefix on a snapshot NAME (list, save, copy) names that
+site's pool; no prefix means this site's. The site is its ssh Host
+alias, read back from the site's own marker before anything moves.
+Across sites the verb is scp with a size and sha256 check per file,
+staged to temp names and committed only when every file verified.
+A production-only site exchanges pools only with other
+production-only sites. restore and drop stay site-local: their
+name takes no prefix.
+
 Every restore runs an automatic post-restore orphan sweep after
 its success line (on prd: after the revive, app serving). Exit
 status: 0 swept clean (or nothing to sweep), 1 = the sweep
@@ -9218,7 +10223,8 @@ then re-run 'sweep-orphans'. Only a rebirth recovery sequence
 warns instead of exiting 1 on non-final restores.
 
 FORCE=1 meanings: skip the delete/profile confirmations, let
-'copy' overwrite an existing destination, and the one escape on
+'copy' overwrite an existing destination (here or on the site
+it names), and the one escape on
 'save' when dev:'s /api/info is unreachable. It
 NEVER overrides a model mismatch, an unsafe sweep verdict, or
 anything about 'sweep-orphans'; the restore-unreachable skip
