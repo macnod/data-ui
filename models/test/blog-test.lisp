@@ -5,7 +5,10 @@
 ;; comments deliberately carry NO :identity field ("Nice post!"
 ;; exists more than once); :post-tags holds the storage-edge
 ;; :reference fields to comments and tags, the zero-identity
-;; joiner carve-out's positive case.
+;; joiner carve-out's positive case. Since "Blog page notes"
+;; comments have two nullable parents, :post and :page, and a
+;; second region on the :category :system :pages type (an
+;; Admin-strip parent); an orphan comment carries neither.
 ;;
 ;; Panel widget parity ("Child region widget parity"): comments'
 ;; add-form carries a static :select (:kind), a :checkbox
@@ -81,8 +84,9 @@
       :create :auto :update :auto :delete :auto :display t
       :type-roles ("public" "comments-user")
       :views
-      (:main (:tables (:comments :posts :users :post-tags :tags))
+      (:main (:tables (:comments :posts :pages :users :post-tags :tags))
         :posts (:tables (:posts))
+        :pages (:tables (:pages))
         :users (:tables (:users))
         :tags (:tables (:tags)))
       :fields
@@ -110,7 +114,17 @@
                    :agg :first)
           :source-all (:view :posts :table :posts :column :title
                        :agg :list)
-          :column t :not-null t)
+          :column t)
+        :page
+        (:type :text :target :pages
+          :on-delete :set-null
+          :ui (:label "Page" :widget :search-select
+            :filter-with (:kind :reference))
+          :source (:view :main :table :pages :column :slug
+                   :agg :first)
+          :source-all (:view :pages :table :pages :column :slug
+                       :agg :list)
+          :column t)
         :kind
         (:type :text
           :ui (:label "Kind" :widget :select
@@ -131,11 +145,33 @@
           :join-table :post-tags)
         :created-at
         (:ui (:label "Posted" :widget :textbox :read-only t)))
-      :list-form (:fields (:post :user :body :created-at :tags)
+      :list-form (:fields (:post :page :user :body :created-at :tags)
                   :default-sort (:created-at :desc))
-      :view-form (:fields (:user :body :post))
-      :update-form (:fields (:user :body :post :tags))
-      :add-form (:fields (:user :body :post :kind :featured :tags)))
+      :view-form (:fields (:user :body :post :page))
+      :update-form (:fields (:user :body :post :page :tags))
+      :add-form (:fields (:user :body :post :page :kind :featured :tags)))
+
+   :pages
+    (:table t
+      :create :auto :update :auto :delete :auto :display t
+      :category :system
+      :type-roles ("admin" "comments-user")
+      :views (:main (:tables (:pages)))
+      :fields
+      (:slug
+        (:type :text :identity t
+          :ui (:label "Slug" :widget :textbox)
+          :validations (:required)
+          :source (:view :main :column :slug :agg :first)
+          :column t :not-null t :unique t :sortable t))
+      :list-form (:fields (:slug))
+      :view-form (:fields (:slug)
+                  :hide-list t
+                  :children ((:type :comments
+                              :via :page
+                              :sort (:created-at :desc))))
+      :update-form (:fields (:slug))
+      :add-form (:fields (:slug)))
 
    :directories
     (:table t

@@ -226,3 +226,18 @@ export function insertOutcome(
   if (body?.result?.inserted === false) return 'noop'
   return 'invalid'
 }
+
+// The strip a region's "All N <child> »" hop lands on: the child
+// type's category as the view switcher names it — the rule
+// openEditForm's cross-type open, the login seed and the history
+// listener each inline. onShowAll is a cross-type entry too, and
+// the first that can cross a strip: until "Blog page notes" every
+// region parent was a :category :user type, so changeType alone
+// landed on the right strip. An unknown category is the Home
+// strip, as at every other call site.
+export function regionHopViewMode(
+  category: unknown
+): 'app' | 'admin' | 'settings' {
+  return category === 'system' ? 'admin'
+    : category === 'settings' ? 'settings' : 'app'
+}

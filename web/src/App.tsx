@@ -44,7 +44,8 @@ import { PagePublicLink } from './PagePublicLink'
 import { FieldHelp } from './FieldHelp'
 import { firstTextFieldControl } from './formFocus'
 import { composeReply, normalizeRoles, lastOffset,
-         regionFilePayload, insertOutcome, separateQuotes }
+         regionFilePayload, insertOutcome, separateQuotes,
+         regionHopViewMode }
   from './region'
 import type { InsertOutcome } from './region'
 
@@ -3462,10 +3463,21 @@ function App() {
   // hash entry. No separate resetListQuery, no hash write, no
   // hashchange wait; pushState emits no popstate and the
   // own-write hashchange is rejected by the equality gate, so
-  // the parent form closes through changeType alone.
+  // the parent form closes through changeType alone. The hop is
+  // a cross-type entry too, and the first that can cross a
+  // strip (a :category :system parent — the blog's :pages — has
+  // a Home-strip child), so the view mode lands on the child's
+  // own category, in the same batch as the type change.
   const onShowAll = (spec: ChildSpec, parentId: string) => {
     pendingUrlCause.current = 'push'
     changeType(spec.type)
+    // The child can sit on another strip than its parent (a
+    // :category :system parent hosts a region since "Blog page
+    // notes"): land on the child's own strip, or the scoped list
+    // renders under the parent's tab row with no tab highlighted.
+    setViewMode(regionHopViewMode(
+      types.find(t => t.name.toLowerCase()
+        === spec.type.toLowerCase())?.category))
     setData(null)
     setScope({ kind: 'valid', via: spec.via, id: parentId })
   }

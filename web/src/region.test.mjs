@@ -21,7 +21,7 @@ const mod = await import(
   + Buffer.from(out).toString('base64'))
 const { composeReply, normalizeRoles, lastOffset,
         regionPayloadData, regionFilePayload, insertOutcome,
-        separateQuotes } = mod
+        separateQuotes, regionHopViewMode } = mod
 
 let passed = 0
 function ok(name, fn) {
@@ -363,5 +363,23 @@ ok('filePayload: :path t :image extracts pathField and fileField',
     assert.deepEqual(out.data,
       { name: '/hero.png', post: 'UUID-P' })
   })
+
+// ---- regionHopViewMode ----
+// The "All N <child> »" hop lands on the child's own strip. A
+// region's child is always a Home-strip type today; the other
+// two arms are the rule the rest of App.tsx inlines, kept here
+// so the helper never drifts from them.
+ok('hop: user-category child → app (Home strip)', () => {
+  assert.equal(regionHopViewMode('user'), 'app')
+})
+ok('hop: system-category child → admin', () => {
+  assert.equal(regionHopViewMode('system'), 'admin')
+})
+ok('hop: settings-category child → settings', () => {
+  assert.equal(regionHopViewMode('settings'), 'settings')
+})
+ok('hop: unknown category (no such type) → app', () => {
+  assert.equal(regionHopViewMode(undefined), 'app')
+})
 
 console.log(`\n${passed} tests passed`)

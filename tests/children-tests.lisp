@@ -341,7 +341,9 @@ target, and a base type all fail."
 
 (test children-parent-child-surface-contract
   "Parent and child each need: non-nil :list-form, :display t,
-non-internal, user-category. The child additionally needs
+non-internal; the parent a user- or system-category (an
+Admin-strip content type may host a region — \"Blog page
+notes\"), the child a user-category. The child additionally needs
 :view-form and :add-form. Each probe mutates one property at a
 time."
   (labels ((drop-form (type-key form)
@@ -397,14 +399,14 @@ time."
                         :comments)))
       ":COMMENTS must be visible"
       "child display nil not caught")
-    ;; parent non-user category
+    ;; parent non-user, non-system category: :settings stays out
     (error-matches
       (blog-compile (blog-types
                       (list (lambda (td)
-                              (setf (getf td :category) :system) td)
+                              (setf (getf td :category) :settings) td)
                         :posts)))
       "user-category"
-      "parent :category :system not caught")
+      "parent :category :settings not caught")
     ;; child non-user category
     (error-matches
       (blog-compile (blog-types
@@ -447,6 +449,62 @@ time."
       (blog-compile (blog-types (nil-form :comments :add-form)))
       "requires a declared, non-nil :ADD-FORM"
       "child nil add-form not caught")))
+
+(test children-parent-system-category-compiles
+  "A :category :system parent — an Admin-strip content type, the
+blog's :pages — hosts a region: the probe that :settings still
+fails compiles at :system (\"Blog page notes\")."
+  (is (getf (getf (blog-compile (blog-types
+                                  (list (td-setf :category :system)
+                                        :posts)))
+          :posts)
+        :create-table-sql)))
+
+(test children-child-system-category-rejected
+  "The widening is the parent's alone: the child at :category
+:system still fails the surface contract with the user-category
+message — its :list-form is the tab the hop opens, and that tab
+is a Home-strip tab."
+  (error-matches
+    (blog-compile (blog-types
+                    (list (td-setf :category :system) :comments)))
+    "user-category"
+    "child :category :system not caught"))
+
+(test children-built-in-parent-rejected-whatever-category
+  "A :built-in parent is stopped by the belt whatever its
+category. The belt is load-bearing: base-type-p is the :base flag,
+and the :usage / :styling built-ins are :base nil :built-in t, so
+the non-base leg and the widened category rule alone would let a
+region sit on them. No author model can declare a region on a
+base-model type (valid-base-type-overrides accepts :type-roles and
+nothing else), so the validator is called directly on a hand-built
+compiled model."
+  (flet ((parent (category built-in)
+           (append (list :list-form '(:fields (:name)) :display t
+                     :category category)
+                   (when built-in (list :built-in built-in))))
+         (surface (parent)
+           (valid-children-region-surface
+             (list :pages parent :comments
+               '(:list-form (:fields (:name))
+                 :display t :category :user
+                 :view-form (:fields (:name))
+                 :add-form (:fields (:name))))
+             :pages :comments)))
+    (dolist (category '(:system :user))
+      ;; :system is what a :base nil built-in computes to; an
+      ;; explicit :category wins over :built-in in compute-category,
+      ;; and the belt reads the flag, not the category
+      (error-matches (surface (parent category t))
+        "built-in"
+        (format nil "built-in parent at :category ~a not caught"
+          category)))
+    ;; the same parent without :built-in: a plain Admin-strip
+    ;; content type, which hosts a region
+    (let ((plain (parent :system t)))
+      (remf plain :built-in)
+      (is (null (surface plain))))))
 
 (test children-hide-list-companion
   ":children without :hide-list t — missing and explicitly nil —
@@ -723,7 +781,12 @@ direction — the validator owns that)."
 ensure-declared-roles from :new-roles) — th-make-user would
 otherwise create comments-user with default permissions and the
 :create :true assertion would be about the wrong role. Returns a
-plist of ids and the member name."
+plist of ids and the member name. The page stands in for the
+blog's :pages (a :category :system parent): it carries
+comments-user — the writer's role, which a type's :type-roles
+never put on a row by themselves — so the member can open it; a
+comment on it with no post, and a private comment with both
+parents. Guest holds none of their roles, so guest reads none."
   (let ((member-name "blog-member"))
     (th-make-user member-name :roles '("comments-user"))
     (let* ((post-1 (be-insert :posts
@@ -750,12 +813,24 @@ plist of ids and the member name."
                          :post "First post")
                        "admin"))
            (tag (be-insert :tags '(:name "news") "admin"
-                  :roles '("public"))))
+                  :roles '("public")))
+           (page (be-insert :pages '(:slug "about") "admin"
+                   :roles '("comments-user")))
+           (page-comment (be-insert :comments
+                           '(:user "admin" :body "page only"
+                             :page "about")
+                           "admin" :roles '("comments-user")))
+           (both-comment (be-insert :comments
+                           '(:user "admin" :body "both parents"
+                             :post "First post" :page "about")
+                           "admin")))
       (be-update :comments `((:comments :id :eq ,c2))
         '(:tags ("news")) member-name)
       (list :post-1 post-1 :post-2 post-2
         :comment-1 c1 :comment-2 c2 :comment-3 c3
         :private-comment private :tag tag
+        :page page :page-comment page-comment
+        :both-comment both-comment
         :member member-name))))
 
 (test children-compiled-def-in-live-model
@@ -876,3 +951,133 @@ order-independent."
     (is (equal
           "{\"children\":[{\"type\":\"comments\",\"via\":\"post\",\"sort\":[\"created-at\",\"asc\"]}]}"
           json))))
+
+;; ---- A :category :system region parent ("Blog page notes") ----
+;; The fixture's :pages sits on the Admin strip and hosts the
+;; comments region through the second, nullable parent :page. The
+;; wire, the region's request and the row-level read are the
+;; engine's; the blog model's own change (0.2 to 0.3) is applied by
+;; hand where that model lives, not in this repository.
+
+(defun region-comment-ids (user field id)
+  "The ids of the comments the Region's request returns for the
+row ID of the parent field FIELD — a :fk-eq filter, the tuple
+App.tsx's Region sends — as USER."
+  (mapcar (lambda (r) (getf r :id))
+    (getf (be-list :comments user :limit 100
+            :filters `((:comments ,field :fk-eq ,id)))
+      :records)))
+
+(test children-pages-compiled-def-carries-spec
+  "The seeded fixture's :pages — a :category :system parent on
+the Admin strip — carries its region spec verbatim on the stage-3
+def."
+  (is (equal '((:type :comments :via :page :sort (:created-at :desc)))
+        (getf (u:tree-get *compiled-model* :pages :view-form)
+          :children))))
+
+(test children-system-parent-be-rec-emits
+  ":form :view-form on a page row emits :children with the
+normalized pair exactly as a Home-strip parent does — the wire
+half of the change reads no category."
+  (is (equal '((:type "comments" :via "page"
+                  :sort ("created-at" "desc")))
+        (getf (be-rec (getf *fixture* :page) "admin"
+                :form :view-form :type-key :pages)
+          :children))))
+
+(test children-system-parent-region-rows
+  "The Region's request for a page — comments where :page :fk-eq
+the page — returns exactly the page-only and the both-parents
+comments, and no post-only one."
+  (is (equal
+        (sort (list (getf *fixture* :page-comment)
+                (getf *fixture* :both-comment))
+          #'string<)
+        (sort (region-comment-ids "admin" :page
+                (getf *fixture* :page))
+          #'string<))))
+
+(test children-both-parents-in-both-regions
+  "A comment carrying a post and a page is returned by the post's
+region request and by the page's: it shows in both regions."
+  (let ((both (getf *fixture* :both-comment)))
+    (is (find both
+          (region-comment-ids "admin" :post
+            (getf *fixture* :post-1))
+          :test #'equal))
+    (is (find both
+          (region-comment-ids "admin" :page
+            (getf *fixture* :page))
+          :test #'equal))))
+
+(test children-system-parent-member-reads-shared-rows
+  "blog-member holds comments-user, the role on the page row: it
+opens the page and gets the region (a type's roles never flow
+onto a row — the row carries the writer's role), and the region's
+request returns the rows the member can read — the page-only
+comment, not the private both-parents one."
+  (let ((member (getf *fixture* :member))
+        (page (getf *fixture* :page)))
+    (is (equal '((:type "comments" :via "page"
+                    :sort ("created-at" "desc")))
+          (getf (be-rec page member :form :view-form
+                  :type-key :pages)
+            :children)))
+    (is (equal (list (getf *fixture* :page-comment))
+          (region-comment-ids member :page page)))))
+
+(test children-built-in-types-stay-off-regions
+  "The belt holds on the live base model: :styling and :usage
+compile to :category :system on :base nil :built-in t with a list
+form and :display t, so they pass the non-base leg and the
+widened category rule, and only the :built-in belt keeps a region
+off them."
+  (dolist (parent '(:styling :usage))
+    (error-matches
+      (valid-children-region-surface *compiled-model* parent
+        :comments)
+      "built-in"
+      (format nil "built-in ~a accepted as a region parent"
+        parent))))
+
+(test children-orphan-comment-round-trips
+  "A comment inserted with neither parent round-trips with nil
+:post and nil :page: :post's two walls are off — the column is
+nullable, and with :required gone the blank is not refused at the
+API. Deleted here, so the suite stays order-independent."
+  (let ((id (be-insert :comments
+              '(:user "admin" :body "orphan note") "admin")))
+    (is-true id "Precondition: the orphan comment inserted")
+    (unwind-protect
+      (let ((record (getf (be-rec id "admin" :form :view-form
+                            :type-key :comments)
+                          :record)))
+        (is (null (value-or-nil (getf record :post))))
+        (is (null (value-or-nil (getf record :page)))))
+      (when id (be-delete :comments id "admin")))))
+
+(test children-page-delete-set-nulls-page
+  "A comment outlives its page: deleting the page leaves the
+comment with nil :page — the fixture's :on-delete :set-null on
+:page (a post's delete still cascades). The comment is deleted in
+the cleanup; the page is gone already."
+  (let* ((page (be-insert :pages '(:slug "doomed") "admin"))
+         (comment (and page
+                       (be-insert :comments
+                         '(:user "admin" :body "on a doomed page"
+                           :page "doomed")
+                         "admin"))))
+    (is-true page "Precondition: the page inserted")
+    (is-true comment "Precondition: the comment inserted")
+    (unwind-protect
+      (progn
+        (be-delete :pages page "admin")
+        (let ((record (getf (be-rec comment "admin" :form :view-form
+                              :type-key :comments)
+                            :record)))
+          (is-true (getf record :id) "The comment survives its page")
+          (is (null (value-or-nil (getf record :page))))))
+      (when comment (be-delete :comments comment "admin"))
+      (when (and page (uuid-exists-p page))
+        (be-delete :pages page "admin")))))

@@ -5781,12 +5781,19 @@ child: a non-base type with a declared non-nil :list-form (the
 frontend's no-data early return and the child's tab both need it),
 a truthy compiled :display and a non-internal compiled def (the
 model-side half of be-types' visibility gate; RBAC allowed stays
-runtime), and a compiled :category of :user (compute-category:
-explicit :category wins, :user-setting → :settings, :built-in →
-:system, everything else :user). The child additionally needs
-declared non-nil :view-form and :add-form (fe-fields emits only
-declared forms; the region renderer has no update-form fallback).
-Signals report-e naming the failing leg."
+runtime). The category legs are asymmetric: a compiled :category
+of :user or :system on the parent and of :user on the child
+(compute-category: explicit :category wins, :user-setting →
+:settings, :built-in → :system, everything else :user). An
+Admin-strip content type may host a region (its :category :system
+says where the tab lives, not what its rows can carry); the child's
+:list-form is the tab the escape hatch opens, and that tab is a
+Home-strip tab. A :built-in parent is rejected whatever its
+category, and a settings type is neither side: both are app
+plumbing. The child additionally needs declared non-nil :view-form
+and :add-form (fe-fields emits only declared forms; the region
+renderer has no update-form fallback). Signals report-e naming the
+failing leg."
   (let ((parent-def (getf model parent-key))
         (child-def (getf model child-key)))
     (flet ((check (type-key type-def)
@@ -5816,16 +5823,37 @@ Signals report-e naming the failing leg."
                  "~s must not be :internal (be-list / public rec ~
                   reject internal types; the region could never ~
                   read its rows)."
-                 ~type-key))
-             (let ((category (getf type-def :category)))
-               (unless (eq category :user)
-                 (report-e "valid-children-region-surface"
-                   "~s must be a user-category type (compiled :category ~
-                    is ~s); settings / system types are app plumbing, ~
-                    not region surfaces."
-                   ~type-key ~category)))))
+                 ~type-key))))
       (check parent-key parent-def)
       (check child-key child-def)
+      ;; The category legs are asymmetric. A region parent is a
+      ;; Home- or Admin-strip content type: :user, or :system --
+      ;; which on a non-built-in type is the author's own
+      ;; :category :system (the blog's :pages). :settings stays
+      ;; out: the Settings view is plumbing. The belt is
+      ;; load-bearing: base-type-p is the :base flag, and the
+      ;; :usage / :styling built-ins are :base nil :built-in t.
+      (let ((category (getf parent-def :category)))
+        (unless (member category '(:user :system))
+          (report-e "valid-children-region-surface"
+            "~s must be a user-category or system-category type ~
+             (compiled :category is ~s); settings types are app ~
+             plumbing, not region surfaces."
+            ~parent-key ~category))
+        (when (getf parent-def :built-in)
+          (report-e "valid-children-region-surface"
+            "~s is a built-in type; built-ins are app plumbing, ~
+             not region surfaces, whatever their category."
+            ~parent-key)))
+      ;; The child is not widened: its :list-form is the tab the
+      ;; hop opens, and that tab is a Home-strip tab.
+      (let ((category (getf child-def :category)))
+        (unless (eq category :user)
+          (report-e "valid-children-region-surface"
+            "~s must be a user-category type (compiled :category ~
+             is ~s); settings / system types are app plumbing, ~
+             not region surfaces."
+            ~child-key ~category)))
       (dolist (form '(:view-form :add-form))
         (unless (getf child-def form)
           (report-e "valid-children-region-surface"
@@ -5843,8 +5871,9 @@ u:plist-keys - :children nil is rejected here too) is validated:
 exactly one region spec as a proper list; the closed spec
 alphabet (:type, :via, :sort); :type / :via required; the
 parent/child v1 surface contract (valid-children-region-surface
-- list-bearing, visible, non-internal, user-category on both
-sides, child view/add forms); :via naming a singular :target
+- list-bearing, visible, non-internal, user- or system-category
+on the parent and user-category on the child, child view/add
+forms); :via naming a singular :target
 field on the compiled child whose target is the declaring parent
 (effective compiled key - the joiner :reference renaming has run
 in stage 1); :sort, when present (key membership; a present-nil
