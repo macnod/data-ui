@@ -159,7 +159,7 @@ Partial data only — just the fields being changed. Never `title` (canonical id
 
 ```bash
 [ "${#SUMMARY}" -le 1000 ] || { echo "summary over 1000 chars" >&2; exit 1; }
-NOW=$(date +%Y-%m-%dT%H:%M:%S)
+NOW=$(date -u +%Y-%m-%dT%H:%M:%S)
 DATA=$(jq -nc --arg title "Update disposition — $N" --arg item "$ITEM_TITLE" \
   --arg author "Rose" --arg date "$NOW" \
   --arg summary "$SUMMARY" --arg desc "$DISPOSITION" \

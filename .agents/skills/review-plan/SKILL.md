@@ -136,7 +136,7 @@ $B --name rose list type=note-kinds | jq -c '.result.records[].name'
 
 ```bash
 [ "${#SUMMARY}" -le 1000 ] || { echo "summary over 1000 chars" >&2; exit 1; }
-NOW=$(date +%Y-%m-%dT%H:%M:%S)
+NOW=$(date -u +%Y-%m-%dT%H:%M:%S)
 DATA=$(jq -nc --arg title "Review findings — $N" --arg item "$ITEM_TITLE" \
   --arg author "Rose" --arg date "$NOW" \
   --arg summary "$SUMMARY" --arg desc "$DESC" \

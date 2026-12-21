@@ -175,7 +175,7 @@ EVENT_ID=$($B --name rose list type=notes filters="$JF" limit=200 \
 `$EVENT_ID` non-empty → **re-entry**: the update stands and there is no insert; report the standing event's date in step 12. Empty → stamp it:
 
 ```bash
-NOW=$(date +%Y-%m-%dT%H:%M:%S)
+NOW=$(date -u +%Y-%m-%dT%H:%M:%S)
 DATA=$(jq -nc --arg title "→ 20 Planning" --arg item "$ITEM_TITLE" \
   --arg author "Rose" --arg date "$NOW" \
   '{title:$title, item:$item, kind:"Event",

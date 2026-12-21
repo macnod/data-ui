@@ -98,7 +98,7 @@ $B --name rose insert type=items data="$DATA" \
 Every item's journal starts with a Created event (the seed pattern). Sequential insert, after the item exists (the event's `item` reference resolves by title):
 
 ```bash
-NOW=$(date +%Y-%m-%dT%H:%M:%S)
+NOW=$(date -u +%Y-%m-%dT%H:%M:%S)
 DATA=$(jq -nc --arg item "$TITLE" --arg author "Rose" --arg date "$NOW" \
   '{item:$item, kind:"Event", title:"Created",
     author:$author, date:$date}')

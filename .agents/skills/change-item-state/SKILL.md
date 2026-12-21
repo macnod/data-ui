@@ -80,7 +80,7 @@ PASSES=$($B --name rose list type=notes filters="$JF" limit=200 \
 EVENT_TITLE=$(jq -rn --arg base "→ $STATE" --argjson n "$PASSES" \
   'if $n == 0 then $base else $base + " (pass " + (($n + 1)|tostring) + ")" end')
 
-NOW=$(date +%Y-%m-%dT%H:%M:%S)
+NOW=$(date -u +%Y-%m-%dT%H:%M:%S)
 DATA=$(jq -nc --arg title "$EVENT_TITLE" --arg item "$TITLE" \
   --arg author "Rose" --arg date "$NOW" \
   '{title:$title, item:$item, kind:"Event",
@@ -133,7 +133,7 @@ jq -c '[.result.records[] | select(.title | startswith("Land: "))]
 Empty → stamp the tally note:
 
 ```bash
-NOW=$(date +%Y-%m-%dT%H:%M:%S)
+NOW=$(date -u +%Y-%m-%dT%H:%M:%S)
 # the child's link is a hash link, never the public URL (decided 2026-12-02):
 # a public page depends on a live guest-read check and 404s once that is
 # revoked; the hash link needs only the item to exist
