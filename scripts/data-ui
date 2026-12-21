@@ -152,11 +152,29 @@ db [profile]
     quiet-stop on exit. Refuses in an item's clone: the item's app and
     databases are its unit's; SQL goes through psql.
 
-psql [profile]
-    Connect to an already-running PostgreSQL for the profile (or dev). Does not
-    start or stop the database. In an item's clone: the item's app
-    database, --test its test database (up after a test run), and psql's
-    own options pass through (psql -c '<statement>', psql -f file).
+psql [target] [psql options...]
+    Connect to an already-running PostgreSQL and open a read/write psql
+    session. Does not start or stop the database. Without a target it is
+    the development database (or, in an item's clone, the item's app
+    database; --test its test database, up after a test run), with psql's
+    own options passed through (psql -c '<statement>', psql -f file) —
+    and it asks nothing. A target is one of:
+        modelbank                  a host profile, by name
+        stg:modelbank              the same profile, by address
+        itm:simple-plan-sg_fix-eq  any item's app database, from any checkout
+        prd:scenebook              a production deploy on this site (typed on its deploy host)
+        prod-2:prd:backlog         a production deploy on another site (relayed over ssh)
+    Every named target asks on the terminal — type the target as spelled
+    — and then opens an ordinary read/write session. FORCE=1 skips the
+    question (how scripts and agents, which have no terminal, run it);
+    with no terminal and no FORCE the verb refuses. One exception: itm:
+    naming the clone's own item, typed in that clone, asks nothing — it
+    is the database bare psql opens there. What follows the target is
+    psql's own. A prd: session runs psql inside the instance's postgres
+    pod, so -f names a file in the pod: a file on the host goes on
+    standard input instead (psql prd:backlog < fix.sql). An address (a
+    target with a colon) never routes to the staging checkout; a bare
+    profile name still does.
 
 e-demo start <profile> [--from <snapshot>]
 e-demo stop <profile>
@@ -2005,16 +2023,331 @@ function initialize_database {
 }
 
 function start_psql {
-    echo
-    echo "Connecting to database $DB_NAME at $DB_PORT"
+    # The banner belongs to the no-target arms (bare psql: development,
+    # or an item's own database in its clone). A named target keeps
+    # standard output psql's alone — a `copy … to stdout` redirected to
+    # a file stays clean — and says what it opened on standard error
+    # instead (psql_target).
+    if [[ -z "${PSQL_TARGET:-}" ]]; then
+        echo
+        echo "Connecting to database $DB_NAME at $DB_PORT"
+    fi
     # Fail fast if nothing is listening (psql alone can hang on connect).
     if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${DB_PORT}\$"; then
         die "Nothing listening on port ${DB_PORT} for DB ${DB_NAME}. Is the instance up?"
     fi
     # Extra arguments are psql's own (an item's clone passes -c / -f
-    # through, so a statement runs without a terminal); no caller in
-    # the dev and profile paths passes any.
+    # through, so a statement runs without a terminal; a named target
+    # passes its prompt option first, ahead of the operator's, so the
+    # operator's own later -v wins). No caller in the dev and db paths
+    # passes any.
     psql -P pager=off -h $DB_HOST -p $DB_PORT -d $DB_NAME -U $DB_USER "$@"
+}
+
+#
+# psql targets: psql [TARGET] [psql options...]
+#
+# Bare psql is the development database — in an item's clone, that
+# item's own — and asks nothing. A TARGET names another database in the
+# script's one vocabulary for which one (<qualifier>:<name>, the snapshot
+# addresses): a host profile by its bare name or as stg:<profile>, any
+# item's database as itm:<item>, a production deploy as prd:<instance>,
+# and a deploy on another site as <site>:prd:<instance> — the site goes
+# first, as before a snapshot name. dev: is refused with a pointer:
+# development is bare psql, and the verb cannot check a model name
+# against what the REPL has loaded.
+#
+# Every named target confirms on the TERMINAL — standard input may be
+# carrying the SQL — and then opens an ordinary read/write psql session.
+# FORCE=1 skips the question for scripts and agents, which have no
+# terminal; with neither, the verb refuses and never falls through. The
+# one shape that asks nothing is itm: naming the clone's own item, typed
+# in that clone: the database bare psql opens there beside it. What this
+# side can resolve comes before the question. A prd: session runs psql
+# inside the instance's postgres pod with the pod's own password; one on
+# another site is asked once here and relayed to that site's production
+# clone. The verb's exit status is psql's.
+#
+
+# One string, every parse-error site and the usage text (the pattern of
+# LEGAL_ADDRESSES).
+PSQL_TARGETS="<profile> (e.g. modelbank), stg:<profile> (e.g. stg:modelbank), itm:<item> (e.g. itm:simple-plan-sg_fix-eq), prd:<instance> (e.g. prd:scenebook), <site>:prd:<instance> (e.g. prod-2:prd:backlog)"
+
+function psql_valid_instance {
+    # psql_valid_instance NAME OPERAND — the instance grammar, the gate
+    # resolve_prd_address keeps before a name reaches a kubectl argument
+    # (same shape as valid_snapshot_name's; that one validates the
+    # snapshot slot name, a different argument). Here for every prd:
+    # target at parse time, so a malformed name never travels to another
+    # site.
+    local name="$1" operand="$2"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] \
+        || die "Invalid instance name '${name}' in psql target '${operand}' (must match ^[A-Za-z0-9][A-Za-z0-9_-]*\$)."
+}
+
+function psql_parse_target {
+    # psql_parse_target OPERAND — the target grammar into four globals:
+    # PSQL_TARGET (the operand as typed), PSQL_SITE (empty when none),
+    # PSQL_KIND (profile, stg, itm or prd) and PSQL_NAME. Dies on every
+    # malformed shape before anything is resolved, asked or run. The
+    # colon is the test: a profile name cannot hold one
+    # (valid_profile_name), so one colon after a known qualifier is this
+    # host's address, and anything else that carries one is read as
+    # <site>:prd:<instance> — a site qualifies a prd: address only,
+    # because stg:, itm: and dev: name databases on the host the verb
+    # runs on.
+    local operand="$1" first rest="" q
+    PSQL_TARGET="$operand"
+    PSQL_SITE=""
+    PSQL_KIND=""
+    PSQL_NAME=""
+    [[ "$operand" != *:*:*:* ]] \
+        || die "Invalid psql target '${operand}': at most two colons — the site comes first (<site>:prd:<instance>). Targets: ${PSQL_TARGETS}."
+    first="${operand%%:*}"
+    [[ "$operand" != *:* ]] || rest="${operand#*:}"
+    case "$first" in
+        dev|stg|itm|prd)
+            # An address of this host: <qualifier>:<name>, one colon.
+            [[ "$rest" != *:* ]] \
+                || die "Invalid psql target '${operand}': the site comes first, and only before a prd: address (<site>:prd:<instance>, e.g. prod-2:prd:scenebook); an address of this host is <qualifier>:<name>. Targets: ${PSQL_TARGETS}."
+            if [[ "$first" == "prd" ]]; then
+                [[ -n "$rest" ]] \
+                    || die "Invalid psql target '${operand}': empty instance name after 'prd:'. Targets: ${PSQL_TARGETS}."
+            else
+                [[ -n "$rest" ]] \
+                    || die "Invalid psql target '${operand}': empty name after '${first}:'. Targets: ${PSQL_TARGETS}."
+            fi
+            case "$first" in
+                dev)
+                    # An item's clone never touches the development
+                    # database; it has no psql target anywhere, because
+                    # that database holds whatever model the REPL has
+                    # loaded and a dev:<model> name would assert what
+                    # the verb cannot check.
+                    item_refuse_dev_address
+                    die "A psql target never names development: bare '$SCRIPT_NAME psql' connects to the development database, whatever model the REPL has loaded, so a dev:<model> target would assert what the verb cannot check. Targets: ${PSQL_TARGETS}."
+                    ;;
+                prd)
+                    psql_valid_instance "$rest" "$operand"
+                    ;;
+            esac
+            PSQL_KIND="$first"
+            PSQL_NAME="$rest"
+            ;;
+        *)
+            if [[ "$operand" != *:* ]]; then
+                PSQL_KIND="profile"
+                PSQL_NAME="$operand"
+                return 0
+            fi
+            [[ -n "$first" ]] \
+                || die "Invalid psql target '${operand}': empty site before the colon. Targets: ${PSQL_TARGETS}."
+            [[ -n "$rest" ]] \
+                || die "Invalid psql target '${operand}': empty address after the site '${first}:' — a site is followed by prd:<instance>. Targets: ${PSQL_TARGETS}."
+            snapshot_valid_site "$operand"
+            if [[ "$rest" != *:* ]]; then
+                # One colon after a token that is no qualifier: a
+                # mistyped qualifier (prod:backlog), not a site.
+                die "Unknown target qualifier '${first}' in '${operand}'. Known qualifiers: stg, itm, prd."
+            fi
+            q="${rest%%:*}"
+            case "$q" in
+                prd) ;;
+                dev|stg|itm)
+                    die "Invalid psql target '${operand}': a site qualifies a prd: address only (stg:, itm: and prd: name databases on the host the verb runs on). Targets: ${PSQL_TARGETS}."
+                    ;;
+                *)
+                    die "Unknown target qualifier '${q}' in '${operand}'. Known qualifiers: stg, itm, prd."
+                    ;;
+            esac
+            PSQL_NAME="${rest#*:}"
+            [[ -n "$PSQL_NAME" ]] \
+                || die "Invalid psql target '${operand}': empty instance name after '${first}:prd:'. Targets: ${PSQL_TARGETS}."
+            psql_valid_instance "$PSQL_NAME" "$operand"
+            PSQL_SITE="$first"
+            PSQL_KIND="prd"
+            ;;
+    esac
+}
+
+function confirm_terminal {
+    # confirm_terminal WHAT TO_TYPE — the named target's question, the
+    # script's one that reads the TERMINAL: standard input may be
+    # carrying the SQL (a pipe, a file), so it is left whole for psql
+    # and the reply is read from /dev/tty, the way sudo, ssh and git ask
+    # (delete and profile delete read standard input because neither
+    # verb has any of its own). FORCE non-empty returns at once: scripts
+    # and agents have no terminal to confirm at. With no controlling
+    # terminal the verb refuses and names FORCE=1 — it never falls
+    # through, because the confirmation is the point. The operator types
+    # the target as spelled; any other reply, or an end-of-file at the
+    # terminal, aborts. WHAT and the prompt go to the terminal, never to
+    # standard error: a `2>` must not hide the question.
+    local what="$1" to_type="$2" reply=""
+    [[ -n "${FORCE:-}" ]] && return 0
+    if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+        die "No terminal to confirm '${to_type}' on, and its session is read/write: set FORCE=1 to skip the confirmation (how scripts and agents run it)."
+    fi
+    printf '%s\n' "$what" >&3
+    printf "Type the target ('%s') to confirm: " "$to_type" >&3
+    IFS= read -r reply <&3 || reply=""
+    printf '\n' >&3
+    exec 3>&-
+    [[ "$reply" == "$to_type" ]] || die "Confirmation did not match; aborting."
+}
+
+function resolve_prd_psql_target {
+    # resolve_prd_psql_target NAME [SITE] — what a psql session needs of
+    # prd:<name>: PRD_NAMESPACE and PRD_PG_DEPLOY, the two names
+    # resolve_prd_address pins. None of the rest of that resolver: no
+    # NodePort, no password read (the pod carries its own), no files PV,
+    # no cd. In this order: the instance grammar, before the name reaches
+    # a kubectl argument; haproxy_env, then the deploy-host guard
+    # (DEPLOY_HOST is exported only inside haproxy_env — a guard called
+    # before it dies on an unset DEPLOY_HOST on the correct machine);
+    # then the cluster's own answer, which is read for its REASON and
+    # never for its status alone. The standing call
+    # (resolve_prd_address) discards kubectl's text and answers every
+    # failure alike; a session must tell NOT DEPLOYED HERE — the API's
+    # reason word NotFound — from KUBECTL COULD NOT ASK (no cluster
+    # access, a dead API server: the common case in an item's clone). A
+    # bare prd:<name> that is not deployed here gets the pointer to the
+    # site-qualified spelling; a prefixed target (SITE non-empty) names
+    # its site already, and relayed it runs as one.
+    local name="$1" site="${2:-}" out st=0
+    psql_valid_instance "$name" "$PSQL_TARGET"
+    haproxy_env
+    require_haproxy_host "psql with a prd: target"
+    out=$(kubectl get ns "dataui-${name}" 2>&1) || st=$?
+    if (( st == 0 )); then
+        :
+    elif [[ "$out" == *NotFound* ]]; then
+        local hint=""
+        [[ -n "$site" ]] || hint=" An app on another site is named with it: prod-2:prd:${name}."
+        die "No deployed instance '${name}' on this site (namespace dataui-${name} not found in the cluster).${hint}"
+    else
+        die "kubectl could not ask the cluster about namespace dataui-${name}: ${out}"
+    fi
+    PRD_NAMESPACE="dataui-${name}"
+    PRD_PG_DEPLOY="dataui-${name}-postgres"
+}
+
+function prd_psql_session {
+    # prd_psql_session TARGET [psql options...] — the session inside the
+    # instance's postgres pod: the pod's psql against 127.0.0.1, as
+    # dataui on dataui, with PGPASSWORD set from POSTGRES_PASSWORD
+    # INSIDE the pod (the manifest sets it from the Secret). The host
+    # reads no Secret and its process list carries no password — db_exec
+    # passes PGPASSWORD=<value> as a kubectl exec argument, in the host's
+    # process list for as long as the command runs: seconds for a
+    # snapshot, a whole session here. The pod-side script refuses first
+    # when the variable is empty: with no password and no terminal, psql
+    # takes the first line of a feed as the password — and on a prd: feed
+    # that line is the SQL. Nothing of the operator's is interpolated
+    # into that text: the options are its positional parameters after
+    # `sh`. -i, and -t exactly when standard input is a terminal: an
+    # interactive session then has a terminal at the pod, and a pipe or
+    # a file on standard input passes through untouched (psql prd:backlog
+    # < fix.sql streams). The prompt names the target: every Data UI
+    # database is dataui, so psql's own prompt is the same on all of
+    # them. Returns kubectl's status, which is psql's (exec hands it
+    # through).
+    local target="$1"
+    shift
+    local -a tty=()
+    [[ -t 0 ]] && tty=(-t)
+    kubectl exec -i "${tty[@]+"${tty[@]}"}" -n "$PRD_NAMESPACE" \
+        "deploy/$PRD_PG_DEPLOY" -- \
+        sh -c '[ -n "$POSTGRES_PASSWORD" ] || {
+                    echo "the postgres pod carries no POSTGRES_PASSWORD" >&2
+                    exit 1; }
+                PGPASSWORD="$POSTGRES_PASSWORD" exec psql "$@"' \
+        sh -v "PROMPT1=${target}=%# " -P pager=off \
+        -h 127.0.0.1 -U dataui -d dataui "$@"
+}
+
+function psql_target {
+    # psql_target TARGET [psql options...] — the named arm, in this
+    # order: what this side can resolve and refuse comes first (an
+    # unknown profile, an unknown item, a missing namespace, a site that
+    # cannot be reached or is not the one named — delete's order: its
+    # identity is validated before its confirmation; nobody is asked to
+    # confirm a target the invoking script can see to be unopenable),
+    # then the question, then the session. One thing cannot be seen from
+    # here: the namespace of a target on another site. That is the far
+    # side's answer — the relayed verb resolves it before its own
+    # session, so an instance the site does not hold is refused there
+    # with nothing opened, after one confirmation for nothing: fail
+    # closed, and the price of not making a second remote call. Under
+    # FORCE=1, and for the clone's own item, the description goes to
+    # standard error instead, so a headless run's log names the database
+    # it opened; standard output stays psql's alone.
+    local target="$1" what="" folder="" st exempt=0
+    shift
+    [[ "${1:-}" != "--test" ]] \
+        || die "'--test' is the item arm's own option: after a target it would reach psql, which has no such option. An item's test database has no address — bare '$SCRIPT_NAME psql --test' inside the item's clone opens it."
+    psql_parse_target "$target"
+    case "$PSQL_KIND" in
+        profile|stg)
+            load_profile "$PSQL_NAME"
+            what="Opening a read/write psql session on ${PSQL_TARGET} — host profile '${PSQL_NAME}', database ${DB_NAME} at ${DB_HOST}:${DB_PORT}."
+            ;;
+        itm)
+            # As resolve_snapshot_address's itm arm: the settings file
+            # is loaded, and host psql connects over TCP.
+            folder="$(resolve_item_folder "$PSQL_NAME")"
+            if [[ ! -f "${folder}/run/profile.env" ]]; then
+                die "Unknown item '${PSQL_NAME}' for psql target ${PSQL_TARGET} (no settings file at ${folder}/run/profile.env; '$SCRIPT_NAME item start ${PSQL_NAME}' makes one)."
+            fi
+            load_item_env "$folder"
+            what="Opening a read/write psql session on ${PSQL_TARGET} — item '${PSQL_NAME}', database ${DB_NAME} at ${DB_HOST}:${DB_PORT}."
+            # The clone's own item, named in its clone, asks nothing:
+            # the database bare psql opens there without a question, so
+            # a named spelling that asked would guard a door that stands
+            # open beside it. The exemption skips the question alone.
+            folder="$(item_clone_folder)" || folder=""
+            if [[ -n "$folder" && "$PSQL_NAME" == "$(item_name "$folder")" ]]; then
+                exempt=1
+            fi
+            ;;
+        prd)
+            if [[ -n "$PSQL_SITE" ]] && ! snapshot_site_is_local "$PSQL_SITE"; then
+                # Another site: the first ssh of every cross-site
+                # operation reads its marker back, so a stale alias
+                # cannot land a session on the wrong site — as it
+                # matters for a copy, since during a move an app can
+                # stand on both sites. The namespace is the far side's
+                # to resolve.
+                snapshot_site_check "$PSQL_SITE"
+                what="Opening a read/write psql session on ${PSQL_TARGET} — site ${PSQL_SITE}, relayed over ssh; namespace dataui-${PSQL_NAME}, deployment dataui-${PSQL_NAME}-postgres."
+            else
+                resolve_prd_psql_target "$PSQL_NAME" "$PSQL_SITE"
+                what="Opening a read/write psql session on ${PSQL_TARGET} — site $(local_site), namespace ${PRD_NAMESPACE}, deployment ${PRD_PG_DEPLOY}."
+            fi
+            ;;
+    esac
+    if [[ -n "${FORCE:-}" ]] || (( exempt )); then
+        echo "$what" >&2
+    else
+        confirm_terminal "$what" "$target"
+    fi
+    case "$PSQL_KIND" in
+        profile|stg|itm)
+            start_psql -v "PROMPT1=${PSQL_TARGET}=%# " "$@"
+            ;;
+        prd)
+            if [[ -n "$PSQL_SITE" ]] && ! snapshot_site_is_local "$PSQL_SITE"; then
+                psql_site_relay "$PSQL_SITE" psql "$PSQL_TARGET" "$@"
+                st=$?
+                if (( st != 0 )); then
+                    echo "psql on '${PSQL_SITE}' exited ${st} — the site's own answer is above. A site whose production clone predates the psql targets refuses them until its next deploy updates that clone." >&2
+                    exit "$st"
+                fi
+            else
+                prd_psql_session "$PSQL_TARGET" "$@"
+            fi
+            ;;
+    esac
 }
 
 function start_repl {
@@ -6111,6 +6444,40 @@ function site_ssh {
         -o StrictHostKeyChecking=accept-new "$site" "bash -c $(printf '%q' "$script")"
 }
 
+function psql_site_relay {
+    # psql_site_relay SITE ARGS... — a psql target on another site, run
+    # there through the forwarder's launcher as site_ssh runs a verb: the
+    # site's own production clone's script gets `psql <site>:prd:<name>
+    # <options>`, where the prefix names the site itself and so resolves
+    # as local. Built for a SESSION where site_ssh is built for tagged
+    # answers, in two ways. -t exactly when standard input is a terminal:
+    # an interactive session then has a terminal at every hop, and a
+    # feed's bytes pass through untouched. And FORCE=1 always, put at
+    # the head of the export when the operator did not type it: the
+    # question is asked once, on the invoking terminal — a pipe into ssh
+    # has no terminal over there, and one rule for both shapes beats
+    # two. Anyone who can ssh to the site can already type FORCE=1
+    # there, so this grants nothing new. The rest of the environment
+    # crosses exactly as site_ssh forwards it: an allowlisted variable
+    # the operator set, never secrets, and neither host pin (the site's
+    # own values must win there). ssh options as site_ssh's, so it never
+    # prompts. Returns ssh's status, which is the site's psql's; stdout
+    # and stderr are the caller's.
+    local site="$1"
+    shift
+    local -a tty=()
+    [[ -t 0 ]] && tty=(-t)
+    local env_str script
+    env_str=$(remote_forward_env_string DEPLOY_HOST STAGING_HOST)
+    if [[ "$env_str" != FORCE=* && "$env_str" != *" FORCE="* ]]; then
+        env_str="FORCE=1${env_str:+ $env_str}"
+    fi
+    script="export ${env_str}; $(remote_launcher_script "$@")"
+    checkout_run_without_locks ssh -o BatchMode=yes -o ConnectTimeout=10 \
+        -o StrictHostKeyChecking=accept-new "${tty[@]+"${tty[@]}"}" "$site" \
+        "bash -c $(printf '%q' "$script")"
+}
+
 function site_scp {
     # site_scp FROM TO — one file over scp, never prompting (the
     # options site_ssh runs ssh with). Returns scp's status.
@@ -6153,7 +6520,7 @@ function snapshot_site_check {
         die "Site protocol mismatch: '${site}' speaks protocol ${protocol}, this script speaks ${SITE_PROTOCOL}."
     fi
     if [[ "$got" != "$site" ]]; then
-        die "Site '${site}' is '${got}' (its own marker): refusing — a stale alias must not copy to the wrong site."
+        die "Site '${site}' is '${got}' (its own marker): refusing — a stale alias must not send work to the wrong site."
     fi
 }
 
@@ -9605,9 +9972,25 @@ function production_only_refuses {
             # planning driver's root, beside staging.
             return 0
             ;;
-        repl|db|psql)
+        repl|db)
             [[ -n "${2:-}" ]] && return 0
             return 1
+            ;;
+        psql)
+            # A prd: target is this site's own work, as a prd: restore
+            # is — three of the four deployed apps live on a
+            # production-only site — so no operand, prd:* and *:prd:*
+            # pass. Every other named shape (a profile name, stg:,
+            # itm:, dev:) is still an evo-x2 verb. The site rule holds
+            # below: an operand carrying an evo-x2: prefix is refused
+            # there, with psql's own message. Only the operand ($2) is
+            # examined, never the SQL in an option.
+            local operand="${2:-}"
+            [[ -z "$operand" || "$operand" == prd:* ]] && return 1
+            if [[ "$operand" == *:prd:* ]] && ! snapshot_argv_names_site evo-x2 "$operand"; then
+                return 1
+            fi
+            return 0
             ;;
         staging)
             return 0
@@ -9646,7 +10029,8 @@ function production_only_refuses {
 # canonical script roots, never cwd. Unnamed development invocations
 # stay local. tests/debug/field never route; dev: and
 # prd: snapshot addresses stay on the invoking script; only stg:
-# addresses route.
+# addresses route. A psql target that is an address stays too; a psql
+# naming a bare profile still routes.
 #
 
 function route_for_staging {
@@ -9664,6 +10048,17 @@ function route_for_staging {
             ;;
         repl|db|psql)
             [[ -n "${2:-}" ]] || return 1
+            # A psql target that is an address (stg:, itm:, prd:,
+            # <site>:prd:) never routes: on a production-only site there
+            # is no staging checkout to route to; the staging clone is
+            # older than the invoking one until its next `staging
+            # update`, so the new operand would die there first; and a
+            # connection resolves from files and the cluster, not from a
+            # checkout's code. A bare profile name (no colon:
+            # valid_profile_name) still routes.
+            if [[ "$action" == psql && "${2:-}" == *:* ]]; then
+                return 1
+            fi
             # An item's clone passes psql's own options through
             # (psql -c ..., psql --test): there they are not a profile
             # name, so the verb stays on the invoking clone. Everywhere
@@ -9787,6 +10182,9 @@ if [[ -n "${SITE_PRODUCTION_ONLY:-}" ]] && production_only_refuses "$@"; then
     if [[ "$ACTION" == "snapshot" ]] && snapshot_argv_names_site evo-x2 "${@:3}"; then
         die "This site is production-only: it exchanges snapshot pools only with other production-only sites, never with evo-x2. Run the copy from evo-x2 (both directions work there); evo-x2 → prod-2 data moves on the S3 recover path (docs/deployment.md → Production Backups)."
     fi
+    if [[ "$ACTION" == "psql" && "${2:-}" == *:prd:* ]] && snapshot_argv_names_site evo-x2 "${2:-}"; then
+        die "psql on 'evo-x2:prd:<instance>' is refused here: this site is production-only — never with evo-x2. Run it from evo-x2 ('scripts/data-ui psql prod-2:prd:<instance>' there reaches an app on this site)."
+    fi
     die "This site is production-only; '${ACTION}' is an evo-x2 verb (staging, demos, Model Bank, and profiles live there). Run it on evo-x2."
 fi
 
@@ -9823,8 +10221,10 @@ case "$ACTION" in
             shift
             item_psql "$@"
         elif [[ -n "${2:-}" ]]; then
-            load_profile "$2"
-            start_psql
+            # A named target (psql_target): a host profile by name, or an
+            # address. The options after it are psql's own — the profile
+            # arm used to drop them.
+            psql_target "$2" "${@:3}"
         else
             export_repl_environment
             render_init_sql
@@ -10222,7 +10622,8 @@ was deleted on a refusal, and the report above says how to heal
 then re-run 'sweep-orphans'. Only a rebirth recovery sequence
 warns instead of exiting 1 on non-final restores.
 
-FORCE=1 meanings: skip the delete/profile confirmations, let
+FORCE=1 meanings: skip the delete/profile confirmations and the
+question a named psql target asks, let
 'copy' overwrite an existing destination (here or on the site
 it names), and the one escape on
 'save' when dev:'s /api/info is unreachable. It

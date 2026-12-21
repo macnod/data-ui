@@ -32,6 +32,9 @@
 *.wx64fsl
 *.wx32fsl
 
+# Python
+__pycache__/
+
 *.log
 
 # Browser crowd (scripts/crowd): its installed dependency and its runs

@@ -2201,7 +2201,10 @@ caller makes it absolute."
   ":private: T when KEY contributes a <dl> row: a projected value
 that is not nil / :null, on a field that is not markdown, not an
 image widget, not a singular target (those are FK links), and not an
-M2M list (those are the comma run)."
+M2M list (those are the comma run). A :code widget also needs a
+non-blank value (value-present-p): its <pre><code> box would
+otherwise show empty, where a blank text of any other widget shows
+no more than an empty cell."
   (let* ((def (u:tree-get *compiled-model* type-key :fields key))
          (widget (u:tree-get def :ui :widget))
          (value (getf fields key)))
@@ -2210,7 +2213,9 @@ M2M list (those are the comma run)."
       (not (eq widget :markdown))
       (not (member widget '(:image :image-list)))
       (not (singular-target-field-p def))
-      (not (or (getf def :join-table) (eq (getf def :type) :list))))))
+      (not (or (getf def :join-table) (eq (getf def :type) :list)))
+      (or (not (eq widget :code))
+        (value-present-p value)))))
 
 (defun scalar-value-html (type-key key value)
   ":private: One <dd> value: booleans Yes / No (a NULL contributes no
@@ -2230,22 +2235,23 @@ ISO string with Z; everything else escaped text."
 
 (defun render-scalar-dl (type-key fields)
   ":private: The compact <dl> of remaining scalar fields, View-form
-order. The identity field, a declared :author-field, and the fields
-already shown (title, markdown, images) are not repeated: markdown and
-image fields never reach scalar-field-row-p, and the title's identity
-field appears only if it is itself a scalar that was not shown as the
-h1 — the h1 always shows it, so it is excluded by identity-keys
-membership."
+order, one row each through render-field-row — the row printer the
+page document shares, so :textarea, :code, and :hide-label read the
+same on a record as on a page. The identity field, a declared
+:author-field, and the fields already shown (title, markdown, images)
+are not repeated: markdown and image fields never reach
+scalar-field-row-p, and the title's identity field appears only if it
+is itself a scalar that was not shown as the h1 — the h1 always shows
+it, so it is excluded by identity-keys membership."
   (let ((identity (identity-keys type-key))
         (author-field (u:tree-get *compiled-model* type-key :author-field)))
     (let ((rows (loop for key in (public-view-field-keys type-key)
+                  for def = (u:tree-get *compiled-model* type-key
+                               :fields key)
                   unless (or (member key identity)
                            (eq key author-field))
                   when (scalar-field-row-p type-key key fields)
-                  collect (format nil "<dt>~a</dt><dd>~a</dd>"
-                            (html-escape (field-label type-key key))
-                            (scalar-value-html type-key key
-                              (getf fields key))))))
+                  collect (render-field-row type-key key def fields))))
       (when rows
         (format nil "<dl class=\"fields\">~{~a~}</dl>" rows)))))
 
@@ -2415,17 +2421,21 @@ attribute when non-nil."
     (html-attribute style)
     (html-escape text)))
 
-(defun page-value-present-p (value)
-  ":private: T when VALUE renders on a page document: not nil, not
-:null, and not a blank string (:false and 0 are present)."
+(defun value-present-p (value)
+  ":private: T when VALUE renders a field on its own: not nil, not
+:null, and not a blank string (:false and 0 are present). The page
+document's rule for every field, and the record document's rule for
+a :code widget's row."
   (and value
     (not (equal value :null))
     (or (not (stringp value))
       (plusp (length (u:trim value))))))
 
-(defun render-page-field-row (type-key key def fields)
-  ":private: One <dt>/<dd> row for a non-heading, non-markdown page
-field. :hide-label t keeps an empty <dt></dt> cell; :textarea uses
+(defun render-field-row (type-key key def fields)
+  ":private: One <dt>/<dd> row for a non-heading, non-markdown field
+— the one row printer of both document bodies, called by
+render-scalar-dl for a record and render-page-body for a page.
+:hide-label t keeps an empty <dt></dt> cell; :textarea uses
 class=\"prewrap\"; :code wraps escaped text in <pre><code>; every
 other widget goes through scalar-value-html."
   (let* ((widget (u:tree-get def :ui :widget))
@@ -2477,11 +2487,11 @@ render nothing."
                       heading-style)
                 parts))
             ((eq widget :markdown)
-              (when (page-value-present-p value)
+              (when (value-present-p value)
                 (flush-rows)
                 (push (markdown-html value) parts)))
-            ((page-value-present-p value)
-              (push (render-page-field-row type-key key def fields)
+            ((value-present-p value)
+              (push (render-field-row type-key key def fields)
                 rows)))))
       (flush-rows))
     (format nil "<article>~{~a~}</article>" (nreverse parts))))

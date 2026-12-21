@@ -376,24 +376,29 @@ for the placeholders."
       ;; key of every type, so the test costs nothing per id and
       ;; rests on nothing an author declares.
       for id-array-p = (and (eq field-key :id) (eq op-key :in))
-      ;; A null or value-bearing :eq / :ne on a singular-target
-      ;; field compares the storage column too, not the display
-      ;; :source :column-name. Null: two FKs to one table share the
-      ;; join (the suppressed sibling's display names the other
-      ;; leg's rows), and the display column is null-exactly-when-
-      ;; the-FK-is-null only as a LEFT JOIN accident. Value-bearing
-      ;; (the same-type :eq repair): the base SQL carries no join,
-      ;; so a display-column reference 500s (42P01) alone; beside a
-      ;; join-forcing row it silently matches zero (db-value
-      ;; resolves the bind to the target row's uuid, which the
-      ;; display column never holds). The same column :fk-eq pins;
-      ;; db-value / resolve-reference-id keep accepting both wire
-      ;; spellings (display name and uuid).
-      for eq-target-p = (and (member op-key '(:eq :ne))
+      ;; A null or value-bearing :eq / :ne — and every :in /
+      ;; :not-in — on a singular-target field compares the storage
+      ;; column too, not the display :source :column-name. Null:
+      ;; two FKs to one table share the join (the suppressed
+      ;; sibling's display names the other leg's rows), and the
+      ;; display column is null-exactly-when-the-FK-is-null only as
+      ;; a LEFT JOIN accident. Value-bearing (the same-type :eq
+      ;; repair): the base SQL carries no join, so a display-column
+      ;; reference 500s (42P01) alone; beside a join-forcing row it
+      ;; silently matches zero (db-value resolves the bind to the
+      ;; target row's uuid, which the display column never holds).
+      ;; The list operators (the same-type :in repair) fail the
+      ;; same two ways, for the same reason: they bind resolved
+      ;; target uuids element by element through db-value, so the
+      ;; display alias 500s alone and matches zero beside a
+      ;; join-forcing row. The same column :fk-eq pins; db-value /
+      ;; resolve-reference-id keep accepting both wire spellings
+      ;; (display name and uuid).
+      for target-op-p = (and (member op-key '(:eq :ne :in :not-in))
                           (singular-target-field-p
                             (u:tree-get *compiled-model*
                               table-key :fields field-key)))
-      for storage-p = (or fk-eq-p eq-target-p)
+      for storage-p = (or fk-eq-p target-op-p)
       for fk-eq-column = (when storage-p
                            (or (fk-eq-condition-column table-key
                                  field-key)
@@ -471,8 +476,10 @@ for the placeholders."
       ;; The null-eq-p translation is "alias is [not] null" with
       ;; no placeholder — a singular-target field's null rides its
       ;; qualified storage column (the same column :fk-eq pins).
-      ;; :fk-eq emits the plain "= $N" shape, and a value-bearing
-      ;; :eq / :ne the "op $N" shape, both against their qualified
+      ;; :fk-eq emits the plain "= $N" shape, a value-bearing
+      ;; :eq / :ne the "op $N" shape, and :in / :not-in on a
+      ;; singular-target field the "alias in ($N, …)" / "alias not
+      ;; in ($N, …)" shape, every one against its qualified
       ;; physical storage column. The id set emits
       ;; "= any($N::uuid[])" against the id column — the operator
       ;; is fixed, because operator-sql's token for :in is "in".
@@ -1644,12 +1651,12 @@ wire VALUE. A singular-target field with a non-null value compares on
 its physical storage column: :fk-eq with the reference resolved to
 the target row's uuid (resolve-reference-id takes both wire
 spellings — uuid and display name) — the write path's explicit
-resolved-uuid spelling; an ordinary :eq / :ne on the same field now
-compares the storage column too (add-where-clause's storage-p), so
-the two spellings select the same rows, but the :fk-eq emission
-stays: valid-filter rejects a non-uuid :fk-eq value before
-resolution, pinning this lookup to a row uuid even when the wire
-value was a display name. Null FK values keep the :eq spelling
+resolved-uuid spelling; an ordinary :eq / :ne / :in / :not-in on the
+same field now compares the storage column too (add-where-clause's
+storage-p), so the two spellings select the same rows, but the
+:fk-eq emission stays: valid-filter rejects a non-uuid :fk-eq value
+before resolution, pinning this lookup to a row uuid even when the
+wire value was a display name. Null FK values keep the :eq spelling
 (valid-filter rejects a null :fk-eq; add-where-clause renders the
 null :eq as the storage column IS NULL / IS NOT NULL)."
   (if (and (singular-target-field-p
@@ -4889,6 +4896,13 @@ Returns a plist:
   (:status \"accepted\" :message <msg> :async t)
   (:status \"failed\" :message <reason>)
 
+A synchronous hook may add :keep-open t to its result: it changed nothing
+the edit form must reload (e.g. :check-model only wrote its status
+companion), and the frontend keeps the form open with its unsaved edits
+instead of closing or re-opening it. The key is forwarded on a sync result
+and only when the hook supplied it — hooks that omit it keep exactly the
+plists above.
+
 Signals a validation error if:
   - TYPE-KEY is invalid or lacks action hooks for FIELD-KEY
   - USER lacks update permission on the record
@@ -4969,15 +4983,23 @@ Signals a validation error if:
                    (let* ((failed (and (listp result)
                                        (equal (getf result :status)
                                               "failed")))
+                          (keep-open (and (listp result)
+                                          (getf result :keep-open)))
                           (status (if failed "failed" "complete")))
                      (funcall set-status
                        (if failed
                            (format nil "failed: ~a"
                              (getf result :message))
                            status))
+                     ;; A failed result is returned as the hook built
+                     ;; it (:keep-open included when it is there); a
+                     ;; success is the plain complete plist, plus
+                     ;; :keep-open only when the hook asked for it.
                      (if failed
                          result
-                         (list :status "complete"))))))
+                         (if keep-open
+                             (list :status "complete" :keep-open t)
+                             (list :status "complete")))))))
             (error (e)
               (let* ((err-str (format nil "~a" e))
                      (msg (format nil "failed: ~a"

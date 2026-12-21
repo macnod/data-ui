@@ -65,7 +65,11 @@
 (register-json-boolean-key :path)
 (register-json-boolean-key :identity)
 (register-json-boolean-key :hidden-by-default)
-
+;; :keep-open rides be-action's sync result (docs/rest.md → POST
+;; /api/actions): true when the hook changed nothing the edit form must
+;; reload. Registered so an explicit nil serializes as false, never []
+;; (truthy in JS) — the same reason :hide-list above is registered.
+(register-json-boolean-key :keep-open)
 
 (defun plist-to-json-plist (plist &key (nil-value "[]"))
   "Convert a plist to a JSON object."

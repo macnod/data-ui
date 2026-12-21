@@ -515,6 +515,402 @@ No fixture or seed-data change; unwind-protect restores."
       (a:remove-resource-role *rbac* (id-to-resource-name c3)
         "public"))))
 
+;;; --- Ordinary :in / :not-in on singular-target fields (the
+;;; same-type :in repair: the list operators join :eq / :ne on the
+;;; storage column, binding target uuids resolved element by
+;;; element — the lone 42P01 and the joined silent zero both gone;
+;;; the c4 row lives inside its one test and is deleted in its
+;;; cleanup) ---
+
+(test in-storage-sql-text-base
+  "A lone same-type (:comments :post :in (a b)) row: the condition
+aliases the physical storage column (rt_comments.comment_post in
+($1, $2)), binds both uuids in order, and needs no join
+(filters-require-join-p nil) — the old code emitted the display
+column rt_posts.post_title here, against base SQL whose FROM never
+mentions rt_posts (Postgres 42P01, missing FROM-clause entry).
+:not-in renders the same column with \"not in\"."
+  (let* ((sql (u:tree-get *compiled-model* :comments
+                 :views :main :phase-a-base-sql))
+         (a-id (getf *fixture* :post-a))
+         (b-id (getf *fixture* :post-b))
+         (result (add-where-clause sql
+                    `((:comments :post :in (,a-id ,b-id))) "admin"))
+         (result-not (add-where-clause sql
+                        `((:comments :post :not-in (,b-id))) "admin")))
+    (is (search "rt_comments.comment_post in ($1, $2)" (car result)
+          :test #'char-equal))
+    (is (equal (list a-id b-id) (cdr result)))
+    (is-false (filters-require-join-p :comments
+                `((:comments :post :in (,a-id ,b-id)))))
+    (is (search "rt_comments" (car result) :test #'char-equal))
+    (is-false (search "rt_posts" (car result) :test #'char-equal))
+    (is (search "rt_comments.comment_post not in ($1)" (car result-not)
+          :test #'char-equal))
+    (is (equal (list b-id) (cdr result-not)))))
+
+(test in-storage-be-list-matches
+  "be-list with (:comments :post :in (a-uuid)) returns all three
+comments with :total 3 — the lone-row 500 is gone — and so does the
+two-uuid row (no comment points at B; the union adds nothing). The
+collision pin: (:comments :post :in (b-uuid)) returns zero although
+post A's title IS that uuid — the display-column compare it
+replaces would have returned all three. Both spellings on the
+nullable leg: :crosspost :in (\"Post B\" b-uuid) returns only c3,
+names the crosspost storage column, and binds the display name
+resolved to B's uuid."
+  (flet ((titles (r)
+           ;; the titles of be-list result R, sorted
+           (u:safe-sort
+             (mapcar (lambda (x) (getf x :title)) (getf r :records))
+             :predicate #'string<)))
+    (let ((a-id (getf *fixture* :post-a))
+          (b-id (getf *fixture* :post-b))
+          (sql (u:tree-get *compiled-model* :comments
+                  :views :main :phase-a-base-sql)))
+      (dolist (value (list (list a-id) (list a-id b-id)))
+        (let ((r (be-list :comments "admin"
+                    :filters `((:comments :post :in ,value)))))
+          (is (= 3 (getf r :total)))
+          (is (equal '("c1" "c2" "c3") (titles r)))))
+      (let ((r (be-list :comments "admin"
+                  :filters `((:comments :post :in (,b-id))))))
+        (is (zerop (getf r :total)))
+        (is-false (getf r :records)))
+      (let* ((filters `((:comments :crosspost :in ("Post B" ,b-id))))
+             (result (add-where-clause sql filters "admin"))
+             (r (be-list :comments "admin" :filters filters)))
+        (is (= 1 (getf r :total)))
+        (is (equal '("c3") (titles r)))
+        (is (search "rt_comments.comment_crosspost in ($1, $2)"
+              (car result) :test #'char-equal))
+        (is (equal (list b-id b-id) (cdr result))
+          "the display name resolves to the uuid before the bind")))))
+
+(test in-union-second-post
+  "Union, exclusion and the per-field AND need a second post with
+rows: c4 points at B through :post and at A through :crosspost,
+set with be-set-field-value (the fixture's own seeding idiom —
+never a uuid through be-insert data). (:comments :post :in (b)) →
+c4 only; :post :in (a b) → c1 c2 c3 c4 (the union), in either
+spelling; :post :not-in (a) → c4 only; :post :not-in (\"Post B\")
+→ c1 c2 c3. :crosspost :in (\"Post B\" a) → c3 and c4 (a real
+union on the nullable leg); :crosspost :not-in (b) → c4 only (c3
+excluded; c1 and c2 not matched, their FK being NULL). The
+per-field AND through two same-target FKs: :post :in (b) with
+:crosspost :in (a) → c4, and :post :in (a) with :crosspost :in
+(\"Post B\") → c3. The contrast that defines the two row shapes:
+the target-keyed (:posts :title :in (b)) returns c1 c2 c3 (A's
+title is that uuid; the display compare rides the one :post join)
+while the field-keyed (:comments :post :in (b)) returns c4. The
+cleanup deletes c4 unconditionally — a FiveAM failure does not
+unwind."
+  (let* ((a-id (getf *fixture* :post-a))
+         (b-id (getf *fixture* :post-b))
+         (c4-id (be-insert :comments
+                   '(:title "c4" :body "comment on B") "admin")))
+    (flet ((rows (filters)
+             ;; sorted titles of the comments be-list returns under
+             ;; FILTERS
+             (u:safe-sort
+               (mapcar (lambda (x) (getf x :title))
+                 (getf (be-list :comments "admin" :filters filters)
+                   :records))
+               :predicate #'string<)))
+      (unwind-protect
+          (progn
+            (be-set-field-value :comments c4-id :post b-id "admin")
+            (be-set-field-value :comments c4-id :crosspost a-id "admin")
+            (is (equal '("c4") (rows `((:comments :post :in (,b-id))))))
+            (is (equal '("c1" "c2" "c3" "c4")
+                    (rows `((:comments :post :in (,a-id ,b-id))))))
+            (is (= 4 (getf (be-list :comments "admin"
+                            :filters `((:comments :post :in (,a-id ,b-id))))
+                        :total)))
+            (is (equal '("c1" "c2" "c3" "c4")
+                    (rows `((:comments :post :in ("Post B" ,a-id)))))
+              "mixed spellings resolve to the same uuids")
+            (is (equal '("c4") (rows `((:comments :post :not-in (,a-id))))))
+            (is (equal '("c1" "c2" "c3")
+                    (rows `((:comments :post :not-in ("Post B"))))))
+            (is (equal '("c3" "c4")
+                    (rows `((:comments :crosspost :in ("Post B" ,a-id))))))
+            (is (equal '("c4")
+                    (rows `((:comments :crosspost :not-in (,b-id))))))
+            (is (equal '("c4")
+                    (rows `((:comments :post :in (,b-id))
+                            (:comments :crosspost :in (,a-id))))))
+            (is (equal '("c3")
+                    (rows `((:comments :post :in (,a-id))
+                            (:comments :crosspost :in ("Post B"))))))
+            (is (equal '("c1" "c2" "c3")
+                    (rows `((:posts :title :in (,b-id)))))
+              "target-keyed: the display compare rides the :post join")
+            (is (equal '("c4") (rows `((:comments :post :in (,b-id)))))
+              "field-keyed: the storage compare"))
+        (be-delete :comments c4-id "admin")))))
+
+(test in-not-in-null-fk
+  "SQL's NULL semantics for not-in stay: col not in (…) is not
+true for a NULL FK, and no \"or col is null\" translation is
+added — the rule :ne with a value already follows. On the bare
+seed :crosspost :not-in (b) returns :total 0 (c3 excluded; c1 and
+c2 are not matched because their FK is NULL) and renders the
+crosspost storage column; :crosspost :not-in (a) returns c3. On
+the always-set :post: :post :not-in (b) returns c1 c2 c3, and
+:post :not-in (a) returns :total 0."
+  (flet ((titles (r)
+           ;; the titles of be-list result R, sorted
+           (u:safe-sort
+             (mapcar (lambda (x) (getf x :title)) (getf r :records))
+             :predicate #'string<)))
+      (let* ((a-id (getf *fixture* :post-a))
+             (b-id (getf *fixture* :post-b))
+             (sql (u:tree-get *compiled-model* :comments
+                     :views :main :phase-a-base-sql))
+             (result (add-where-clause sql
+                        `((:comments :crosspost :not-in (,b-id))) "admin"))
+             (none-b (be-list :comments "admin"
+                        :filters `((:comments :crosspost :not-in (,b-id)))))
+             (cross-a (be-list :comments "admin"
+                         :filters `((:comments :crosspost :not-in (,a-id)))))
+             (post-b (be-list :comments "admin"
+                        :filters `((:comments :post :not-in (,b-id)))))
+             (none-a (be-list :comments "admin"
+                        :filters `((:comments :post :not-in (,a-id))))))
+        (is (search "rt_comments.comment_crosspost not in ($1)"
+              (car result) :test #'char-equal))
+        (is (equal (list b-id) (cdr result)))
+        (is (zerop (getf none-b :total))
+          "NULL not in (B) is UNKNOWN: the NULL-crosspost rows drop")
+        (is-false (getf none-b :records))
+        (is (equal '("c3") (titles cross-a)))
+        (is (equal '("c1" "c2" "c3") (titles post-b)))
+        (is (zerop (getf none-a :total)))
+        (is-false (getf none-a :records)))))
+
+(test in-joined-beside-sibling
+  "The old silent zero: beside a join-forcing row the display
+column resolved — and was compared with resolved uuids: 200 and
+zero rows. On phase-a-join-sql, A's title row (a-title is b-id,
+A's literal title) beside :post :in (a b) renders
+rt_comments.comment_post in ($2, $3) with params (a-title a b)
+and returns c1 c2 c3; the same sibling beside :crosspost :in
+(\"Post B\") renders the rt_comments.comment_crosspost condition
+at $2 and returns c3."
+  (flet ((titles (r)
+           ;; the titles of be-list result R, sorted
+           (u:safe-sort
+             (mapcar (lambda (x) (getf x :title)) (getf r :records))
+             :predicate #'string<)))
+      (let* ((a-id (getf *fixture* :post-a))
+             (b-id (getf *fixture* :post-b))
+             (a-title b-id) ; A's display title is literally B's uuid
+             (sql (u:tree-get *compiled-model* :comments
+                     :views :main :phase-a-join-sql))
+             (post-filters `((:posts :title :eq ,a-title)
+                             (:comments :post :in (,a-id ,b-id))))
+             (post-result (add-where-clause sql post-filters "admin"))
+             (cross-filters `((:posts :title :eq ,a-title)
+                              (:comments :crosspost :in ("Post B"))))
+             (cross-result (add-where-clause sql cross-filters "admin")))
+        (is (search "rt_comments.comment_post in ($2, $3)"
+              (car post-result) :test #'char-equal))
+        (is (equal (list a-title a-id b-id) (cdr post-result)))
+        (let ((r (be-list :comments "admin" :filters post-filters)))
+          (is (= 3 (getf r :total)))
+          (is (equal '("c1" "c2" "c3") (titles r))))
+        (is (search "rt_comments.comment_crosspost in ($2)"
+              (car cross-result) :test #'char-equal))
+        (is (equal (list a-title b-id) (cdr cross-result)))
+        (let ((r (be-list :comments "admin" :filters cross-filters)))
+          (is (= 1 (getf r :total)))
+          (is (equal '("c3") (titles r)))))))
+
+(test in-two-fk-fields-and-placeholders
+  "Two same-target FKs in one join-free query: :post :in (a) and
+:crosspost :in (\"Post B\") render their own storage columns at $1
+and $2 with params (a b) — before the change both rows aliased the
+one display column rt_posts.post_title, against base SQL that
+never mentions rt_posts — and return c3, the one row matching
+both. Placeholder alignment across operators: :title :in (\"c3\"),
+then :post :in (a b), then :crosspost :fk-eq b render
+rt_comments.comment_post in ($2, $3) and
+rt_comments.comment_crosspost = $4, params (\"c3\" a b b), and
+return c3."
+  (flet ((titles (r)
+           ;; the titles of be-list result R, sorted
+           (u:safe-sort
+             (mapcar (lambda (x) (getf x :title)) (getf r :records))
+             :predicate #'string<)))
+      (let* ((a-id (getf *fixture* :post-a))
+             (b-id (getf *fixture* :post-b))
+             (sql (u:tree-get *compiled-model* :comments
+                     :views :main :phase-a-base-sql))
+             (two-filters `((:comments :post :in (,a-id))
+                            (:comments :crosspost :in ("Post B"))))
+             (two-result (add-where-clause sql two-filters "admin"))
+             (mix-filters `((:comments :title :in ("c3"))
+                            (:comments :post :in (,a-id ,b-id))
+                            (:comments :crosspost :fk-eq ,b-id)))
+             (mix-result (add-where-clause sql mix-filters "admin")))
+        (is (search "rt_comments.comment_post in ($1)" (car two-result)
+              :test #'char-equal))
+        (is (search "rt_comments.comment_crosspost in ($2)"
+              (car two-result) :test #'char-equal))
+        (is (equal (list a-id b-id) (cdr two-result)))
+        (let ((r (be-list :comments "admin" :filters two-filters)))
+          (is (equal '("c3") (titles r))))
+        (is (search "rt_comments.comment_post in ($2, $3)" (car mix-result)
+              :test #'char-equal))
+        (is (search "rt_comments.comment_crosspost = $4" (car mix-result)
+              :test #'char-equal))
+        (is (equal (list "c3" a-id b-id b-id) (cdr mix-result)))
+        (let ((r (be-list :comments "admin" :filters mix-filters)))
+          (is (equal '("c3") (titles r)))))))
+
+(test in-be-id-resolves-record
+  "The storage column also resolves in the view SQL be-id uses (the
+path of /api/id and of /api/delete by filter): :crosspost :in
+(\"Post B\" a) selects exactly c3 — before the change the row
+found none and be-id returned nil — and :post :in (a) selects
+three, so be-id signals its many-match error rather than picking
+a row."
+  (let ((a-id (getf *fixture* :post-a)))
+    (is (equal (getf *fixture* :c3)
+             (be-id :comments
+               `((:comments :crosspost :in ("Post B" ,a-id)))
+               "admin")))
+    (handler-case
+        (progn
+          (be-id :comments `((:comments :post :in (,a-id))) "admin")
+          (fail "be-id over three matching comments must signal"))
+      ;; validation-error is a simple-error too: name it first, so
+      ;; the clause below is reached only by the many-match error
+      (validation-error (e)
+        (fail "be-id rejected the row instead of matching many: ~a" e))
+      (simple-error (e)
+        (is (search "More than one match" (format nil "~a" e))
+          "the many-match error, not another one: ~a" e)))))
+
+(test in-unknown-value-contracts
+  "An unknown non-UUID display name anywhere in the list rejects
+the whole row — validation-error through be-list for :post :in,
+for :crosspost :not-in, and for the mixed row with a good uuid
+beside it (rest-list maps it to the 400); one handler-case asserts
+the message. An unknown well-formed uuid is not looked up: alone
+it matches zero without signalling, and beside a known one it
+keeps the known one's rows."
+  (let ((a-id (getf *fixture* :post-a))
+        (unknown "00000000-0000-0000-0000-000000000000"))
+    (signals validation-error
+      (be-list :comments "admin"
+        :filters '((:comments :post :in ("No Such Post")))))
+    (signals validation-error
+      (be-list :comments "admin"
+        :filters '((:comments :crosspost :not-in ("No Such Post")))))
+    (signals validation-error
+      (be-list :comments "admin"
+        :filters `((:comments :post :in (,a-id "No Such Post")))))
+    (handler-case
+        (progn
+          (be-list :comments "admin"
+            :filters '((:comments :post :in ("No Such Post"))))
+          (fail "an unknown display name must signal"))
+      (validation-error (e)
+        (is (search "Unknown value for reference field"
+              (format nil "~a" e)))))
+    (let ((r (be-list :comments "admin"
+                :filters `((:comments :post :in (,unknown))))))
+      (is (zerop (getf r :total)))
+      (is-false (getf r :records)))
+    (let* ((r (be-list :comments "admin"
+                 :filters `((:comments :post :in (,unknown ,a-id)))))
+           (titles (u:safe-sort
+                     (mapcar (lambda (x) (getf x :title))
+                       (getf r :records))
+                     :predicate #'string<)))
+      (is (= 3 (getf r :total)))
+      (is (equal '("c1" "c2" "c3") titles)))))
+
+(test in-validation-rejections
+  "The validator is unchanged and opens no null arm for the list
+operators: a uuid beside a display name is accepted; an empty
+list, a nil element, :null, and — the pinned limit — a uuid string
+on the boolean-declared :flag each signal validation-error.
+filter-value-type-p checks every element against the field's
+declared display type, so the list operators, like :eq / :ne,
+take a uuid only on a text-declared reference field."
+  (let ((a-id (getf *fixture* :post-a)))
+    (is (null (valid-filter `(:comments :post :in (,a-id "Post B")))))
+    (signals validation-error
+      (valid-filter '(:comments :post :in ())))
+    (signals validation-error
+      (valid-filter '(:comments :post :in (nil "Post B"))))
+    (signals validation-error
+      (valid-filter '(:comments :post :in (:null))))
+    (signals validation-error
+      (valid-filter `(:comments :flag :in (,a-id))))))
+
+(test in-guest-rbac-composition
+  "RBAC composition: guest (the public role on c1's and c3's
+resources) sees exactly c1 and c3 under :post :in (a-uuid), with
+:total 2, while the admin control still returns all three — the
+storage predicate composes with base-be-list's readable-id filter,
+not just admin-visible rows. No fixture or seed-data change;
+unwind-protect restores."
+  (let* ((a-id (getf *fixture* :post-a))
+         (c1 (getf *fixture* :c1))
+         (c3 (getf *fixture* :c3)))
+    (a:add-resource-role *rbac* (id-to-resource-name c1) "public")
+    (a:add-resource-role *rbac* (id-to-resource-name c3) "public")
+    (unwind-protect
+        (progn
+          (let* ((r (be-list :comments "guest"
+                       :filters `((:comments :post :in (,a-id)))))
+                 (titles (u:safe-sort
+                           (mapcar (lambda (x) (getf x :title))
+                             (getf r :records))
+                           :predicate #'string<)))
+            (is (= 2 (getf r :total)))
+            (is (equal '("c1" "c3") titles)))
+          (is (= 3 (getf (be-list :comments "admin"
+                            :filters `((:comments :post :in (,a-id))))
+                     :total))))
+      (a:remove-resource-role *rbac* (id-to-resource-name c1) "public")
+      (a:remove-resource-role *rbac* (id-to-resource-name c3)
+        "public"))))
+
+(test in-parse-filters-and-target-keyed-control
+  "The wire parser needs no edit: the field-keyed row round-trips
+as the 4-tuple. The control that the chip row is untouched: the
+target-keyed (:posts :title :in (a-title)) returns c1 c2 c3 and
+pulls the join (filters-require-join-p true; nil for the
+field-keyed row), and its unknown name matches zero without
+signalling — the picker's emission keeps its own contract
+(reference-chip-unknown-value-matches-zero)."
+  (let ((a-id (getf *fixture* :post-a))
+        (a-title (getf *fixture* :post-b)))
+    (is (equal '((:comments :post :in ("Post B")))
+             (parse-filters
+               "[[\"comments\",\"post\",\"in\",[\"Post B\"]]]")))
+    (is-true (filters-require-join-p :comments
+                `((:posts :title :in (,a-title)))))
+    (is-false (filters-require-join-p :comments
+                `((:comments :post :in (,a-id)))))
+    (let* ((r (be-list :comments "admin"
+                 :filters `((:posts :title :in (,a-title)))))
+           (titles (u:safe-sort
+                     (mapcar (lambda (x) (getf x :title))
+                       (getf r :records))
+                     :predicate #'string<)))
+      (is (= 3 (getf r :total)))
+      (is (equal '("c1" "c2" "c3") titles)))
+    (let ((r (be-list :comments "admin"
+                :filters '((:posts :title :in ("nobody"))))))
+      (is (zerop (getf r :total)))
+      (is-false (getf r :records)))))
+
 ;;; --- Guards and rejections ---
 
 (test fk-eq-cross-type-rejected

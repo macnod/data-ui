@@ -8,7 +8,7 @@ For the surrounding machinery — environments, HAProxy, TLS — see [deployment
 
 ## `data-ui`
 
-Commands may be run from any directory. Each verb runs from the invoking script's own canonical checkout (the parent of `scripts/`), so caller cwd never selects another checkout's SQL, models, or ASDF system; the routine staging verbs (`profile`, `e-demo`, `demo`, named `repl`/`db`/`psql`, `staging activate-modelbank` / `modelbank-orphans` / `modelbank-running`, and snapshot verbs with a `stg:` address) route to the staging checkout at `$STAGING_CHECKOUT` automatically and never fetch — if no staging clone exists yet they tell you to run `scripts/data-ui staging update` first. `tests`, `debug`, and `field` never route; snapshot `dev:` and `prd:` addresses stay on the invoking script. The `item` verbs never route either: they are the launcher of the clone they run from, and the same six dev verbs behave differently inside an item's clone (see [Item environments](#item-environments)). `deploy` and `deploy-from-modelbank` never route either (both delegate production selection to the production checkout); `deploy-from-modelbank` is evo-x2-only — it reads the Model Bank rows there, and a production-only site refuses it.
+Commands may be run from any directory. Each verb runs from the invoking script's own canonical checkout (the parent of `scripts/`), so caller cwd never selects another checkout's SQL, models, or ASDF system; the routine staging verbs (`profile`, `e-demo`, `demo`, named `repl`/`db`, a `psql` naming a bare profile, `staging activate-modelbank` / `modelbank-orphans` / `modelbank-running`, and snapshot verbs with a `stg:` address) route to the staging checkout at `$STAGING_CHECKOUT` automatically and never fetch — if no staging clone exists yet they tell you to run `scripts/data-ui staging update` first. `tests`, `debug`, and `field` never route; snapshot `dev:` and `prd:` addresses stay on the invoking script, and so does a `psql` target that is an address (`stg:`, `itm:`, `prd:`, `<site>:prd:`) — it asks where it is typed. The `item` verbs never route either: they are the launcher of the clone they run from, and the same six dev verbs behave differently inside an item's clone (see [Item environments](#item-environments)). `deploy` and `deploy-from-modelbank` never route either (both delegate production selection to the production checkout); `deploy-from-modelbank` is evo-x2-only — it reads the Model Bank rows there, and a production-only site refuses it.
 
 ### Synopsis
 
@@ -48,17 +48,39 @@ In an item's clone `db` refuses, like `repl`: the item's databases are its unit'
 
 #### `psql`
 
-Connects to the REPL database via `psql` without starting or stopping the container. Use this when the REPL is already running and you want to inspect the database alongside it.
+Connects to an already-running PostgreSQL and opens a `psql` session without starting or stopping the database: development alongside the REPL, a host profile (Model Bank, the e-demos), any backlog item's app database, or a production app.
 
-Without `[profile]`, uses built-in dev defaults. With `[profile]`, loads that profile and connects to its database.
+    scripts/data-ui psql [target] [psql options...]
 
-In an item's clone, with no profile, `psql` connects to the item's app database, and `psql --test` to the item's test database (up from a test run to the next run, `stop` or `item stop`). Arguments that begin with `-` go to `psql` itself, so `scripts/data-ui psql -c 'select 1'` and `scripts/data-ui psql -f file.sql` run without a terminal, and SQL piped on stdin works too; none of these route to the staging checkout.
+Without a target it is the verb as it always was, and it asks nothing: the development database (whatever model the REPL has loaded) or, in an item's clone, the item's app database — `--test` its test database (up from a test run to the next run, `stop` or `item stop`) — with psql's own options passed through, so `scripts/data-ui psql -c 'select 1'` and `scripts/data-ui psql -f file.sql` run without a terminal and SQL piped on stdin works too; none of these route to the staging checkout.
+
+A target names another database, in the snapshot addresses' grammar:
+
+- `modelbank` — a host profile by name, as before
+- `stg:modelbank` — the same profile by address
+- `itm:simple-plan-sg_fix-eq` — any item's app database, from any checkout (the settings file is mode 640: the loop user's group)
+- `prd:scenebook` — a production deploy on this site, typed on its deploy host
+- `prod-2:prd:backlog` — a production deploy on another site (the site is its ssh Host alias), confirmed here and relayed over ssh to that site's own production clone
+
+**Every named target confirms on the terminal.** It prints what it is about to open and you type the target as spelled — `modelbank`, `stg:modelbank`, `prod-2:prd:backlog` — and a wrong or empty reply aborts. The reply is read from the terminal, never from standard input, which may be carrying the SQL. `FORCE=1` skips the question, which is how scripts and agents run it; with no terminal and no `FORCE` the verb refuses rather than falling through. A confirmed session is an ordinary read/write `psql` session — there is no read-only mode. The prompt names the target (`prd:backlog=# `), since every Data UI database is `dataui` and psql's own prompt looks the same on all of them. The only named shape that asks nothing is `itm:` naming the clone's own item, typed in that clone: that is the database bare `psql` opens there without a question.
+
+Everything after the target is psql's own (`-c`, `-v`, `-f`, …), and an operator's own later `-v PROMPT1=…` still wins. What the script can see of the target is checked before the question: an unknown profile, an unknown item, an instance not deployed on this site, a site that cannot be reached or is not the one named.
+
+A `prd:` session runs psql **inside the instance's postgres pod** (`kubectl exec`), authenticated with the password already in the pod's own environment — the host reads no Secret and no command line carries one. Two consequences: a file named with `-f` is looked up in the pod, where a host path does not exist, so a host file's SQL goes on standard input instead (`scripts/data-ui psql prd:backlog < fix.sql`); and `copy … to stdout` redirected to a file is clean, because nothing but psql's output reaches standard output (the session's one-line note goes to standard error). A target on another site asks once, where it is typed, and is relayed over ssh; the relay needs that site's production clone to carry this change (its next deploy does that), and until then it stops at the old script's refusal, with a line saying so. Whether the site holds the instance is the site's own answer, given after the relay.
+
+The verb's exit status is psql's: 0 normally, 1 for a failed `-c`, 2 when the connection cannot be made, 3 for a fed script that errors under `-v ON_ERROR_STOP=1`. A fed script that errors without it exits 0 — psql's own rule — so scripts and agents pass `-v ON_ERROR_STOP=1` themselves.
+
+A target that is an address (one with a colon) never routes to the staging checkout: it runs on the invoking script, from the development checkout or an item's clone, and asks there. A bare profile name still routes, as before.
 
 **Examples:**
 
-    scripts/data-ui psql
+    scripts/data-ui psql                                        # development; in an item's clone, the item's database
+    scripts/data-ui psql --test -c 'select count(*) from users'  # in an item's clone: its test database
     scripts/data-ui psql modelbank
-    scripts/data-ui psql --test -c 'select count(*) from users'
+    scripts/data-ui psql stg:modelbank -c 'select 1'
+    scripts/data-ui psql prd:scenebook                          # typed on evo-x2, its deploy host
+    scripts/data-ui psql prod-2:prd:backlog < fix.sql           # typed on evo-x2, relayed to prod-2
+    FORCE=1 scripts/data-ui psql prd:backlog -v ON_ERROR_STOP=1 -c '…'
 
 #### `profile`
 
@@ -549,7 +571,7 @@ The verbs that run the item's app, its databases and its suite are the loop user
     scripts/data-ui item which                      # which item this checkout is
     ~/r/backlog-driver/data-ui-eval '(+ 1 2)'       # a form in the item's image, from the clone
 
-In an item's clone, `repl`, `db`, `stop-repl-db` and `dev:` snapshot addresses refuse: each names the development environment, which an item's clone never touches. A profile named as an argument (`psql books`, `repl books`) still routes to the staging checkout, as from any other checkout.
+In an item's clone, `repl`, `db`, `stop-repl-db` and `dev:` snapshot addresses refuse: each names the development environment, which an item's clone never touches (`psql dev:<model>` is refused the same way: development is bare `psql`). A profile named as an argument (`psql books`, `repl books`) still routes to the staging checkout, as from any other checkout. A `psql` target that is an address (`psql stg:books`, `psql itm:<another item>`, `psql prd:<name>`) stays in the clone's own script and asks like every named target; `itm:` naming the clone's own item, typed in its clone, asks nothing there — it is the database bare `psql` opens.
 
 The driver starts an item's app before each run and stops it before it deletes the folder. `driver status` lists each folder's URL and who owns the root. By hand, a member of the loop user's group gets the clone's path and app URL from `driver env ensure "<title>"`, which for them makes nothing and starts nothing — it prints the `eval` lines, and on standard error the one command that starts the app as the owner.
 
@@ -587,7 +609,7 @@ The script reads several environment variables with hardcoded defaults. Override
 - `SITE_DNS_MODE` (`wildcard` | `explicit`; prod-2's site default is `explicit`), `SITE_DNS_ZONE_ID`, `SITE_WILDCARD_ZONE`, `SITE_STATE_URI`, `SITE_PRODUCTION_ONLY`, `SITE_PUBLIC_IP`, `SITE_HEALTH_IP` (the per-site settings; see docs/deployment.md → Two Production Sites)
 - `REBIRTH_APPS`, `REBIRTH_ALLOW_BUILD`, `REBIRTH_ALLOW_POPULATED_FILES` (rebirth overrides)
 - `DRY_RUN` (set to `1` for dry-run deploys)
-- `FORCE` (set to `1` to skip the delete / profile-delete confirmations, to let `snapshot copy` overwrite an existing destination, to skip the delete verb's farewell snapshot (`prd-<name>-last`), and as the one escape when `snapshot save` hits an unreachable `dev:` `/api/info`. It NEVER overrides a snapshot model mismatch, and the restore-unreachable skip needs no FORCE.)
+- `FORCE` (set to `1` to skip the delete / profile-delete confirmations and the question a named `psql` target asks, to let `snapshot copy` overwrite an existing destination, to skip the delete verb's farewell snapshot (`prd-<name>-last`), and as the one escape when `snapshot save` hits an unreachable `dev:` `/api/info`. It NEVER overrides a snapshot model mismatch, and the restore-unreachable skip needs no FORCE.)
 
 ---
 

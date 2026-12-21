@@ -1341,6 +1341,18 @@ live in tests/public-pages-tests.lisp)."
     (explain! results)
     (when collect results)))
 
+(defun run-public-code-tests (&optional collect)
+  "Record pages' :code and :textarea rows in the scalar <dl> (item
+\"Code does not render correctly in /p/\") on the seeded
+public-code-test fixture (pp-code-seed and public-code-suite live in
+tests/public-pages-tests.lisp)."
+  (load (u:join-paths *package-root* "tests" "public-pages-tests.lisp"))
+  (let ((results
+          (with-model "public-code-test" #'pp-code-seed
+            (run 'public-code-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-app-shell-tests (&optional collect)
   "The app shell's meta tags and <noscript> link to /p/ (item \"App
 shell meta tags and public-site link\") on the seeded
@@ -1684,6 +1696,30 @@ the articles-test fixture seeded by th-articles-seed."
     (explain! results)
     (when collect results)))
 
+(defun run-check-model-tests (&optional collect)
+  ":check-model action hook tests (the backlog item \"Syntax check\").
+  Pure tests run bare (the registry entry, resolve-hook-form's
+  rejections, validate-model probes, the hook called directly, the
+  compile of models/modelbank.lisp, plist-to-json); behavior runs on
+  modelbank-test, whose :models carries the :check button; and one
+  regression check, that a plain sync hook's result gains no
+  :keep-open, runs on test-model, whose :test-action is the
+  nil-returning :test-sync hook (modelbank-test has no such hook).
+  tests/action-tests.lisp is loaded first: it registers :test-sync,
+  which must be in the registry before test-model compiles (harmless
+  when already loaded)."
+  (load (u:join-paths *package-root* "tests" "action-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "check-model-tests.lisp"))
+  (let ((results
+          (append
+            (run 'check-model-pure-suite)
+            (with-model "modelbank-test" nil
+              (run 'check-model-integration-suite))
+            (with-model "test-model" nil
+              (run 'check-model-plain-sync-suite)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-tests ()
   "Run all test suites and print a consolidated summary at the end.
 Each run-* helper is called with collect t so its result objects
@@ -1749,6 +1785,7 @@ groups."
                    ("public-pages" . run-public-pages-tests)
                    ("public-pages-empty" . run-public-pages-empty-tests)
                    ("public-pages-page" . run-public-pages-page-tests)
+                   ("public-code" . run-public-code-tests)
                    ("public-pages-media" . run-public-pages-media-tests)
                    ("markdown-blocks" . run-markdown-blocks-tests)
                    ("markdown-icons" . run-markdown-icons-tests)
@@ -1776,7 +1813,8 @@ groups."
                    ("date-time"     . run-date-time-tests)
                    ("schema-evolution" . run-schema-evolution-tests)
                    ("index-heal"    . run-index-heal-tests)
-                   ("articles"      . run-articles-tests))
+                   ("articles"      . run-articles-tests)
+                   ("check-model"   . run-check-model-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

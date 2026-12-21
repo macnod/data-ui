@@ -8,6 +8,10 @@
 ;; - Generate: Enter a short, plain-English description of the model, and use
 ;;   the Generate button to have an AI generate the model code for you.
 ;;
+;; - Check: Press the Check button to compile the model code in the form
+;;   without deploying it. The verdict appears beside the button; nothing is
+;;   saved.
+;;
 ;; - Deploy: Press the Deploy button to compile your model and put it into
 ;;   production.
 ;;
@@ -22,6 +26,9 @@
 ;;
 ;; For Generate, you must be a member of the ai-user role.
 ;;
+;; Check needs no special role: any user who is allowed to edit a model can
+;; check it.
+;;
 ;; For Generate to work, you must provide a secret ("secrets" tab in the
 ;; Settings section) with the name llm-config and a value that looks like this:
 ;;     :url "https://api.z.ai/api/coding/paas/v4/chat/completions"
@@ -30,7 +37,7 @@
 ;;
 '(:title "Model Bank"
    :name "modelbank"
-   :version "0.3"
+   :version "0.4"
    :domain "modelbank-p.demo.data-ui.com"
    :domain-stg "modelbank.demo.data-ui.com"
    ;; WARNING: :repl must be nil in production
@@ -108,6 +115,10 @@
            :ui (:label "Rating" :widget :stars :read-only t :precision 1)
            :source (:view :main :table :ratings :column :rating
                     :agg :avg))
+         :check
+         (:type :button
+           :ui (:label "Check" :widget :button)
+           :action (:check-model :field :model))
          :deploy
          (:type :button
            :ui (:label "Deploy Model" :widget :button)

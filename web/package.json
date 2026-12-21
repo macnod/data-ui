@@ -18,6 +18,7 @@
     "test:image-captions": "node src/imageCaptions.test.mjs",
     "test:file-kind": "node src/fileKind.test.mjs",
     "test:form-focus": "node src/formFocus.test.mjs",
+    "test:action-outcome": "node src/actionOutcome.test.mjs",
     "test:favicon": "node src/favicon.test.mjs",
     "test:file-url": "node src/filePublicUrl.test.mjs",
     "test:markdown-image-block": "node src/markdownImageBlock.test.mjs",

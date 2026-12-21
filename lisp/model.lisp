@@ -1118,6 +1118,90 @@ become 'failed: <message>' rather than silent thread death."
                 :name "data-ui-deploy-model")
               (list :async t :message "Deploy started"))))))))
 
+(defun valid-check-model-params (model type-key field-key action-form)
+  ":private: Compile-time validation for :check-model :action forms, called
+from compile-field's button branch beside valid-spawn-params, where TYPE-KEY
+and the raw form are in hand (the registry factory never receives the type).
+Checks that :field is a keyword naming an existing field on TYPE-KEY whose
+:type is :text — a text column, or a text field with no column: the hook
+reads the model text from it, as a string. Returns ACTION-FORM."
+  (let* ((params (cdr action-form))
+         (target (getf params :field))
+         (fields (u:tree-get model type-key :fields))
+         (field-def (getf fields target))
+         ;; An omitted :type reads as :text here, as compile-field reads
+         ;; it (the field validators reject such a field first).
+         (field-type (or (getf field-def :type) :text)))
+    (unless (keywordp target)
+      (report-ve "valid-check-model-params"
+        ":check-model requires :field to be a keyword naming the text ~
+         field that holds the model text (button ~s of type ~s)."
+        ~field-key ~type-key))
+    (unless field-def
+      (report-ve "valid-check-model-params"
+        ":check-model :field ~s does not exist on type ~s (button ~s)."
+        ~target ~type-key ~field-key))
+    (unless (equal field-type :text)
+      (report-ve "valid-check-model-params"
+        ":check-model :field ~s on type ~s must be a :text field; it is ~s ~
+         (button ~s)."
+        ~target ~type-key ~field-type ~field-key))
+    action-form))
+
+;; :check-model — sync, roleless syntax check for Model Bank.
+;;
+;; The front half of :deploy-model with none of its consequences: the
+;; text of FIELD (the model code) runs through validate-deploy-model-text
+;; — the same validator Deploy and Generate call — in-process, and the
+;; verdict is the whole result. No thread, no role, no write to the model
+;; field, no deploy; be-action owns the companion status as for every
+;; sync hook. Typed :data wins over the saved record: the browser posts
+;; the textarea's unsaved text, so Check judges what the user is looking
+;; at, and a caller that omits :data (or the field inside it) checks the
+;; saved value instead. An explicit blank ("" or JSON null) is "model text
+;; is empty" — never a silent check of the stale saved copy. The result
+;; carries :keep-open t so the frontend keeps the edit form open with its
+;; unsaved edits (be-action forwards it on a sync result).
+;;
+;; Validation boundary, shared with Deploy's pre-flight and Generate: the
+;; closed-vocabulary read plus validate-model. Top-level settings and the
+;; later compile stages (compile-model) are not run — a model that passes
+;; Check can still fail a full deploy.
+(register-hook :check-model :action
+  '(:field :keyword)
+  (lambda (&key field)
+    ;; A bare-keyword action form (:action :check-model) skips
+    ;; valid-hook-params, and the :keyword tag is pass-through (any
+    ;; other type tag is, docs/hook-registry.md): the factory is the
+    ;; last check that :field is a keyword. It cannot check the type's
+    ;; fields — no type-key reaches the factory; valid-check-model-params
+    ;; does, from compile-field.
+    (unless (keywordp field)
+      (report-ve "check-model-hook-factory"
+        ":check-model requires :field to be a keyword naming the text ~
+         field that holds the model text."))
+    (lambda (type-key field-key record user
+              &key data &allow-other-keys)
+      (declare (ignore type-key field-key user))
+      ;; The :missing sentinel tells an absent key from a present nil
+      ;; (JSON null decodes to nil): only the absent key falls back to
+      ;; the record.
+      (let* ((supplied (if (and data (u:plistp data))
+                           (getf data field :missing)
+                           :missing))
+             (model-text (if (eq supplied :missing)
+                             (getf record field)
+                             supplied))
+             (result (validate-deploy-model-text model-text)))
+        (if (getf result :error)
+          (progn
+            (pl:pinfo :in "check-model"
+              :status "failed" :reason (getf result :error))
+            (list :status "failed"
+              :message (getf result :error)
+              :keep-open t))
+          (list :status "complete" :keep-open t))))))
+
 (defvar *generate-model-llm-override* nil
   ":private: When non-nil, generate-model-llm-call calls this function instead
 of making an HTTP request.  Used by tests.  Should be a lambda accepting a
@@ -3529,8 +3613,18 @@ type, the supplying type and the bad key."
                           (format nil "~a-status" new-field-key)))
     and compiled-hook = (when is-button
                           (progn
-                            (when (eq (car action) :spawn)
+                            ;; Param checks that need the type live here,
+                            ;; where the raw model is in hand. The consp
+                            ;; guards: a bare-keyword action form is not a
+                            ;; list, and resolve-hook-form reports it (the
+                            ;; factories re-check their own params).
+                            (when (and (consp action)
+                                       (eq (car action) :spawn))
                               (valid-spawn-params model type-key
+                                new-field-key action))
+                            (when (and (consp action)
+                                       (eq (car action) :check-model))
+                              (valid-check-model-params model type-key
                                 new-field-key action))
                             (resolve-hook-form action
                               :kind :action

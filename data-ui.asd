@@ -114,4 +114,5 @@
                                 (:file "app-shell-tests")
                                 (:file "index-heal-tests")
                                 (:file "hidden-by-default-tests")
-                                (:file "articles-tests")))))
+                                (:file "articles-tests")
+                                (:file "check-model-tests")))))

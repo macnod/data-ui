@@ -43,6 +43,7 @@ import { PageDescription } from './PageDescription'
 import { PagePublicLink } from './PagePublicLink'
 import { FieldHelp } from './FieldHelp'
 import { firstTextFieldControl } from './formFocus'
+import { actionOutcome } from './actionOutcome'
 import { composeReply, normalizeRoles, lastOffset,
          regionFilePayload, insertOutcome, separateQuotes,
          regionHopViewMode }
@@ -107,7 +108,8 @@ interface Field {
   searchable?: boolean
   // :not-null wire value (fe-fields): JSON boolean via the
   // registered boolean key (true only when the field declares
-  // :not-null t). search-select gates its clear ✕ on this.
+  // :not-null t). search-select gates its clear ✕ on this, and
+  // the date-time panel its Clear button.
   'not-null'?: boolean
   // :identity wire value (fe-fields): JSON boolean via the
   // registered boolean key (true only when the field declares
@@ -2079,17 +2081,20 @@ function renderFormField(
 
   if (widget === 'date-time') {
     // :type :timestamp picker (the compiler enforces the pairing):
-    // a trigger over a panel holding the native datetime-local
-    // input and an OK / Cancel footer. DateTimePicker owns the
-    // draft and the two shapes (dateTime.ts) — zone-naive, what
-    // is picked is what is stored — and reports a wire-shaped
-    // string like textbox, so form state and every submit path
-    // stay as they are.
+    // a trigger over a panel of our own — a Date box, a month
+    // grid, time boxes and an OK / Cancel footer, all in the
+    // page. DateTimePicker owns the draft and the two shapes
+    // (dateTime.ts) — zone-naive, what is picked is what is
+    // stored — and reports a wire-shaped string like textbox, so
+    // form state and every submit path stay as they are. Clear
+    // (to null) only on a nullable field: the wire :not-null
+    // flag, absent means clearable, as for search-select.
     return (
       <DateTimePicker
         value={value}
         onChange={onChange}
         label={field.label}
+        clearable={field['not-null'] !== true}
       />
     )
   }
@@ -4126,7 +4131,43 @@ function App() {
         // errorMessage() performs, minus the second body read.
         alert(body?.error || 'Action failed')
       }
-      if (res.ok && body?.result?.status === 'complete') {
+      // One decision, three continuations (the rule lives in
+      // actionOutcome.ts): keep the form open on a synchronous
+      // "keep-open": true answer, close on a plain synchronous
+      // "complete", re-open on everything else.
+      const outcome = actionOutcome(res.ok, body)
+      if (outcome.kind === 'keep-open') {
+        // Sync hook that changed nothing the form must reload
+        // (e.g. :check-model: a verdict, written only to its own
+        // status companion). The form stays exactly as the user
+        // left it: a close would discard unsaved edits, and a
+        // re-open re-fetches the saved row and overwrites
+        // formValues with it — wiping the pasted code the verdict
+        // is about. Only the companion changes, on both copies:
+        // the button block reads editRecord[statusKey], the
+        // read-only "<Button> Status" row reads
+        // formValues[statusKey]. Functional updates, never the
+        // captured formValues: the user may have kept typing in
+        // the textarea while the request was in flight, and a
+        // spread of the captured object would drop what they
+        // typed. Both copies take the same value, so submitForm's
+        // diff (formValues[k] against editRecord[k]) keeps the
+        // companion out of the next /api/update payload. A
+        // terminal verdict is not "running", so no poll starts.
+        // Once-guard first: a navigation during the await fences
+        // the continuation.
+        if (attemptRef.current?.attemptId
+            !== openAttempt?.attemptId) return
+        const statusKey = `${fieldKey}-status`
+        setEditRecord((prev: any) => prev
+          ? { ...prev, [statusKey]: outcome.nextStatus } : prev)
+        setFormValues(prev => ({
+          ...prev, [statusKey]: outcome.nextStatus
+        }))
+        // The list behind the form stays fresh (a status column on
+        // the list row), through the ref so the current query runs.
+        await fetchListRef.current()
+      } else if (outcome.kind === 'close') {
         // Sync success: the action changed the record under the
         // form (e.g. :spawn closed it and spawned a successor).
         // Close, don't re-open — the form would sit open on

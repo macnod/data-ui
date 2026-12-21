@@ -282,7 +282,10 @@ export DEPLOY_HEALTH_TIMEOUT="${CLI_HEALTH_TIMEOUT:-8}"
 export MODELBANK_DRAIN_TIMEOUT="${CLI_DRAIN_TIMEOUT:-5}"
 # Item environments: a scratch driver root, so no test reads a real
 # item's ports under /data/driver; and item stop's container wait,
-# shrunk the way the other wait limits are.
+# shrunk the way the other wait limits are. NO_TTY=1 (read by the run_*
+# helpers) runs the subject in a new session: no controlling terminal,
+# so a verb that asks on /dev/tty refuses the same way from a terminal
+# and from a headless runner.
 export DATA_UI_DRIVER_ROOT="$H/driver"
 export ITEM_STOP_WAIT=1
 export TMPDIR="$H/work"
@@ -294,11 +297,23 @@ ENVE
     printf 'export DATA_UI_STATE=%q\n' "${CLI_DATA_UI_STATE:-$H/state}"
 }
 
+# The launcher of the run_* helpers: the script itself, or — under
+# NO_TTY=1 — setsid --wait in front of it. A new session has no
+# controlling terminal (opening /dev/tty then fails), stdin is left as
+# the caller's (a feed still feeds), and the child's status comes back.
+subject_exec() { # subject_exec SCRIPT ARGS...
+    if [[ -n "${NO_TTY:-}" ]]; then
+        exec setsid --wait "$@"
+    else
+        exec "$@"
+    fi
+}
+
 run_cli() {
     # Run the development clone's script in the harness environment.
     ( eval "$(cli_env_statements)"
       cd "${CLI_CWD:-$H/work}" || exit 1
-      exec "$H/devclone/scripts/data-ui" "$@" )
+      subject_exec "$H/devclone/scripts/data-ui" "$@" )
 }
 
 run_prod_cli() {
@@ -320,7 +335,7 @@ run_clone_cli() {
     local clone="$1"; shift
     ( eval "$(cli_env_statements)"
       cd "$clone" || exit 1
-      exec "$clone/scripts/data-ui" "$@" )
+      subject_exec "$clone/scripts/data-ui" "$@" )
 }
 
 run_item_cli() {
@@ -509,6 +524,12 @@ EOF
 #!/bin/bash
 # kubectl stub: stateful via $STUB/k8s.
 echo "kubectl $*" >> "$STUB/kubectl.log"
+# $STUB/kubectl-unreachable: a cluster nobody can ask — kubectl's own
+# connection-refused line on stderr, exit 1, for every call.
+if [[ -f "$STUB/kubectl-unreachable" ]]; then
+    echo "The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?" >&2
+    exit 1
+fi
 mode=""; ns=""; name=""
 a=("$@")
 i=0
@@ -538,6 +559,10 @@ case "$mode" in
             *"get ns "*)
                 name=$(echo "$*" | grep -oP 'get ns \K\S+')
                 [[ -e "$STUB/k8s/ns/$name" ]] && echo "$name found" && exit 0
+                # A missing namespace answers as real kubectl does: the
+                # API's reason word on stderr, exit 1. Callers that key
+                # on the status alone discard it, as before.
+                echo "Error from server (NotFound): namespaces \"$name\" not found" >&2
                 exit 1 ;;
         esac
         if [[ "$*" == *"jsonpath={.spec.ports[0].nodePort}"* ]]; then
@@ -605,6 +630,17 @@ case "$mode" in
             for a in "$@"; do
                 [[ "$a" == "psql" ]] && exit 1
             done
+        fi
+        # The psql target tests' knobs, exec only: $STUB/kubectl-records-stdin
+        # copies standard input to $STUB/kubectl.stdin (a feed's bytes as
+        # the pod would receive them); $STUB/kubectl-exec-exit holds the
+        # status every exec returns (psql's, handed back through exec).
+        if [[ "$mode" == "exec" && -f "$STUB/kubectl-records-stdin" ]]; then
+            cat > "$STUB/kubectl.stdin"
+        fi
+        if [[ "$mode" == "exec" && -f "$STUB/kubectl-exec-exit" ]]; then
+            read -r st < "$STUB/kubectl-exec-exit"
+            [[ "$st" =~ ^[0-9]+$ ]] && exit "$st"
         fi
         exit 0 ;;
 esac
@@ -1291,6 +1327,11 @@ EOF
 # that run a REAL postgres create $STUB/psql-pass-through to exec the
 # real binary instead.
 echo "psql $*" >> "$STUB/psql.log"
+# $STUB/psql-records-stdin: copy standard input to $STUB/psql.stdin
+# before anything else (the psql target tests: a question read from the
+# terminal must leave the SQL on standard input whole). Only a test
+# that feeds a pipe or a file sets it.
+[[ -f "$STUB/psql-records-stdin" ]] && cat > "$STUB/psql.stdin"
 # What the item tests read back: the password the script exported for
 # host psql (one line a call), and the file of the last -f call.
 echo "PGPASSWORD=$PGPASSWORD" >> "$STUB/psql.env"
@@ -1379,6 +1420,46 @@ _write_stub() {
 # ---------------------------------------------------------------------------
 # Helpers shared by tests
 # ---------------------------------------------------------------------------
+
+require_pty() { # require_pty — the tools the terminal tests need, or skip
+    # The psql target tests that answer a question run the subject under
+    # a pseudo-terminal (pty_run, util-linux script) or in a session
+    # without one (NO_TTY=1, util-linux setsid). Without the tools the
+    # test is skipped, as the suite skips its Docker and SBCL tests.
+    if ! command -v script >/dev/null 2>&1 || ! command -v setsid >/dev/null 2>&1; then
+        skip_test "util-linux script/setsid missing; the terminal tests are skipped"
+        return 1
+    fi
+    return 0
+}
+
+pty_run() { # pty_run REPLY SQL WORDS...
+    # pty_run REPLY SQL WORDS... — WORDS under a pseudo-terminal
+    # (util-linux script), in the harness environment as run_cli builds
+    # it and from PTY_CWD (default: the harness work directory), with
+    # REPLY typed at that terminal and — when SQL is given — SQL on the
+    # command's standard input through a pipe: the shape of `psql
+    # <target> < fix.sql` answered by hand. The terminal's output (the
+    # echo of the reply, the question, stderr) is in PTY_OUTPUT; the
+    # status is the command's (script -e). With no SQL the command's
+    # standard input IS the terminal, as in an interactive session —
+    # and then nothing in WORDS may read it to an end. One bash composes
+    # and one bash parses: the command is written to a runner file with
+    # %q for every word, because script hands its command line to
+    # /bin/sh, which may be dash and does not read that quoting.
+    local reply="$1" sql="$2" cmd="" w runner="$H/pty-run.sh"
+    shift 2
+    for w in "$@"; do cmd+=" $(printf '%q' "$w")"; done
+    cmd="${cmd# }"
+    [[ -z "$sql" ]] || cmd="printf '%s\\n' $(printf '%q' "$sql") | $cmd"
+    {
+        cli_env_statements
+        printf 'cd %q || exit 1\n' "${PTY_CWD:-$H/work}"
+        printf '%s\n' "$cmd"
+    } > "$runner"
+    PTY_OUTPUT=$(printf '%s\n' "$reply" \
+        | script -qec "bash $(printf '%q' "$runner")" /dev/null)
+}
 
 green_deploy() { # green_deploy MODEL — a fully stubbed-green deploy
     default_fields >/dev/null
@@ -3027,7 +3108,10 @@ test_routing_named_repl_db_psql_run_no_npm() {
     make_profile books 8123 demo
     : > "$STUB/npm.log"
     local out
-    out=$(run_cli psql books <<< '\q' 2>&1) || true
+    # A named profile asks now: FORCE=1 answers the question (the
+    # profile's database is not listening here, so the verb then stops
+    # at start_psql's check — after the point under test).
+    out=$(FORCE=1 NO_TTY=1 run_cli psql books <<< '\q' 2>&1) || true
     assert_not_contains "$(cat "$STUB/npm.log")" "install" "psql PROFILE runs no npm"
     assert_not_contains "$(cat "$STUB/npm.log")" "run build"
 }
@@ -3046,6 +3130,392 @@ test_routing_wrong_hosts_fail_before_mutation() {
     CLI_STAGING_HOST="otherhost" expect_die "must name the same host" run_cli staging update
     assert_no_file "$H/repos/staging.lock" "no lockfile created"
     assert_no_dir "$H/repos/staging" "no clone made"
+}
+
+# ---------------------------------------------------------------------------
+# psql targets: psql [TARGET] [psql options...] — a host profile by its
+# name or as stg:<profile>, any item's database as itm:<item>, a
+# production deploy as prd:<instance> or <site>:prd:<instance>. A named
+# target asks on the terminal (FORCE=1 skips it; itm: naming the clone's
+# own item, typed in that clone, asks nothing) and opens a read/write
+# session; a prd: session runs in the postgres pod. A test that reaches
+# a named target runs under NO_TTY=1 or under pty_run, never bare: bare,
+# it would wait at a developer's /dev/tty when the suite is run from a
+# terminal. The session tests also take their own standard input from
+# /dev/null, so a run from a terminal and a headless one answer alike
+# (a feed is a here-string or pty_run's pipe, never the suite's stdin).
+# ---------------------------------------------------------------------------
+
+test_psql_target_grammar() {
+    # With FORCE=1 the grammar stands alone: every malformed shape dies
+    # with its own message, before anything is resolved, asked or run.
+    : > "$STUB/psql.log"; : > "$STUB/kubectl.log"; : > "$STUB/ssh.log"
+    expect_die "Unknown target qualifier 'a' in 'a:b'. Known qualifiers: stg, itm, prd." \
+        env FORCE=1 NO_TTY=1 run_cli psql a:b -c 'select 1'
+    expect_die "bare 'data-ui psql' connects to the development database" \
+        env FORCE=1 NO_TTY=1 run_cli psql dev:todos -c 'select 1'
+    expect_die "a site qualifies a prd: address only" \
+        env FORCE=1 NO_TTY=1 run_cli psql prod-2:stg:books -c 'select 1'
+    expect_die "the site comes first" \
+        env FORCE=1 NO_TTY=1 run_cli psql prd:prod-2:backlog -c 'select 1'
+    expect_die "empty instance name after 'prod-2:prd:'" \
+        env FORCE=1 NO_TTY=1 run_cli psql prod-2:prd: -c 'select 1'
+    expect_die "empty instance name after 'prd:'" \
+        env FORCE=1 NO_TTY=1 run_cli psql prd: -c 'select 1'
+    expect_die "empty site before the colon" \
+        env FORCE=1 NO_TTY=1 run_cli psql :x -c 'select 1'
+    expect_die "empty address after the site 'x:'" \
+        env FORCE=1 NO_TTY=1 run_cli psql x: -c 'select 1'
+    expect_die "Invalid site 'Prod-2' in 'Prod-2:prd:x'" \
+        env FORCE=1 NO_TTY=1 run_cli psql Prod-2:prd:x -c 'select 1'
+    expect_die "Invalid instance name '-x' in psql target 'prd:-x'" \
+        env FORCE=1 NO_TTY=1 run_cli psql prd:-x -c 'select 1'
+    expect_die "Invalid instance name '-x' in psql target 'prod-2:prd:-x'" \
+        env FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:-x -c 'select 1'
+    assert_eq "$(cat "$STUB/psql.log" "$STUB/kubectl.log" "$STUB/ssh.log")" "" \
+        "every refusal is local: no host psql, no kubectl, no ssh"
+    # dev: in an item's clone keeps the standing refusal
+    item_fixture
+    expect_die "dev: address names the development database" \
+        env FORCE=1 NO_TTY=1 run_item_cli "$ITEM_NAME" psql dev:todos -c 'select 1'
+}
+
+test_psql_named_targets_confirm_on_the_terminal() {
+    # Every named target asks on the terminal. No terminal and no FORCE
+    # is a refusal with nothing opened; FORCE=1 connects and asks
+    # nothing; the reply is read from the terminal, never from the SQL
+    # on standard input; the clone's own item, named in its clone, is
+    # the one shape that asks nothing; and resolution comes first.
+    exec </dev/null
+    make_staging_clone
+    make_profile books 8123 demo
+    item_fixture
+    make_ns_fixture todos
+    touch "$STUB/ss/9123" "$STUB/ss/5547"
+    local cli="$H/devclone/scripts/data-ui" target out st sql feed
+    sql="select 'it''s one';
+select 2"
+    feed="$(printf '%s\n' "$sql")"
+    # --- no terminal and no FORCE: a refusal naming FORCE=1, nothing opened
+    for target in books "stg:books" "itm:$ITEM_NAME" "prd:todos"; do
+        : > "$STUB/psql.log"; : > "$STUB/kubectl.log"
+        expect_die "set FORCE=1 to skip the confirmation" \
+            env NO_TTY=1 run_cli psql "$target" -c 'select 1'
+        if [[ "$target" == *:* ]]; then
+            assert_not_contains "$LAST_DIE_OUTPUT" "Routing to the staging checkout" \
+                "an address stays on the invoking script: $target"
+        fi
+        assert_eq "$(stub_count 'psql -P pager=off' "$STUB/psql.log")" "0" \
+            "no host psql session opened for $target"
+        assert_eq "$(stub_count 'kubectl exec' "$STUB/kubectl.log")" "0" \
+            "no pod session opened for $target"
+    done
+    # --- the question on the terminal, the SQL on standard input: the
+    # reply is read from /dev/tty and the feed reaches the session whole
+    require_pty || return 0
+    touch "$STUB/psql-records-stdin" "$STUB/kubectl-records-stdin"
+    for target in books "stg:books" "itm:$ITEM_NAME" "prd:todos"; do
+        rm -f "$STUB/psql.stdin" "$STUB/kubectl.stdin"
+        : > "$STUB/psql.log"; : > "$STUB/kubectl.log"
+        pty_run "$target" "$sql" "$cli" psql "$target" -c 'select 1'; st=$?
+        (( st == 0 )) || fail "with the right reply typed, $target must connect (exit ${st}): ${PTY_OUTPUT:0:300}"
+        assert_contains "$PTY_OUTPUT" "Type the target ('$target') to confirm: " \
+            "the question names the target: $target"
+        if [[ "$target" == prd:* ]]; then
+            assert_eq "$(cat "$STUB/kubectl.stdin" 2>/dev/null)" "$feed" \
+                "the feed reached the pod session whole: $target"
+        else
+            assert_eq "$(cat "$STUB/psql.stdin" 2>/dev/null)" "$feed" \
+                "the feed reached the host session whole: $target"
+        fi
+    done
+    # A wrong reply, and an end-of-file at the terminal, both abort
+    # with no connection.
+    : > "$STUB/psql.log"; : > "$STUB/kubectl.log"
+    pty_run "nope" "$sql" "$cli" psql stg:books -c 'select 1'; st=$?
+    (( st != 0 )) || fail "a wrong reply must abort"
+    assert_contains "$PTY_OUTPUT" "Confirmation did not match; aborting."
+    pty_run "" "$sql" "$cli" psql stg:books -c 'select 1'; st=$?
+    (( st != 0 )) || fail "an end-of-file at the terminal must abort"
+    assert_contains "$PTY_OUTPUT" "Confirmation did not match; aborting."
+    assert_eq "$(stub_count 'psql -P pager=off' "$STUB/psql.log")" "0" "neither opened a connection"
+    rm -f "$STUB/psql-records-stdin" "$STUB/kubectl-records-stdin"
+    # --- FORCE=1 with no terminal: the session opens, the log names
+    # the database, and nothing is asked
+    for target in books "stg:books" "itm:$ITEM_NAME" "prd:todos"; do
+        : > "$STUB/psql.log"; : > "$STUB/kubectl.log"
+        expect_ok env FORCE=1 NO_TTY=1 run_cli psql "$target" -c 'select 1'
+        assert_contains "$LAST_OK_OUTPUT" "Opening a read/write psql session on $target — " \
+            "FORCE=1 names the database it opened: $target"
+        assert_not_contains "$LAST_OK_OUTPUT" "to confirm" "and asks nothing: $target"
+    done
+    assert_eq "$(stub_count 'kubectl exec' "$STUB/kubectl.log")" "1" "the prd: target opened its pod session"
+    # The prompt option: after start_psql's own options, before the
+    # operator's — never the first word of the line, which is why an
+    # operator's later -v of the same name wins.
+    FORCE=1 NO_TTY=1 run_cli psql stg:books -c 'select 1' >/dev/null 2>&1; st=$?
+    assert_eq "$st" "0" "stg:books under FORCE=1 connects"
+    assert_eq "$(tail -1 "$STUB/psql.log")" \
+        "psql -P pager=off -h 127.0.0.1 -p 9123 -d books -U books -v PROMPT1=stg:books=%#  -c select 1" \
+        "the prompt option follows start_psql's own options"
+    # --- in an item's clone: a target that is not the clone's own item
+    # asks, on the clone's own script; the clone's own item does not
+    expect_die "set FORCE=1 to skip the confirmation" \
+        env NO_TTY=1 run_item_cli "$ITEM_NAME" psql stg:books -c 'select 1'
+    assert_not_contains "$LAST_DIE_OUTPUT" "Routing to the staging checkout" \
+        "an address stays on the clone's own script"
+    NO_TTY=1 run_item_cli "$ITEM_NAME" psql "itm:$ITEM_NAME" -c 'select 1' \
+        >"$H/own.out" 2>"$H/own.err"; st=$?
+    (( st == 0 )) || fail "the clone's own item, named, asks nothing and connects (exit ${st}): $(cat "$H/own.err")"
+    assert_not_contains "$(cat "$H/own.out" "$H/own.err")" "Routing to the staging checkout"
+    assert_eq "$(cat "$H/own.out")" "" "standard output is psql's alone"
+    assert_contains "$(cat "$H/own.err")" "Opening a read/write psql session on itm:$ITEM_NAME — " \
+        "the session's line is on standard error"
+    assert_eq "$(tail -1 "$STUB/psql.log")" \
+        "psql -P pager=off -h 127.0.0.1 -p 5547 -d dataui -U dataui -v PROMPT1=itm:$ITEM_NAME=%#  -c select 1" \
+        "it connects to the item's database"
+    # --test after a target is refused before any question
+    expect_die "bare 'data-ui psql --test' inside the item's clone opens it" \
+        env NO_TTY=1 run_item_cli "$ITEM_NAME" psql stg:books --test -c x
+    assert_not_contains "$LAST_DIE_OUTPUT" "to confirm"
+    # --- what this side can resolve comes before the question
+    expect_die "Unknown profile 'nosuch'" env NO_TTY=1 run_cli psql stg:nosuch -c 'select 1'
+    assert_not_contains "$LAST_DIE_OUTPUT" "FORCE" "an unknown profile is refused before any question"
+    expect_die "Unknown item 'simple-plan-sg_never'" env NO_TTY=1 run_cli psql itm:simple-plan-sg_never -c 'select 1'
+    assert_not_contains "$LAST_DIE_OUTPUT" "FORCE" "an unknown item is refused before any question"
+    # --- the no-target arms ask nothing, with neither a terminal nor
+    # FORCE (the clone arm's block is in test_item_clone_dev_verbs_use_the_item)
+    touch "$STUB/ss/5444"
+    NO_TTY=1 run_cli psql <<< 'select 1' >"$H/bare.out" 2>&1; st=$?
+    (( st == 0 )) || fail "bare psql with no terminal and no FORCE connects (exit ${st}): $(cat "$H/bare.out")"
+    assert_not_contains "$(cat "$H/bare.out")" "to confirm"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "psql -P pager=off -h 127.0.0.1 -p 5444 -d dataui -U dataui" \
+        "bare psql keeps psql's default: no prompt option"
+}
+
+test_psql_addresses_never_route() {
+    # An address stays on the invoking script — before a staging clone
+    # exists, after one does, and from an item's clone — while a bare
+    # profile name still routes; routed, the options after the name now
+    # reach psql there.
+    exec </dev/null
+    make_profile books 8123 demo
+    item_fixture
+    touch "$STUB/ss/9123" "$STUB/ss/5547"
+    local line="psql -P pager=off -h 127.0.0.1 -p 9123 -d books -U books -v PROMPT1=stg:books=%#  -c select 1"
+    local routed="psql -P pager=off -h 127.0.0.1 -p 9123 -d books -U books -v PROMPT1=books=%#  -c select 1"
+    # Before a staging clone exists: the address connects with the
+    # profile's coordinates, the bare name dies naming staging update.
+    expect_ok env FORCE=1 NO_TTY=1 run_cli psql stg:books -c 'select 1'
+    assert_not_contains "$LAST_OK_OUTPUT" "Routing to the staging checkout"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "$line"
+    expect_die "run 'scripts/data-ui staging update' first" env FORCE=1 NO_TTY=1 run_cli psql books -c 'select 1'
+    assert_not_contains "$LAST_DIE_OUTPUT" "to confirm" "the bare name dies at the routing, before any question"
+    # With one: the address still stays, the bare name still routes,
+    # and psql receives -c select 1 there.
+    make_staging_clone
+    expect_ok env FORCE=1 NO_TTY=1 run_cli psql stg:books -c 'select 1'
+    assert_not_contains "$LAST_OK_OUTPUT" "Routing to the staging checkout"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "$line"
+    expect_ok env FORCE=1 NO_TTY=1 run_cli psql books -c 'select 1'
+    assert_contains "$LAST_OK_OUTPUT" "Routing to the staging checkout" "a bare profile name still routes"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "$routed" "and psql receives the options after the name there"
+    # The same two from an item's clone.
+    expect_ok env FORCE=1 NO_TTY=1 run_item_cli "$ITEM_NAME" psql stg:books -c 'select 1'
+    assert_not_contains "$LAST_OK_OUTPUT" "Routing to the staging checkout" "the address runs on the clone's own script"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "$line"
+    expect_ok env FORCE=1 NO_TTY=1 run_item_cli "$ITEM_NAME" psql books -c 'select 1'
+    assert_contains "$LAST_OK_OUTPUT" "Routing to the staging checkout" "the profile name is routed"
+    assert_eq "$(tail -1 "$STUB/psql.log")" "$routed"
+}
+
+test_psql_prd_session_runs_in_the_pod() {
+    # A prd: target runs psql inside the instance's postgres pod: one
+    # kubectl exec, no Secret read, no password anywhere in the
+    # command, host psql never called, standard output psql's alone.
+    # The resolver tells not-deployed-here from kubectl-could-not-ask.
+    exec </dev/null
+    make_ns_fixture todos
+    local out st err="$H/work/psql-stderr" log
+    : > "$STUB/kubectl.log"; : > "$STUB/psql.log"
+    out=$(FORCE=1 NO_TTY=1 run_cli psql prd:todos -c 'select 1' 2>"$err"); st=$?
+    (( st == 0 )) || fail "prd:todos under FORCE=1 connects (exit ${st}): $(cat "$err")"
+    assert_eq "$out" "" "standard output is psql's alone"
+    assert_contains "$(cat "$err")" \
+        "Opening a read/write psql session on prd:todos — site $REAL_HOST, namespace dataui-todos, deployment dataui-todos-postgres." \
+        "the session's line, on standard error"
+    log=$(cat "$STUB/kubectl.log")
+    assert_contains "$log" "get ns dataui-todos" "the namespace is the cluster's answer"
+    assert_eq "$(grep -c '^kubectl exec ' "$STUB/kubectl.log")" "1" "exactly one exec"
+    assert_contains "$log" "kubectl exec -i -n dataui-todos deploy/dataui-todos-postgres -- sh -c " \
+        "no -t: standard input is not a terminal"
+    assert_not_contains "$log" "get secret" "the host reads no Secret"
+    assert_not_contains "$log" "dbpw" "and the Secret's password appears nowhere"
+    assert_eq "$(cat "$STUB/psql.log")" "" "no host psql"
+    assert_contains "$log" 'PGPASSWORD="$POSTGRES_PASSWORD"' "the password comes from inside the pod"
+    assert_contains "$log" "exec psql"
+    assert_contains "$log" "-h 127.0.0.1 -U dataui -d dataui"
+    assert_contains "$log" "-v PROMPT1=prd:todos=%#  -P pager=off -h 127.0.0.1 -U dataui -d dataui -c select 1" \
+        "the prompt option precedes the operator's"
+    # A feed on standard input reaches the pod whole.
+    touch "$STUB/kubectl-records-stdin"; rm -f "$STUB/kubectl.stdin"
+    out=$(FORCE=1 NO_TTY=1 run_cli psql prd:todos <<< 'select 1
+select 2' 2>"$err"); st=$?
+    (( st == 0 )) || fail "a feed under FORCE=1 connects (exit ${st}): $(cat "$err")"
+    assert_eq "$(cat "$STUB/kubectl.stdin")" "$(printf 'select 1\nselect 2\n')" "the feed reaches the pod whole"
+    rm "$STUB/kubectl-records-stdin"
+    # The status is psql's, handed back through exec.
+    local n
+    for n in 3 1; do
+        echo "$n" > "$STUB/kubectl-exec-exit"
+        FORCE=1 NO_TTY=1 run_cli psql prd:todos -c 'select 1' >/dev/null 2>&1; st=$?
+        assert_eq "$st" "$n" "kubectl-exec-exit $n comes back as the verb's status"
+    done
+    rm "$STUB/kubectl-exec-exit"
+    # Under a terminal on standard input, the exec carries -t.
+    require_pty || return 0
+    : > "$STUB/kubectl.log"
+    pty_run "" "" env FORCE=1 "$H/devclone/scripts/data-ui" psql prd:todos -c 'select 1'; st=$?
+    (( st == 0 )) || fail "prd:todos under FORCE=1 on a terminal connects (exit ${st}): ${PTY_OUTPUT:0:300}"
+    assert_contains "$(cat "$STUB/kubectl.log")" "kubectl exec -i -t -n dataui-todos deploy/dataui-todos-postgres" \
+        "standard input is a terminal: the exec carries -t"
+    # --- the resolver's three answers
+    expect_die "No deployed instance 'nope' on this site (namespace dataui-nope not found in the cluster). An app on another site is named with it: prod-2:prd:nope." \
+        env FORCE=1 NO_TTY=1 run_cli psql prd:nope -c 'select 1'
+    touch "$STUB/kubectl-unreachable"
+    expect_die "kubectl could not ask the cluster about namespace dataui-todos: The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?" \
+        env FORCE=1 NO_TTY=1 run_cli psql prd:todos -c 'select 1'
+    assert_not_contains "$LAST_DIE_OUTPUT" "No deployed instance" "a cluster that cannot be asked is not an instance that is not deployed"
+    rm "$STUB/kubectl-unreachable"
+    # The deploy-host guard, before the cluster is asked.
+    write_site_marker evo-x2
+    : > "$STUB/kubectl.log"
+    expect_die "psql with a prd: target must run on prod-2 (this is evo-x2)" \
+        env FORCE=1 NO_TTY=1 CLI_DEPLOY_HOST=prod-2 run_cli psql prd:todos -c 'select 1'
+    assert_eq "$(cat "$STUB/kubectl.log")" "" "the host guard refuses before kubectl is asked"
+}
+
+test_psql_prd_relay_two_sites() {
+    # <site>:prd:<instance> naming this site is the local arm with no
+    # ssh. Naming another site, it is confirmed here and relayed to
+    # that site's production clone: the identity check first, one
+    # relay, FORCE=1 forwarded, no -t unless standard input is a
+    # terminal, the site's status and answer passed back.
+    exec </dev/null
+    site_copy_fixture
+    make_ns_fixture todos
+    make_ns_fixture backlog
+    local cli="$H/devclone/scripts/data-ui" out st log
+    # --- the site naming this host: local, no ssh
+    : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"
+    expect_ok env FORCE=1 NO_TTY=1 run_cli psql evo-x2:prd:todos -c 'select 1'
+    assert_eq "$(cat "$STUB/ssh.log")" "" "a prefix naming this site makes no ssh call"
+    assert_contains "$LAST_OK_OUTPUT" \
+        "Opening a read/write psql session on evo-x2:prd:todos — site evo-x2, namespace dataui-todos, deployment dataui-todos-postgres."
+    assert_contains "$(cat "$STUB/kubectl.log")" "kubectl exec -i -n dataui-todos deploy/dataui-todos-postgres" \
+        "and execs on dataui-todos"
+    # --- another site
+    : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"
+    expect_ok env FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:backlog -c 'select 1'
+    assert_contains "$LAST_OK_OUTPUT" \
+        "Opening a read/write psql session on prod-2:prd:backlog — site prod-2, relayed over ssh; namespace dataui-backlog, deployment dataui-backlog-postgres."
+    log=$(cat "$STUB/ssh.log")
+    assert_eq "$(wc -l <<< "$log")" "2" "one identity check and one relay"
+    assert_contains "$log" 'snapshot\ site\ id' "the site is checked first"
+    assert_contains "$log" 'psql\ prod-2:prd:backlog\ -c\ select' "then the verb runs there"
+    local id_at relay_at
+    id_at=$(grep -n 'snapshot\\ site\\ id' "$STUB/ssh.log" | head -1 | cut -d: -f1)
+    relay_at=$(grep -n 'psql\\ prod-2:prd:backlog' "$STUB/ssh.log" | head -1 | cut -d: -f1)
+    if [[ -z "$id_at" || -z "$relay_at" ]] || (( id_at >= relay_at )); then
+        fail "the identity check must precede the relay (ssh.log lines ${id_at:-?} and ${relay_at:-?})"
+    fi
+    assert_contains "$log" 'export\ FORCE=1' "the relayed export carries FORCE=1"
+    assert_not_contains "$log" "DEPLOY_HOST=" "the invoking host's DEPLOY_HOST stays home"
+    assert_not_contains "$log" "STAGING_HOST=" "and so does its STAGING_HOST"
+    assert_not_contains "$(sed -n "${relay_at}p" "$STUB/ssh.log")" '-t\ prod-2' \
+        "no -t: standard input is not a terminal"
+    assert_contains "$(cat "$STUB/kubectl.log")" "kubectl exec -i -n dataui-backlog deploy/dataui-backlog-postgres" \
+        "the exec is the site's own, on dataui-backlog"
+    assert_not_contains "$(cat "$STUB/kubectl.log")" "dataui-todos" "and none on a local namespace"
+    # A feed lands in the pod through the relay.
+    touch "$STUB/kubectl-records-stdin"; rm -f "$STUB/kubectl.stdin"
+    FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:backlog <<< 'select 1' >/dev/null 2>&1; st=$?
+    (( st == 0 )) || fail "a feed through the relay connects (exit ${st})"
+    assert_eq "$(cat "$STUB/kubectl.stdin")" "select 1" "the feed reaches the pod through the relay"
+    rm "$STUB/kubectl-records-stdin"
+    # The site's status comes back, with one line after its own answer.
+    echo 3 > "$STUB/kubectl-exec-exit"
+    out=$(FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:backlog -c 'select 1' 2>"$H/relay.err"); st=$?
+    assert_eq "$st" "3" "the site's psql status is the verb's"
+    assert_eq "$out" "" "and standard output stays empty"
+    assert_contains "$(cat "$H/relay.err")" \
+        "psql on 'prod-2' exited 3 — the site's own answer is above. A site whose production clone predates the psql targets refuses them until its next deploy updates that clone." \
+        "the hint line, on standard error"
+    rm "$STUB/kubectl-exec-exit"
+    # --- without FORCE and without a terminal: the one identity call,
+    # then the refusal — no relay
+    : > "$STUB/ssh.log"
+    expect_die "set FORCE=1 to skip the confirmation" env NO_TTY=1 run_cli psql prod-2:prd:backlog -c 'select 1'
+    assert_eq "$(wc -l < "$STUB/ssh.log")" "1" "the identity check, and no relay"
+    assert_contains "$(cat "$STUB/ssh.log")" 'snapshot\ site\ id'
+    # --- a terminal: the right reply relays exactly once, with FORCE=1
+    # in the export (the operator did not type it); a wrong reply, not
+    # at all; FORCE=1 typed on a terminal makes the relay's ssh carry -t
+    require_pty || return 0
+    : > "$STUB/ssh.log"
+    pty_run "prod-2:prd:backlog" "select 1" "$cli" psql prod-2:prd:backlog -c 'select 1'; st=$?
+    (( st == 0 )) || fail "with the right reply typed, the relay runs (exit ${st}): ${PTY_OUTPUT:0:300}"
+    assert_contains "$PTY_OUTPUT" "Type the target ('prod-2:prd:backlog') to confirm: " "the question is asked here"
+    assert_eq "$(wc -l < "$STUB/ssh.log")" "2" "one identity check and exactly one relay"
+    assert_contains "$(cat "$STUB/ssh.log")" 'psql\ prod-2:prd:backlog\ -c\ select'
+    assert_contains "$(sed -n '2p' "$STUB/ssh.log")" 'export\ FORCE=1' "the operator answered here: the relay sends FORCE=1"
+    : > "$STUB/ssh.log"
+    pty_run "nope" "select 1" "$cli" psql prod-2:prd:backlog -c 'select 1'; st=$?
+    (( st != 0 )) || fail "a wrong reply must abort before the relay"
+    assert_contains "$PTY_OUTPUT" "Confirmation did not match; aborting."
+    assert_eq "$(wc -l < "$STUB/ssh.log")" "1" "the identity check only: nothing relayed"
+    : > "$STUB/ssh.log"
+    pty_run "" "" env FORCE=1 "$cli" psql prod-2:prd:backlog -c 'select 1'; st=$?
+    (( st == 0 )) || fail "FORCE=1 on a terminal relays (exit ${st}): ${PTY_OUTPUT:0:300}"
+    assert_eq "$(wc -l < "$STUB/ssh.log")" "2"
+    assert_contains "$(sed -n '2p' "$STUB/ssh.log")" '-t\ prod-2' "standard input is a terminal: the relay's ssh carries -t"
+    # --- what this side can see: an unreachable site, a stale alias
+    touch "$STUB/ssh-unreachable"
+    expect_die "Cannot reach 'prod-2' via ssh" env FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:backlog -c 'select 1'
+    rm "$STUB/ssh-unreachable"
+    printf 'prod-9\n' > "$H/sites/prod-2/site"
+    expect_die "Site 'prod-2' is 'prod-9' (its own marker)" env FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:backlog -c 'select 1'
+    printf 'prod-2\n' > "$H/sites/prod-2/site"
+    # --- what it cannot: an instance the site does not hold is the far
+    # side's answer — relayed once, refused there with nothing opened,
+    # the plain refusal (the target already names its site), and the
+    # hint line after it
+    : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"
+    out=$(FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:nope -c 'select 1' 2>"$H/residual.err"); st=$?
+    (( st != 0 )) || fail "an instance the site does not hold must fail"
+    assert_eq "$out" "" "and standard output stays empty"
+    out=$(cat "$H/residual.err")
+    assert_eq "$(wc -l < "$STUB/ssh.log")" "2" "the identity check, then relayed once"
+    assert_contains "$out" "No deployed instance 'nope' on this site (namespace dataui-nope not found in the cluster)." \
+        "the far side's refusal comes back, on standard error"
+    assert_not_contains "$out" "An app on another site is named with it" "a prefixed target gets the plain refusal"
+    assert_eq "$(stub_count 'kubectl exec' "$STUB/kubectl.log")" "0" "nothing opened there"
+    assert_contains "$out" "psql on 'prod-2' exited" "and the hint line follows"
+    local at_answer at_hint
+    at_answer=$(grep -n "No deployed instance 'nope'" <<< "$out" | head -1 | cut -d: -f1)
+    at_hint=$(grep -n "psql on 'prod-2' exited" <<< "$out" | head -1 | cut -d: -f1)
+    if [[ -z "$at_answer" || -z "$at_hint" ]] || (( at_answer >= at_hint )); then
+        fail "the site's answer must precede the hint line (output lines ${at_answer:-?} and ${at_hint:-?})"
+    fi
+    # --- on prod-2 itself: the boundary passes, nothing goes through
+    # ssh, and the exec is local
+    write_site_marker prod-2
+    : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"
+    expect_ok env FORCE=1 NO_TTY=1 run_prod2 psql prod-2:prd:backlog -c 'select 1'
+    assert_not_contains "$LAST_OK_OUTPUT" "production-only" "the boundary passes a prd: target"
+    assert_eq "$(cat "$STUB/ssh.log")" "" "nothing goes through ssh"
+    assert_contains "$(cat "$STUB/kubectl.log")" "kubectl exec -i -n dataui-backlog deploy/dataui-backlog-postgres" \
+        "and the exec is local"
 }
 
 # ---------------------------------------------------------------------------
@@ -3925,9 +4395,11 @@ test_item_clone_dev_verbs_use_the_item() {
     # everywhere else psql's options are still what they were: routed
     out=$(run_cli psql -c 'select 1' 2>&1); st=$?
     assert_contains "$out" "Routing to the staging checkout" "outside an item's clone, routing is unchanged"
-    # a profile name still routes, from an item's clone too
+    # a profile name still routes, from an item's clone too (a named
+    # profile asks now: NO_TTY keeps the routed run from waiting at a
+    # terminal when the suite is run from one)
     : > "$STUB/docker.log"
-    out=$(run_item_cli "$ITEM_NAME" psql books 2>&1); st=$?
+    out=$(NO_TTY=1 run_item_cli "$ITEM_NAME" psql books 2>&1); st=$?
     assert_contains "$out" "Routing to the staging checkout"
     out=$(run_item_cli "$ITEM_NAME" repl books 2>&1); st=$?
     assert_contains "$out" "Routing to the staging checkout"
@@ -3940,6 +4412,7 @@ test_item_clone_dev_verbs_use_the_item() {
     expect_die "its image is the unit's, $ITEM_UNIT" run_item_cli "$ITEM_NAME" db
     expect_die "stop-repl-db names the development database" run_item_cli "$ITEM_NAME" stop-repl-db
     expect_die "dev: address names the development database" run_item_cli "$ITEM_NAME" snapshot save x dev:todos
+    expect_die "dev: address names the development database" run_item_cli "$ITEM_NAME" psql dev:todos
     assert_eq "$(cat "$STUB/docker.log")" "" "no database is started for any of them"
     assert_eq "$(git -C "$ITEM_REPO" status --porcelain --untracked-files=all)" "" "the clone stays clean"
 }
@@ -4857,7 +5330,7 @@ run_prod2() {
       export DEPLOY_HOST=prod-2 K3D_CLUSTER=prod-2 AWS_REGION=us-east-1
       export SITE_PUBLIC_IP="${SITE_PUBLIC_IP:-203.0.113.10}"
       cd "${CLI_CWD:-$H/work}" || exit 1
-      exec "$H/devclone/scripts/data-ui" "$@" )
+      subject_exec "$H/devclone/scripts/data-ui" "$@" )
 }
 
 expected_ref() { # expected_ref MODEL — the content-addressed image ref
@@ -5021,13 +5494,16 @@ test_site_production_only_boundary() {
     write_site_marker prod-2
     local out
     # Every staging-routable shape dies AT THE BOUNDARY: nonzero, the
-    # production-only message, no routing line, no stub mutation.
+    # production-only message, no routing line, no stub mutation. A psql
+    # naming a profile or an stg:/itm:/dev: address is one of them; a
+    # prd: target is not (the routing-shapes test below).
     local shape
     for shape in "staging update" "snapshot save name1 stg:books" \
                  "snapshot restore name1 stg:books" \
                  "snapshot sweep-orphans stg:books" \
                  "repl books" \
-                 "db books" "psql books" "demo start x" "e-demo start x" \
+                 "db books" "psql books" "psql stg:books" "psql itm:x" "psql dev:books" \
+                 "demo start x" "e-demo start x" \
                  "item start x" "item which x" \
                  "deploy-from-modelbank vipmb" \
                  "profile list" "profile expose books"; do
@@ -5042,9 +5518,11 @@ test_site_production_only_boundary() {
     # The site rule: a snapshot operand naming evo-x2 dies at the same
     # boundary with its own message — needled on a phrase only it
     # carries (the message above already holds both "production-only"
-    # and "evo-x2", and expect_die-style needles are substrings).
+    # and "evo-x2", and expect_die-style needles are substrings). A psql
+    # target naming evo-x2 dies the same way, with psql's own message.
     for shape in "snapshot copy evo-x2:a b" "snapshot copy b evo-x2:a" \
-                 "snapshot list evo-x2:" "snapshot save evo-x2:x prd:backlog"; do
+                 "snapshot list evo-x2:" "snapshot save evo-x2:x prd:backlog" \
+                 "psql evo-x2:prd:scenebook"; do
         : > "$STUB/ssh.log"; : > "$STUB/scp.log"
         out=$(run_prod2 $shape 2>&1); st=$?
         (( st != 0 )) || fail "a snapshot operand naming evo-x2 must be refused here: ${shape}"
@@ -5085,6 +5563,21 @@ test_site_production_only_boundary_routing_shapes() {
     out=$(run_prod2 snapshot restore nope prd:todos 2>&1); st=$?
     assert_not_contains "$out" "production-only" "prd: restores pass the boundary"
     (( st != 0 )) || fail "prd: restore of a missing snapshot must fail inside the verb"
+    # A prd: psql target is a site-local shape too: bare or naming this
+    # site, it passes the boundary and dies inside the verb (here: the
+    # instance is not deployed) — before any question — and nothing
+    # goes through ssh.
+    : > "$STUB/ssh.log"
+    for shape in "prd:todos" "prod-2:prd:todos"; do
+        out=$(NO_TTY=1 run_prod2 psql "$shape" -c 'select 1' 2>&1); st=$?
+        assert_not_contains "$out" "production-only" "a psql $shape target passes the boundary"
+        assert_contains "$out" "No deployed instance 'todos' on this site" "and dies inside the verb"
+        assert_not_contains "$out" "to confirm" "before any question"
+        (( st != 0 )) || fail "psql $shape for an instance that is not deployed must fail"
+    done
+    assert_not_contains "$out" "An app on another site is named with it" \
+        "a prefixed target gets the plain refusal"
+    assert_eq "$(cat "$STUB/ssh.log")" "" "a prefix naming this site makes no ssh call"
     # The site rule keeps other production sites open and the site's
     # own pool local: neither is the boundary's to refuse — each dies
     # inside the verb instead — and the remote half answers here.
@@ -7537,6 +8030,11 @@ main() {
     t routing_named_repl_db_psql_run_no_npm
     t routing_active_profile_repl_refusal_mutates_nothing
     t routing_wrong_hosts_fail_before_mutation
+    t psql_target_grammar
+    t psql_named_targets_confirm_on_the_terminal
+    t psql_addresses_never_route
+    t psql_prd_session_runs_in_the_pod
+    t psql_prd_relay_two_sites
 
     t item_ports_profile_create_skips_item_ports
     t item_create_allocates_and_writes_once

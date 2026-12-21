@@ -2551,3 +2551,139 @@ directly rather than followed by drakma."
   (let ((r (pp-http "/p/contact/")))
     (is (equal 404 (getf r :code)))
     (is (equal "no-store" (pp-http-header r "Cache-Control")))))
+
+;;
+;; Record pages: :code and :textarea rows in the scalar <dl> (item
+;; "Code does not render correctly in /p/")
+;;
+
+(defparameter *pp-code-source* (format nil "(defun f (x))~%  (+ x 1))"))
+(defparameter *pp-code-notes* (format nil "line one~%line two"))
+
+(defun pp-code-seed ()
+  "Seed the public-code-test fixture: two public snippets. Returns
+an id plist (:lisp :markup)."
+  (flet ((snippet (name &rest data)
+            (be-insert :snippets (list* :name name data)
+              "admin" :roles '("public"))))
+    (list
+      :lisp (snippet "Lisp snippet"
+              :body "A *small* function."
+              :model *pp-code-source*
+              :patch "(defvar *n* 1)"
+              :notes *pp-code-notes*
+              :level "advanced")
+      :markup (snippet "Markup snippet"
+                :body "Angles and quotes."
+                :model "<b> & \"q\" it's"
+                :level "basic"))))
+
+(def-suite public-code-suite
+  :description
+  "Public record pages: :code and :textarea rows in the scalar <dl>")
+
+(in-suite public-code-suite)
+
+(defun pp-code-article (key)
+  "The <article> onward of the seeded snippet KEY's record document."
+  (pp-media-article
+    (render-record-document :snippets (getf *fixture* key)
+      :origin *pp-origin*)))
+
+(test pp-code-rows
+  (let* ((article (pp-code-article :lisp))
+         (dl (search "<dl class=\"fields\">" article))
+         (md (search "<p>A <em>small</em> function.</p>" article))
+         (model (search "<dt>Model Code</dt>" article))
+         (patch (search "<dt></dt><dd><pre><code>" article))
+         (notes (search "<dt>Notes</dt>" article))
+         (level (search "<dt>Level</dt>" article)))
+    ;; :code — escaped text in <pre><code>, the page document's markup
+    (is (search
+          (format nil "<dt>Model Code</dt><dd><pre><code>~a</code></pre></dd>"
+            *pp-code-source*)
+          article))
+    ;; :textarea — the page document's prewrap cell
+    (is (search
+          (format nil "<dt>Notes</dt><dd class=\"prewrap\">~a</dd>"
+            *pp-code-notes*)
+          article))
+    ;; :hide-label t keeps an empty <dt></dt> cell (the shared printer)
+    (is (search "<dt></dt><dd><pre><code>(defvar *n* 1)</code></pre></dd>"
+          article))
+    ;; every other widget: the plain row it had before
+    (is (search "<dt>Level</dt><dd>advanced</dd>" article))
+    ;; one <dl>, after the markdown body, rows in View-form order
+    (is (= 1 (pp-media-count "<dl class=\"fields\">" article)))
+    (is-true (and md dl model patch notes level
+               (< md dl) (< dl model) (< model patch) (< patch notes)
+               (< notes level)))))
+
+(test pp-code-escapes
+  (let* ((html (render-record-document :snippets (getf *fixture* :markup)
+                  :origin *pp-origin*))
+         (article (pp-media-article html)))
+    ;; the value is text, never markup
+    (is (search
+          (concatenate 'string
+            "<dt>Model Code</dt><dd><pre><code>&lt;b&gt; &amp; "
+            "&quot;q&quot; it&#39;s</code></pre></dd>")
+          article))
+    ;; the JSON-LD block stays the page's only <script>
+    (is (= 1 (length (re:all-matches-as-strings "<script" html))))
+    ;; NULL :patch / :notes contribute no row
+    (is (= 1 (pp-media-count "<pre><code>" article)))
+    (is (null (search "<dt></dt>" article)))
+    (is (null (search "<dt>Notes</dt>" article)))))
+
+(test pp-code-scalar-field-row-p
+  (let ((code-row (lambda (value)
+                    (scalar-field-row-p :snippets :model
+                      (list :model value)))))
+    (is-true (funcall code-row *pp-code-source*))
+    (is-false (funcall code-row nil))
+    (is-false (funcall code-row :null))
+    ;; blank text of a :code widget: no <pre> box for nothing
+    (is-false (funcall code-row ""))
+    (is-false (funcall code-row (format nil " ~%  ")))
+    ;; the rule is the :code widget's alone — a blank text of any
+    ;; other widget keeps its row, as before
+    (is-true (scalar-field-row-p :snippets :level (list :level "")))
+    (is-true (scalar-field-row-p :snippets :notes (list :notes "")))))
+
+(test pp-code-row-printer
+  ;; the one row printer both document bodies call
+  (let ((fields (list :model *pp-code-source* :patch "x"
+                  :notes *pp-code-notes* :level "advanced"))
+        (def (lambda (key)
+               (u:tree-get *compiled-model* :snippets :fields key))))
+    (is (equal
+          (format nil "<dt>Model Code</dt><dd><pre><code>~a</code></pre></dd>"
+            *pp-code-source*)
+          (render-field-row :snippets :model (funcall def :model) fields)))
+    (is (equal "<dt></dt><dd><pre><code>x</code></pre></dd>"
+          (render-field-row :snippets :patch (funcall def :patch) fields)))
+    (is (equal
+          (format nil "<dt>Notes</dt><dd class=\"prewrap\">~a</dd>"
+            *pp-code-notes*)
+          (render-field-row :snippets :notes (funcall def :notes) fields)))
+    (is (equal "<dt>Level</dt><dd>advanced</dd>"
+          (render-field-row :snippets :level (funcall def :level) fields)))))
+
+(test pp-code-null-code
+  (let ((id (getf *fixture* :lisp)))
+    (unwind-protect
+        (progn
+          ;; clear-to-NULL: no row, no label, no box
+          (be-update :snippets id (list :model nil) "admin")
+          (let ((article (pp-code-article :lisp)))
+            (is (null (search "<dt>Model Code</dt>" article)))
+            (is (= 1 (pp-media-count "<pre><code>" article)))))
+      (be-update :snippets id (list :model *pp-code-source*) "admin"))))
+
+(test pp-code-route
+  (let ((r (pp-route :get
+              (format nil "/p/snippets/~a" (getf *fixture* :lisp)))))
+    (is (equal 200 (first r)))
+    (is (equal :html (fourth r)))
+    (is (search "<dt>Model Code</dt><dd><pre><code>" (third r)))))

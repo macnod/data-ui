@@ -615,6 +615,231 @@ td input[type='checkbox'].row-select {
   }
 }
 
+/* --- Date-time panel (DateTimePicker.tsx) --- */
+
+/* The :widget :date-time panel: a Date box, a month grid, three
+   time boxes and a footer of buttons — ordinary controls, each
+   labelled, all drawn in the page. (It used to hold the browser's
+   own datetime-local input, whose calendar is an OS-level window
+   that covered the footer and behaved differently in each
+   browser.) The type selectors at the top of this file — table,
+   th, td, button — would draw the grid as boxed cells under a
+   grey header row and paint the day buttons grey; each is reset
+   under .dt-panel. */
+
+.dt-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: calc(100vw - 3rem);
+}
+
+/* The boxes: one look in every browser (a bare input keeps the
+   browser's own), the app's input colours in both themes. */
+.dt-panel input {
+  box-sizing: border-box;
+  padding: 0.15rem 0.4rem;
+  border: 1px solid var(--input-border);
+  border-radius: 4px;
+  background: var(--input-bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+.dt-panel input[aria-invalid='true'] {
+  border-color: var(--error);
+}
+
+/* A focus ring of its own: the day buttons are borderless, so
+   the boxes' outline would sit on their border. */
+.dt-panel input:focus,
+.dt-panel button:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 1px;
+}
+
+/* A label beside its box. */
+.dt-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.dt-row > span,
+.dt-time-title,
+.dt-unit > span {
+  color: var(--label);
+}
+
+/* Ten characters of text and room on either side. */
+.dt-date {
+  width: 11.5ch;
+}
+
+/* Month header: « ‹  month year  › ». The outer two move a year
+   at a time — a distant month by months alone is a long click. */
+.dt-cal-head {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+  margin-bottom: 0.25rem;
+}
+
+.dt-cal-title {
+  flex: 1;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.dt-cal-head button {
+  min-width: 1.8rem;
+  height: 1.8rem;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.dt-cal-head button:hover {
+  background: var(--hover-bg);
+}
+
+/* The month grid: six rows of seven, no cell borders. Always six
+   rows, so the panel keeps one height and the footer's buttons
+   never move under a pointer on its way to them. */
+.dt-panel .dt-grid {
+  width: auto;
+  margin: 0;
+  border-spacing: 0.15rem;
+  border-collapse: separate;
+  table-layout: fixed;
+}
+
+.dt-panel .dt-grid th,
+.dt-panel .dt-grid td {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: center;
+}
+
+.dt-panel .dt-grid th {
+  color: var(--muted);
+  font-size: 0.85em;
+  font-weight: normal;
+}
+
+.dt-day {
+  display: block;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.dt-day:hover:not([aria-disabled='true']) {
+  background: var(--hover-bg);
+}
+
+/* A neighbouring month's day, filling out the grid: shown, not
+   pickable (aria-disabled, not disabled — see DateTimePanel). */
+.dt-day[aria-disabled='true'] {
+  color: var(--muted-2);
+  cursor: default;
+}
+
+.dt-day-today {
+  box-shadow: inset 0 0 0 1px var(--link);
+}
+
+/* The picked day, in the house's inverted-on-select look
+   (.chip.chip-active). */
+.dt-day-selected,
+.dt-day-selected:hover:not([aria-disabled='true']) {
+  background: var(--fg);
+  color: var(--bg);
+}
+
+/* Time: the caption, then Hour / Minute / Second, each a label
+   over its box, then the AM / PM pair, level with the boxes. */
+.dt-time {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.6rem;
+}
+
+.dt-time-title {
+  margin-right: auto;
+  padding-bottom: 0.35rem;
+  white-space: nowrap;
+}
+
+.dt-unit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  text-align: center;
+}
+
+.dt-unit input {
+  width: 4ch;
+  text-align: center;
+}
+
+/* One height for a time box and for an AM / PM button, so the
+   row stands level whatever height each browser gives a control. */
+.dt-time input,
+.dt-meridiem button {
+  box-sizing: border-box;
+  height: 1.8rem;
+}
+
+/* AM / PM: two buttons side by side, the one in force filled —
+   the picked day's inverted look. */
+.dt-meridiem {
+  display: flex;
+  gap: 0.25rem;
+}
+
+.dt-meridiem button {
+  min-width: 2.4rem;
+  padding: 0 0.4rem;
+  border-radius: 4px;
+}
+
+.dt-meridiem button[aria-pressed='true'] {
+  border-color: var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+}
+
+/* Footer: Clear at the left, Cancel and OK at the right. */
+.dt-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.dt-clear {
+  margin-right: auto;
+}
+
+/* A greyed Clear (nothing to clear) or OK (held): shown dimmed,
+   taking no clicks (aria-disabled rather than disabled — see
+   DateTimePanel). */
+.dt-footer button[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* --- Field help (:ui :help) --- */
 
 /* The "?" toggle rides inline after the label text. */

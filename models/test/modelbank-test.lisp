@@ -65,6 +65,10 @@
            :ui (:label "Rating" :widget :stars :read-only t :precision 1)
            :source (:view :main :table :ratings :column :rating
                     :agg :avg))
+         :check
+         (:type :button
+           :ui (:label "Check" :widget :button)
+           :action (:check-model :field :model))
          :deploy
          (:type :button
            :ui (:label "Deploy Model" :widget :button)
