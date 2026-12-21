@@ -2084,11 +2084,13 @@ function renderFormField(
     // a trigger over a panel of our own — a Date box, a month
     // grid, time boxes and an OK / Cancel footer, all in the
     // page. DateTimePicker owns the draft and the two shapes
-    // (dateTime.ts) — zone-naive, what is picked is what is
-    // stored — and reports a wire-shaped string like textbox, so
-    // form state and every submit path stay as they are. Clear
-    // (to null) only on a nullable field: the wire :not-null
-    // flag, absent means clearable, as for search-select.
+    // (dateTime.ts) — zone-naive, no browser-local conversion;
+    // its wire value is a wall clock in the caller's configured
+    // zone, which the API stores as UTC — and reports a
+    // wire-shaped string like textbox, so form state and every
+    // submit path stay as they are. Clear (to null) only on a
+    // nullable field: the wire :not-null flag, absent means
+    // clearable, as for search-select.
     return (
       <DateTimePicker
         value={value}

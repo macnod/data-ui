@@ -103,20 +103,36 @@ password keeps working."
     (cp-clean-user "cp-alice")))
 
 (test change-password-own-row-guard
-  "bob cannot change alice's password through alice's settings row
-(settings rows are not record-scoped; the hook enforces own-row)."
+  "bob cannot change alice's password through alice's settings row.
+The row gate refuses his press first — user-allowed-resource's
+ownership arm for base :user-setting rows — so be-action signals a
+validation error before stamping anything: alice's status column stays
+idle and her password is unchanged. The hook's own-row comparison stays
+as the belt behind that gate, pinned here by calling the compiled hook
+directly: handed alice's record as bob, it still answers failed."
   (cp-clean-user "cp-alice")
   (cp-clean-user "cp-bob")
   (th-make-user "cp-alice")
   (th-make-user "cp-bob")
   (unwind-protect
     (let* ((id (cp-settings-id "cp-alice"))
-           (result (be-action :settings id :change-password "cp-bob"
-                      '(:current-password "password-1"
-                        :new-password "hacked-99"))))
-      (is (equal (getf result :status) "failed"))
-      (is (equal (getf result :message)
-             "You may only change your own password"))
+           (hook (u:tree-get *compiled-model* :settings :fields
+                   :change-password :compiled-hook))
+           (record (getf (rec id "admin" :type-key :settings) :record)))
+      (signals validation-error
+        (be-action :settings id :change-password "cp-bob"
+          '(:current-password "password-1"
+            :new-password "hacked-99")))
+      (is (equal "idle"
+              (getf (getf (rec id "admin" :type-key :settings) :record)
+                :change-password-status)))
+      (let ((result (funcall hook :settings :change-password record
+                        "cp-bob"
+                        :data '(:current-password "password-1"
+                                 :new-password "hacked-99"))))
+        (is (equal (getf result :status) "failed"))
+        (is (equal (getf result :message)
+               "You may only change your own password")))
       (is-true (a:login *rbac* "cp-alice" "password-1"))
       (is-false (a:login *rbac* "cp-alice" "hacked-99")))
     (cp-clean-user "cp-alice")

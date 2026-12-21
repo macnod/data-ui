@@ -22,6 +22,8 @@ On `GET /api/list` and `GET /api/item`: records of a public type carry an option
 
 ## Data retrieval
 
+**Timestamps.** Every `:type :timestamp` value is read in the caller's time zone on input and rendered in it on output, and stored as UTC — see [Timestamps and the caller's time zone](#timestamps-and-the-callers-time-zone). A UTC caller's traffic is unchanged.
+
 **Empty values in records.** On `GET /api/list`, `GET /api/item`, and `GET /api/value`, a record field with no value is JSON `null` when the field is a scalar (text, number, boolean, timestamp, uuid, a `:target` reference, a password, an `:avg` / `:sum` / `:count` aggregate) and `[]` when the field is list-valued (`:type :list`, a `:join-table` field, or a `:list` / `:distinct` aggregate). The envelope's collections (`records`, `allowed-values` entries, `type-roles`) are always arrays, `[]` when empty. The conversion happens at the REST edge (`wire-record` in `lisp/rest.lisp`); `be-list` / `be-rec` / `be-val` still return Lisp nil to internal callers. Inbound, `null` and `[]` both decode to nil, so either spelling of an empty value sent back on an update means the same thing (an explicit clear); leave a key out to leave its column untouched.
 
 ### `GET /api/list`
@@ -54,7 +56,7 @@ List records for a type. Returns records, form schemas (`list-form`, `add-form`,
 
 ### `GET /api/item`
 
-Fetch a single record by UUID. The `record` object carries the same per-record `update` / `delete` JSON booleans as `/api/list` (row-level, computed from the caller's permissions on this record's own resource).
+Fetch a single record by UUID. The `record` object carries the same per-record `update` / `delete` JSON booleans as `/api/list` (row-level, computed from the caller's permissions on this record's own resource). A base `:user-setting` row (`:settings`) is readable only by its own user and an admin-role holder: anyone else gets a null result.
 
 **Parameters:** `type`, `id`; optional `form`, default `update-form`, accepts `view-form`.
 
@@ -74,13 +76,27 @@ Fetch a single column value from a record. Row-level: the caller needs `read` on
 
 Resolve a record UUID by a field value — the identity-lookup arm of `/api/id`, through `be-value-id`; it returns an ID and does not read any column's value. Same row-level read gate: a value the caller cannot read resolves to a null result. This is also the built-in frontend's chip-to-record lookup (highlighted join-table cell chips resolve their displayed values here); a miss — no match, or a row the caller cannot read — is `result: []`; more than one match is an error (500, "More than one match.") — the chip lookup reads it as a miss.
 
-**Parameters:** `type`, `field`, `value`.
+**Parameters:** `type`, `field`, `value`. A `value` for a field that displays a timestamp column is read in the caller's time zone ([Timestamps and the caller's time zone](#timestamps-and-the-callers-time-zone)).
 
 ### `GET /api/column`
 
 Fetch all values for a column across a type. Unpaged / full-set: this endpoint ignores the paging parameters (it exists to feed dropdowns and autocomplete, not paged tables). Accepts rollup types; rejects page types (400 — a page is not a column source).
 
 **Parameters:** `type`, `field`; optional `form`, default `list-form`, accepts `view-form`.
+
+## Timestamps and the caller's time zone
+
+Every `:type :timestamp` value is stored as a UTC wall clock in the zone-less shape `YYYY-MM-DDTHH:MM:SS` (a `T` or a space between date and time; seconds required). The shape carries no zone, so the zone is the caller's: the `time-zone` field of the caller's `settings` row, an IANA name such as `America/Los_Angeles`. Blank, `null`, a missing settings row and a name the server's zone repository does not hold all mean UTC, which is also what every settings row starts with; an unknown name is rejected on write by the `time-zone` validation. The zone is read once per request (one indexed settings lookup, uncached, so a settings change applies to the next request) and used at the REST edge only: **input is read in the caller's zone and stored as UTC; output is rendered in the caller's zone.** A caller on UTC sends and receives the stored strings unchanged.
+
+- **Output** — the records of `GET /api/list` and `GET /api/item` (a `created-at` / `updated-at` a form names included), the value of `GET /api/value`, the `values` of `GET /api/column`, and every timestamp `allowed-values` palette — converted whether or not the response holds records — are strings in the caller's zone. A `null` timestamp stays `null`. A stored string that names no real wall clock — the leftover of a text column, `2026-02-30T10:00:00` — is returned as it stands, as it is to a caller on UTC: no zone can render it. A rollup's `:agg :first` timestamp measure is a string on the same rule.
+- **Input** — `data` on `POST /api/insert` and `POST /api/update`; `filters` wherever they are taken, as GET query strings and as POST-body tuples, every operand of an `in` / `not-in` / `has-all` list included; `value` on `GET /api/value-id` and `POST /api/validate-field`; `data` on `POST /api/actions` and `POST /api/validate-form`. Only values the model says are timestamps are converted, never a text field that merely resembles a date. A string outside the wire shape (`2026-08-29T15:53`) is left for the validators and their unchanged messages.
+- **A reference field displaying a timestamp.** A `:target` field whose display column is a `:timestamp` (a target's `:created-at`, say) and a `:join-table` list are typed by the column they display, never by the `text` / `list` they are declared as, so the rule follows the value: the field's cell, its palette, the option a client sends back as its data, its field-keyed `eq` / `ne` / `in` / `not-in` filter operands, a list's `has-all` operands and a `GET /api/value-id` lookup are all read and rendered in the caller's zone, and a palette never disagrees with the cell beside it. Left unconverted, an option converted on output would answer `Unknown value for reference field` when picked.
+- **Join-table lists.** A `:join-table` list is one cell holding many values, and each element is converted — on `/api/list`, `/api/item`, `/api/value` and `/api/column` — and each posted element is converted back on insert and update. The `<field>-id` UUID siblings and every key that is not a model field are never touched. A list displaying a timestamp that is not the related type's identity field has no save round trip in any zone (the write path resolves posted values through the identity field alone): an update is rejected and an insert attaches nothing, as before. A list displaying the identity field saves on insert in both shapes the backend produces, and its **update** round trip holds only where the backend has formatted the record's own elements to UTC wire strings (the display key is also a `:timestamp` field of the listed type); where it hands them back as raw numbers instead, the posted strings never match the record's values and the owner row cannot be updated once the list holds an element, whether the list is posted or omitted — a backend limitation, unchanged here. A wire string carries whole seconds, so a timestamp display value resolves only against a column whose values stand on exact seconds.
+- **Sorting and ranges.** Sorting stays chronological on the stored UTC. A range filter (`gte`, `lt`, …) is typed in the caller's zone and selects by instant: `2026-01-15T08:00:00` in Los Angeles and `2026-01-15T16:00:00` in London name the same rows.
+- **400s, never 500s.** The shape check stays the loose one, but a wall clock that names no real day (`2026-02-30T10:00:00`, `2026-01-15T24:00:00`) or that falls in a spring-forward gap of the caller's zone (`2026-03-08T02:30:00` in Los Angeles) answers 400 on every surface above, naming the value, the zone, and the type and field where there is one; nothing is written. For a caller on UTC the calendar times are 400s too — before this they reached PostgreSQL. In a fall-back fold, when two instants share a wall clock (`2026-11-01T01:30:00` in Los Angeles), the later one is stored (`2026-11-01T09:30:00` UTC), the instant PostgreSQL's own conversion picks; the wire cannot say which occurrence was meant.
+- **UTC by decision.** Server-made timestamps — a `:default :now`, `created-at` / `updated-at`, `record-usage`'s `when`, a `:spawn` `:close` `:now` — never pass through the conversion and stay UTC, so a Pacific caller's insert stamps `posted-at` within seconds of UTC now. Machine accounts stay on UTC until their zone is set by hand. Public pages, the sitemap and feeds render UTC whatever the guest's zone.
+- **Direct backend and hook calls use UTC.** `be-insert`, `be-update`, `be-list`, the `be-*` functions hooks call, and what a hook receives as action `:data` take and return UTC wire strings, never caller-local ones: the conversion belongs to the REST handlers alone. An agent stamping a journal date from outside the API should send UTC (`date -u +%Y-%m-%dT%H:%M:%S`).
+- **On `POST /api/delete`** the body's `filters` is the bare UUID, as the built-in client sends it, or the filter list spelled as a JSON string; the latter is parsed and converted like a GET filter list, once, for the prefetch and the delete alike.
 
 ## CRUD mutations
 
@@ -100,7 +116,7 @@ Create a new record. Validation runs before the SQL insert. Lifecycle hooks (`:p
 
 ### `POST /api/update`
 
-Update an existing record. Validation runs before the SQL update. Lifecycle hooks (`:pre-update` / `:post-update`) run around the write. The caller needs `update` on the target row's own resource, not on the type (base types degenerate to the type resource; `tokens` is gated on the type resource).
+Update an existing record. Validation runs before the SQL update. Lifecycle hooks (`:pre-update` / `:post-update`) run around the write. The caller needs `update` on the target row's own resource, not on the type (base types degenerate to the type resource; a base `:user-setting` row — `:settings` — is additionally limited to the user its `:user` field names and to admin-role holders; `tokens` is gated on the type resource).
 
 **Body:** JSON with `type`, `id`, field values, and an optional `roles` array. Roles on the row may be grown or trimmed through this field. A newly added role must be one the caller holds (an admin-role holder may add any), with three exemptions — a role declared in the type's `:type-roles`, `public`, and another user's shareable exclusive role. Roles the row already carries may be retained or removed freely, held or not. The current actor's exclusive role and `admin` are force re-added server-side and cannot be stripped. A key of `data` that is not a field of the type is rejected with 400.
 
@@ -114,11 +130,11 @@ Delete a record. Row-level: the caller needs `delete` on the target row's own re
 
 ### `POST /api/actions`
 
-Execute an action hook on a `:button` field (update form only). The caller needs `update` on the target row's own resource, not on the type (base types degenerate to the type resource).
+Execute an action hook on a `:button` field (update form only). The caller needs `update` on the target row's own resource, not on the type (base types degenerate to the type resource; a base `:user-setting` row — `:settings` — is additionally limited to the user its `:user` field names and to admin-role holders).
 
 **Body:** ```json {"type": "models", "id": "<record-uuid>", "field": "deploy"} ```
 
-Optional `data` object: the string-valued form fields the user typed on the edit form (the frontend whitelists password/textbox/textarea/select/code/date-time values). Forwarded to the hook as its `:data` keyword; hooks that need typed input (e.g. the built-in `:change-password` on `:settings`) read it, other hooks ignore it. Example:
+Optional `data` object: the string-valued form fields the user typed on the edit form (the frontend whitelists password/textbox/textarea/select/code/date-time values). Forwarded to the hook as its `:data` keyword — a value of a `:timestamp` field first converted to UTC, read in the caller's time zone ([Timestamps and the caller's time zone](#timestamps-and-the-callers-time-zone)); hooks that need typed input (e.g. the built-in `:change-password` on `:settings`) read it, other hooks ignore it. Example:
 
 ```json
 {"type": "settings", "id": "<settings-uuid>", "field": "change-password",

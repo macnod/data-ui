@@ -470,22 +470,53 @@ A user granted the \"usage\" role can read it."
         (let ((user-id (a:get-id *rbac* "users" u)))
           (when user-id (be-delete :users user-id "admin")))))))
 
-(test al-hour-prefix-search
-  "Search finds the inserted row by its :when hour prefix; a search
-for \"login\" returns both login and login-failed rows (substring
-across every searchable column — login-failed contains login)."
+(test al-when-range-filter
+  ":when is a timestamp (backlog item \"Time zone\"), so the
+hour-prefix text search is gone — the field is no longer
+:searchable. A :when range filter finds the inserted row between
+two bounds, and not outside them; the backend compares the stored
+UTC strings, whatever zone the REST edge read them in. Free-text
+search still covers the other five columns: \"login\" returns both the
+login and the login-failed rows (substring across every searchable
+column — login-failed contains login)."
   (th-al-with-rows
     (let* ((id (th-al-record-and-cleanup "admin" :list :on :todos))
-           (when-val (query
-                       (format nil
-                         "select usage_when from usage where id = '~a'" id)
-                       :result-type :single))
-           (hour-prefix (format nil "~a:" (subseq when-val 0 13))))
+           (when-val
+             (query
+               (format nil
+                 "select to_char(usage_when, 'YYYY-MM-DD\"T\"HH24:MI:SS') ~
+                  from usage where id = '~a'" id)
+               :result-type :single))
+           (before (dt:timestamp-string
+                     :universal-time (- (get-universal-time) 300)))
+           (after (dt:timestamp-string
+                    :universal-time (+ (get-universal-time) 300))))
+      ;; the column holds a real timestamp; its wall clock is the UTC
+      ;; wire string record-usage wrote
       (is-true (re:scan *timestamp-regex* when-val))
-      (let ((records (getf (be-list :usage "admin" :search hour-prefix)
-                      :records)))
+      (is-true (<= (time-string-universal-time before)
+                (time-string-universal-time when-val)
+                (time-string-universal-time after)))
+      (let ((records (getf (be-list :usage "admin"
+                            :filters `((:usage :when :gte ,before)
+                                       (:usage :when :lte ,after)))
+                          :records)))
         (is (member id records :key (lambda (r) (getf r :id))
-              :test #'equal))))))
+              :test #'equal)))
+      (let ((records (getf (be-list :usage "admin"
+                            :filters `((:usage :when :lt ,before)))
+                          :records)))
+        (is-false (member id records :key (lambda (r) (getf r :id))
+                   :test #'equal)))
+      ;; the remaining text columns still search
+      (let ((login (th-al-record-and-cleanup "admin" :login :dedup nil))
+            (failed (th-al-record-and-cleanup "admin" :login-failed
+                       :dedup nil)))
+        (let ((ids (mapcar (lambda (r) (getf r :id))
+                       (getf (be-list :usage "admin" :search "login")
+                         :records))))
+          (is (member login ids :test #'equal))
+          (is (member failed ids :test #'equal)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Dedup matrix
@@ -1151,8 +1182,9 @@ on delete cascade and carries no :on-delete."
 (test al-compile-field-flags
   ":user-name not-null searchable sortable; :event not-null
 searchable sortable; :on force-sql-name on_type searchable
-sortable; :detail searchable sortable; :when searchable
-sortable; :ip searchable sortable."
+sortable; :detail searchable sortable; :when a :timestamp — no
+longer searchable, a compile error on a timestamp (backlog item
+\"Time zone\") — and still sortable; :ip searchable sortable."
   (let* ((m (th-al-compile))
          (fields (getf (getf m :usage) :fields)))
     (is (eq t (getf (getf fields :user-name) :not-null)))
@@ -1175,10 +1207,14 @@ sortable; :ip searchable sortable."
       ":ip column is usage_ip")
     (is (eq t (getf (getf fields :ip) :sortable))
       ":ip is sortable")
-    (is (eq t (getf (getf fields :when) :searchable))
-      ":when is searchable")
+    (is (eq :timestamp (getf (getf fields :when) :type))
+      ":when is a timestamp")
+    (is (null (getf (getf fields :when) :searchable))
+      ":when is no longer searchable")
     (is (eq t (getf (getf fields :when) :sortable))
-      ":when is sortable")))
+      ":when is sortable")
+    (is (equal "timestamp" (getf (getf fields :when) :type-sql))
+      ":when's column is a timestamp")))
 
 (test al-compile-forms
   ":list-form names the seven fields and not :created-at; no
@@ -1192,17 +1228,21 @@ sortable; :ip searchable sortable."
 
 (test al-compile-wire
   "fe-fields for :usage emits :filter-with :reference on :user,
-:searchable t on :when, and :sortable t on :ip (the sortable flag
-reaches fe-fields; binds *compiled-model*)."
+no :searchable on :when (a timestamp is not searchable), and
+:sortable t on :ip and on :when (the sortable flag reaches
+fe-fields; binds *compiled-model*)."
   (let* ((m (th-al-compile))
          (*compiled-model* m)
          (fe (fe-fields :usage "admin"))
          (list-form (getf fe :list-form)))
     (is (eq :reference
           (getf (getf list-form :user) :filter-with)))
-    (is (eq t (getf (getf list-form :when) :searchable)))
+    (is (not (eq t (getf (getf list-form :when) :searchable)))
+      ":when is not searchable on the wire")
     (is (eq t (getf (getf list-form :ip) :sortable))
-      ":ip sortable reaches fe-fields")))
+      ":ip sortable reaches fe-fields")
+    (is (eq t (getf (getf list-form :when) :sortable))
+      ":when sortable reaches fe-fields")))
 
 (test al-dedup-sql-pins-on-type
   "The dedup query follows the compiled names: the SQL text

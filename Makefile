@@ -26,6 +26,7 @@ third-party-stuff:
 	ros install fiveam
 	ros install hunchentoot
 	ros install jose
+	ros install local-time
 	ros install postmodern
 	ros install sanitize-html
 	ros install swank

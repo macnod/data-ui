@@ -38,6 +38,7 @@ RUN apt update && apt upgrade -y && apt install -y \
     git \
     gnupg \
     jq \
+    tzdata \
     libcurl4-openssl-dev \
     tar \
     tree \
@@ -115,6 +116,7 @@ RUN ulimit -n 1048576 && ros install fiveam
 RUN ulimit -n 1048576 && ros install hunchentoot
 RUN ulimit -n 1048576 && ros install ironclad
 RUN ulimit -n 1048576 && ros install jose
+RUN ulimit -n 1048576 && ros install local-time
 RUN ulimit -n 1048576 && ros install mgl-pax
 RUN ulimit -n 1048576 && ros install postmodern
 RUN ulimit -n 1048576 && ros install sanitize-html

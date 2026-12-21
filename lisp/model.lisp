@@ -157,6 +157,22 @@ respect the rbac length cap."
     (validation-error-string
       type-key field-key value "is not a valid email address.")))
 
+(defun v-time-zone (type-key field-key value user)
+  ":public: Validation hook behind the :time-zone validation (the
+  :settings :time-zone field). nil, :null and a blank string are UTC and
+  pass; anything else must name a zone the core resolver answers
+  (time-zone, lisp/time-zone.lisp) — an IANA name such as
+  \"America/Los_Angeles\". An abbreviation (\"PST\"), an offset
+  (\"-08:00\") and an unknown name fail. The resolver answers NIL rather
+  than signaling while no zone repository is loaded, so such a name
+  fails validation here instead of turning the settings write into a
+  500; \"UTC\" and blank still pass without a repository."
+  (declare (ignore user))
+  (unless (or (blank-time-zone-p value) (time-zone-name-p value))
+    (validation-error-string
+      type-key field-key value
+      "is not a known IANA time zone name (such as America/Los_Angeles).")))
+
 (defun v-exists (type-key field-key value user)
   (let ((table (u:tree-get *compiled-model* type-key :fields field-key
                  :source :table))
@@ -500,6 +516,8 @@ resolve-hook-form for error messages."
   nil (lambda () #'v-password))
 (register-hook :email :validation
   nil (lambda () #'v-email))
+(register-hook :time-zone :validation
+  nil (lambda () #'v-time-zone))
 (register-hook :join-items-exist :validation
   nil (lambda () #'v-join-items-exist))
 (register-hook :exists :validation
@@ -1973,9 +1991,10 @@ from a:login on \"\"."
         ;; :users :column :name :agg :first), and view-result-values emits the
         ;; source alias — so (getf record :user) is the USERNAME STRING, never
         ;; the UUID.  Compare against USER (the username be-action already
-        ;; passes), not a:get-id.  Settings rows are not record-scoped (scope
-        ;; :user is list-only), so a settings-role user could otherwise reach
-        ;; another user's row by UUID.
+        ;; passes), not a:get-id.  The row gate refuses another user's press
+        ;; before be-action reaches this hook (user-setting-row-allowed-p,
+        ;; the ownership arm of user-allowed-resource for base :user-setting
+        ;; rows); this comparison stays as the belt behind it.
         (unless (equal (getf record :user) user)
           (return-from hook
             (list :status "failed"
@@ -2210,6 +2229,18 @@ validator there, and a frontend renderer.")
                               :ui (:label "Dark Mode" :widget :checkbox)
                               :source (:view :main :column :dark-mode :agg :first)
                               :column t :not-null t)
+                 ;; The caller's named zone (backlog item "Time zone").
+                 ;; Nullable with a default, so the reload path adds the
+                 ;; column to existing settings tables and every row —
+                 ;; new, old and system — reads UTC. A validated text
+                 ;; field, not a select: blank means UTC, and the
+                 ;; automatically attached v-options would reject it.
+                 :time-zone (:type :text :default "UTC"
+                              :ui (:label "Time Zone" :widget :textbox
+                                    :help "IANA name, such as America/Los_Angeles. Blank is UTC.")
+                              :source (:view :main :column :time-zone :agg :first)
+                              :validations (:time-zone)
+                              :column t)
                  :display-name (:type :text :default "(non specified)"
                                  :default-from :user
                                  :ui (:label "Real Name" :widget :textbox)
@@ -2229,10 +2260,10 @@ validator there, and a frontend renderer.")
                                    :ui (:label "Change Password"
                                      :widget :button)
                                    :action (:change-password)))
-       :list-form (:fields (:user :dark-mode :display-name :bio))
+       :list-form (:fields (:user :dark-mode :time-zone :display-name :bio))
        :update-form (:fields t :hide-list t)
        :view-form (:fields t :hide-list t)
-       :add-form (:fields (:user :dark-mode :display-name :bio)))
+       :add-form (:fields (:user :dark-mode :time-zone :display-name :bio)))
 
      :secrets
      (:table t :built-in t 
@@ -2368,10 +2399,16 @@ validator there, and a frontend renderer.")
                       :ui (:label "IP" :widget :textbox :read-only t)
                       :source (:view :main :column :ip :agg :first)
                       :column t :searchable t :sortable t)
-                 :when (:type :text
+                 ;; A real timestamp (backlog item "Time zone"): stored
+                 ;; as the UTC wall clock record-usage writes, and read
+                 ;; through view-result like any :timestamp. No longer
+                 ;; :searchable — a compile error on a timestamp — so
+                 ;; the Usage tab's hour-prefix text search is gone; a
+                 ;; :when range filter (>= / <=) replaces it.
+                 :when (:type :timestamp
                          :ui (:label "When" :widget :textbox :read-only t)
                          :source (:view :main :column :when :agg :first)
-                         :column t :not-null t :sortable t :searchable t))
+                         :column t :not-null t :sortable t))
        :list-form (:fields (:when :user :user-name :ip :event :on :detail))
        :view-form (:fields t))
 
@@ -6999,6 +7036,89 @@ legal. Signals report-e."
       (valid-filter-with-list-form type-key final-def)
       final-def)))
 
+(defun ordinal-suffix (n)
+  ":private: The English ordinal suffix of the positive integer N: st, nd,
+rd or th (1st, 2nd, 3rd, 4th; 11th, 12th, 13th; 21st, 111th)."
+  (let ((last-two (mod n 100)))
+    (if (<= 11 last-two 13)
+      "th"
+      (case (mod n 10)
+        ((1) "st")
+        ((2) "nd")
+        ((3) "rd")
+        (t "th")))))
+
+(defun plist-fault-position (plist)
+  ":private: Index of the first key position of PLIST (0, 2, 4, ...) that
+holds no keyword — the first place u:plistp finds fault — or nil when every
+key position holds one."
+  (loop for position from 0 by 2
+    for key in plist by #'cddr
+    unless (keywordp key)
+      return position))
+
+(defun plist-value-text (value)
+  ":private: VALUE as a model-fault message shows it: on one line, at most
+43 characters. A symbol (a keyword, t, nil) takes the lower case the message
+prints keys in; anything else prints as ~s prints it, under *print-pretty*
+nil so the image's printer settings cannot alter the result. Each run of
+whitespace becomes one space, and a longer text is cut to 40 characters and
+ends in ..."
+  (let* ((text (let ((*print-pretty* nil)
+                     (*print-length* nil)
+                     (*print-level* nil))
+                 (if (symbolp value)
+                   (format nil "~(~s~)" value)
+                   (format nil "~s" value))))
+         (flat (re:regex-replace-all "\\s+" text " ")))
+    (if (> (length flat) 40)
+      (concatenate 'string (subseq flat 0 40) "...")
+      flat)))
+
+(defun plist-fault-subject (value)
+  ":private: VALUE found where a plist key belongs, as a model-fault message
+names it: a string or a list by kind (too long to print), any other value as
+itself."
+  (typecase value
+    (string "a string")
+    (cons "a list")
+    (t (plist-value-text value))))
+
+(defun plist-fault-pair-text (plist position)
+  ":private: \"the pair before it is <key> <value>\" for the pair that ends
+at the element before POSITION, a key position in PLIST."
+  (format nil "the pair before it is ~a ~a"
+    (plist-value-text (nth (- position 2) plist))
+    (plist-value-text (nth (- position 1) plist))))
+
+(defun plist-fault-description (faulty)
+  ":private: One line saying why FAULTY is not a plist. FAULTY is a list
+that failed u:plistp — its caller, preliminary-model-check, has just
+established that. A key position holding no keyword is reported first: what
+was found there, where (1-based, counting every element), and the pair before
+it. When every key position holds a keyword the length is odd, and the last
+key has no value."
+  (let ((position (plist-fault-position faulty))
+        (element-count (length faulty)))
+    (if position
+      (concatenate 'string
+        (format nil "~a where a key is expected (~d~a element)"
+          (plist-fault-subject (nth position faulty))
+          (1+ position)
+          (ordinal-suffix (1+ position)))
+        (if (>= position 2)
+          (format nil "; ~a" (plist-fault-pair-text faulty position))
+          ""))
+      (let ((last (1- element-count)))
+        (concatenate 'string
+          (format nil
+            "odd length (~d element~:p), so the last key has no value: ~a"
+            element-count
+            (plist-value-text (nth last faulty)))
+          (if (>= last 2)
+            (format nil "; ~a" (plist-fault-pair-text faulty last))
+            ""))))))
+
 (defun preliminary-model-check (&optional def key-path)
   (loop with current = (apply #'u:tree-get (cons def key-path))
     for key in current by #'cddr
@@ -7108,8 +7228,9 @@ legal. Signals report-e."
              "Quoted list in model definition at ~{~(~s~)~^ -> ~}."
              (append key-path (list key))))
          (t (error
-              "Invalid value in model definition at ~{~(~s~)~^ -> ~}: ~s"
-              (append key-path (list key)) sdef)))))
+              "Invalid value in model definition at ~{~(~s~)~^ -> ~}: ~a"
+              (append key-path (list key))
+              (plist-fault-description sdef))))))
 
 (defun valid-base-type-overrides (user-types)
   ":private: Validate redeclarations of *base-model* type keys in
@@ -7399,6 +7520,10 @@ models/test/ are test fixtures and are excluded."
       (add-type-roles)
       (add-system-user-settings)
       (add-root-fs-resources)
+      ;; The caller-zone repository, warmed before the server listens
+      ;; (backlog item "Time zone"). One read per process; a missing
+      ;; repository is logged, never fatal — UTC still works.
+      (load-time-zone-repository)
       (start-web-server)
       (return (values summary report))))
   (:method ((file string))
@@ -7429,20 +7554,26 @@ compiled model: create missing tables, indexes, and triggers
 (CREATE-TABLES), ensure declared and model roles exist, add missing type
 resources, system user settings, and root fs resources. Every step probes
 before it writes, so existing tables, rows, roles, and resources are never
-dropped or rewritten beyond two add-only steps — safe to call at any time.
+dropped or rewritten beyond two add-only steps and one built-in
+column-type conversion — safe to call at any time.
 
-Two things change on an existing table, both add-only: a Data UI-managed
+Three things change on existing tables. Two are add-only: a Data UI-managed
 table (every type but the seven rbac-owned base tables) gains the nullable
 columns the compiled model declares and it lacks, each as an ALTER TABLE
 ... ADD COLUMN that leaves the rows standing, and every table gains the
 identity index and sort indexes it lacks (CREATE [UNIQUE] INDEX IF NOT
-EXISTS; a statement naming a missing column is logged and skipped).
-Everything else the model says and the table does not have is left for
-hand SQL and reported, never applied: NOT NULL and primary-key columns,
-column type and nullability changes, leftover columns, unique and
-foreign-key shape, and an identity index that stands shaped differently
-than the model's. Returns CREATE-TABLES' report,
-(:added <entries> :drift <entries>).
+EXISTS; a statement naming a missing column is logged and skipped). The
+third is the one built-in column-type exception: usage.usage_when, when
+the catalog still says text and the model says timestamp, is converted in
+place (ensure-usage-when-timestamp, the UTC wall clock kept; a failed
+cast is logged with the statement and the drift report names what is
+left). Everything else the model says and the table does not have is
+left for hand SQL and reported, never applied: NOT NULL and primary-key
+columns, every other column type and nullability change, leftover
+columns, unique and foreign-key shape, and an identity index that stands
+shaped differently than the model's. The database clock is not healed
+here: init-database pins it to UTC, separately, before any table work.
+Returns CREATE-TABLES' report, (:added <entries> :drift <entries>).
 
 The purpose is healing schema and RBAC drift after a snapshot restore onto a
 running image: a restore swaps the entire public schema, so tables and
@@ -7518,9 +7649,16 @@ cycle's types when the walk stalls."
 ;; image) runs create-tables, and create-tables now reconciles each table
 ;; that already stands with the compiled model: it adds the nullable
 ;; columns the model declares and the table lacks, keeps every row, and
-;; reports — never applies — the schema that stays hand SQL. The helpers
-;; below are that policy; the catalog reads they read are the three
-;; db-table-* probes in database.lisp.
+;; reports — never applies — the schema that stays hand SQL. One built-in
+;; column is the named exception to the never-change-a-type rule:
+;; usage.usage_when, text before backlog item "Time zone" and a timestamp
+;; after it, is converted in place by ensure-usage-when-timestamp (the
+;; engine owns its only writer and reader). The database clock is a
+;; separate matter, settled once per process before any table work:
+;; init-database pins the database and its session to UTC
+;; (pin-database-time-zone, database.lisp). The helpers below are the
+;; column policy; the catalog reads they read are the three db-table-*
+;; probes in database.lisp.
 
 (defun rbac-owned-type-p (model type-key)
   ":private: T when TYPE-KEY's table belongs to the rbac library rather
@@ -8090,13 +8228,66 @@ precedent)."
             :state "index skipped" :table table-name
             :type-key type-key :ddl ddl :error e))))))
 
+(defun ensure-usage-when-timestamp ()
+  ":private: The one built-in column-type migration, for the :usage :when
+column the engine alone writes and reads (record-usage, view-result).
+Before backlog item \"Time zone\" it was text; since, a :timestamp.
+When the compiled field says timestamp and the catalog still says text,
+this converts the column in place with
+
+  ALTER TABLE usage ALTER COLUMN usage_when TYPE timestamp
+    USING usage_when::timestamp
+
+which keeps every row's UTC wall-clock value. Any other catalog type is
+left alone for the drift report. Returns T when this call converted the
+column, NIL when there was nothing to do or the cast failed. A failed
+cast (a value that is not a timestamp shape) is logged with the statement
+and does not signal: startup continues, the column stays text, and the
+ordinary drift check then reports the :column-type-mismatch with the
+same hand SQL. Never generalize this to another field — an author
+column's type change is reported and left for hand SQL."
+  (let* ((field-def (u:tree-get *compiled-model* :usage :fields :when))
+         (table (u:tree-get *compiled-model* :usage :table-name))
+         (column (getf field-def :name-sql))
+         (type-sql (getf field-def :type-sql)))
+    (when (and table column type-sql
+               (eq (getf field-def :type) :timestamp)
+               (table-exists table))
+      (let ((catalog (catalog-column (db-table-columns table) column)))
+        (when (and catalog
+                   (string-equal (getf catalog :data-type) "text"))
+          (let ((alter (format nil
+                             "ALTER TABLE ~a ALTER COLUMN ~a TYPE ~a ~
+                              USING ~a::~a"
+                             table column type-sql column type-sql)))
+            (handler-case
+              (progn
+                (a:with-rbac (*rbac*) (db:query alter))
+                (pl:pinfo :in "create-tables"
+                  :state "converted column type"
+                  :type-key :usage :table table :column column
+                  :sql alter)
+                t)
+              (error (e)
+                ;; Not fatal by design (the report-schema-drift
+                ;; rule): the drift check right after names what is
+                ;; left, with this same statement as its hint.
+                (pl:perror :in "create-tables"
+                  :state "column type conversion failed; the column is left as it was"
+                  :type-key :usage :table table :column column
+                  :sql alter :hint alter :error e)
+                nil))))))))
+
 (defun create-tables ()
   ":private: Create the compiled model's missing tables (with their
 triggers and indexes) and reconcile the tables that already stand:
 each Data UI-managed one gains the nullable columns the model declares
 and it lacks — existing rows survive — and is then drift-checked
-against the model (sync-existing-table, identity-index-drift). What the
-pass does not apply is left for hand SQL. Returns
+against the model (sync-existing-table, identity-index-drift). One
+column-type change is applied, and only for the built-in :usage type:
+ensure-usage-when-timestamp runs before the sync, converting a text
+usage_when to the timestamp the model declares. What the pass does not
+apply is left for hand SQL. Returns
 (:added <entries> :drift <entries>) in DDL order, or
 (:added nil :drift nil) on a clean pass; every add is logged once with
 pl:pinfo and every drift entry once with pl:pwarn."
@@ -8125,6 +8316,11 @@ pl:pinfo and every drift entry once with pl:pwarn."
                 where table_schema = 'public' and table_name = $1"
                table-name)
              :single))
+          ;; The one built-in column-type exception, before the sync
+          ;; reads the catalog: a text usage_when becomes the
+          ;; timestamp the model declares (a no-op once it is).
+          (when (eq type-key :usage)
+            (ensure-usage-when-timestamp))
           (multiple-value-bind (added drift)
               (sync-existing-table m type-key)
             ;; "Separate index creation": every-pass index DDL, after

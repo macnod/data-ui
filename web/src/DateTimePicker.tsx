@@ -38,7 +38,7 @@
 //
 // It opens filled in on an unset field — today's date in the Date
 // box, the time on the clock as the panel opened in the time boxes
-// — so OK alone stores the present moment, and a day click gives
+// — so OK alone submits that wall clock, and a day click gives
 // that day at the current time. The wrapper decides that
 // (openingDraft in dateTime.ts, from nowParts) before the panel
 // mounts: the draft the panel shows and the draft OK applies are
@@ -65,15 +65,19 @@
 // puts the time back to the clock's; OK then applies it. Enter or
 // a space on a day of the grid picks it and the panel stays open.
 //
-// Zone-naive: what is picked is what is stored. The panel edits
-// the wall-clock fields of the value itself; the twelve-hour clock
-// is arithmetic on the hour's own number, and the clock is read
-// for one thing alone, what an unset field is filled with and a
-// cleared date falls back to. A time-zone setting, when there is
-// one, converts on display and stays outside this control.
-// dateTime.ts owns the two string shapes (wire in the form state,
-// picker in the panel) and the calendar arithmetic; form state
-// stays wire-shaped, so every submit path is untouched.
+// Zone-naive: the picker does no zone arithmetic and no conversion
+// to or from browser-local time. The panel edits the wall-clock
+// fields of the value itself; the twelve-hour clock is arithmetic
+// on the hour's own number, and the clock is read for one thing
+// alone, what an unset field is filled with and a cleared date
+// falls back to. The wire value itself is in the caller's
+// configured time zone (the Settings Time Zone; UTC by default):
+// the API renders each timestamp in it on output, reads each typed
+// value in it on input, and stores UTC. A caller whose zone is UTC
+// sees what is stored, as before. dateTime.ts owns the two string
+// shapes (wire in the form state, picker in the panel) and the
+// calendar arithmetic; form state stays wire-shaped, so every
+// submit path is untouched.
 //
 // Component structure (the ChipPicker / ColumnsPicker anatomy):
 //

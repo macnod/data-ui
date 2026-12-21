@@ -4,7 +4,11 @@
 //
 //   wire:   YYYY-MM-DDTHH:MM:SS — the only shape the backend
 //           accepts (*timestamp-regex*, lisp/data-ui.lisp), and
-//           the only shape it returns
+//           the only shape it returns. The shape carries no zone:
+//           the REST API writes and reads it in the caller's
+//           configured time zone (the Settings Time Zone; UTC by
+//           default) and stores UTC, so the picker edits a
+//           caller-zone wall clock and never converts it
 //   picker: the panel's draft — the same value in the SHORTEST
 //           form, so zero seconds are omitted: YYYY-MM-DDTHH:MM
 //           (with :SS when the seconds are not zero)

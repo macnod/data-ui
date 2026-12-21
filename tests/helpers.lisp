@@ -644,6 +644,18 @@ context."
     (explain! results)
     (when collect results)))
 
+(defun run-settings-row-tests (&optional collect)
+  "Per-user settings-row privacy: the ownership arm of
+user-allowed-resource for base :user-setting rows. The type and its
+lifecycle hooks are on *base-model*, present in every model context.
+The REST legs use the th-atr harness from
+api-type-roles-access-tests.lisp, which data-ui.asd loads first."
+  (let ((results
+          (with-model "test-model" nil
+            (run 'settings-row-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-widget-tests (&optional collect)
   "Widget allow-list and UI emission tests. action-tests.lisp is
 loaded first so the test-model fixture's :button actions resolve
@@ -1720,6 +1732,49 @@ the articles-test fixture seeded by th-articles-seed."
     (explain! results)
     (when collect results)))
 
+(defun run-time-zone-tests (&optional collect)
+  "Caller time zones (backlog item \"Time zone\"; tests/time-zone-tests.lisp).
+  The conversion core runs bare, against the system zone repository the
+  first set-model of the run already loaded; the REST edge, the :settings
+  field and the usage_when migration run on the time-zone-test fixture
+  seeded by tz-seed; the public renderers run on public-pages-test seeded
+  by pp-seed. api-type-roles-access-tests.lisp is loaded first for the
+  handler harness (th-atr-*), id-array-tests.lisp for the log capture
+  (ia-debug-log) and action-tests.lisp for the public fixture's buttons
+  (harmless when already loaded)."
+  (load (u:join-paths *package-root* "tests" "action-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "api-type-roles-access-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "id-array-tests.lisp"))
+  (let ((results
+          (append
+            (run 'time-zone-pure)
+            (with-model "time-zone-test" #'tz-seed
+              (append
+                (run 'time-zone-rest)
+                (run 'time-zone-database)))
+            (with-model "public-pages-test" #'pp-seed
+              (run 'time-zone-public)))))
+    (explain! results)
+    (when collect results)))
+
+(defun run-model-fault-tests (&optional collect)
+  "Model-fault line tests (the backlog item \"Model validation errors
+  name the fault\"). The pure tests run bare: preliminary-model-check's
+  one-line fault through validate-model, validate-deploy-model-text,
+  the :check-model hook called directly and the Generate marker line
+  touch no database. The behavior tests run on modelbank-test, whose
+  :models carries the :check button: be-action end to end, and what
+  the status companion column holds. No other test file needs loading
+  first: the hook resolves from the registry."
+  (load (u:join-paths *package-root* "tests" "model-fault-tests.lisp"))
+  (let ((results
+          (append
+            (run 'model-fault-suite)
+            (with-model "modelbank-test" nil
+              (run 'model-fault-check-suite)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-tests ()
   "Run all test suites and print a consolidated summary at the end.
 Each run-* helper is called with collect t so its result objects
@@ -1814,7 +1869,10 @@ groups."
                    ("schema-evolution" . run-schema-evolution-tests)
                    ("index-heal"    . run-index-heal-tests)
                    ("articles"      . run-articles-tests)
-                   ("check-model"   . run-check-model-tests))
+                   ("check-model"   . run-check-model-tests)
+                   ("time-zone"     . run-time-zone-tests)
+                   ("model-fault"   . run-model-fault-tests)
+                   ("settings-row"  . run-settings-row-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

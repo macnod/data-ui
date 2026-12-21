@@ -7,6 +7,7 @@
     (:dr :drakma)
     (:h :hunchentoot)
     (:j :jose)
+    (:lt :local-time)
     (:y :yason)
     (:b :babel)
     (:a :rbac)

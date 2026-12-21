@@ -14,6 +14,7 @@
                 :fiveam
                 :hunchentoot
                 :jose
+                :local-time
                 :p-log
                 :postmodern
                 :rbac
@@ -28,6 +29,7 @@
                                (:file "aux")
                                (:file "predicates")
                                (:file "plist-json")
+                               (:file "time-zone")
                                (:file "model")
                                (:file "backend")
                                (:file "public-pages")
@@ -115,4 +117,7 @@
                                 (:file "index-heal-tests")
                                 (:file "hidden-by-default-tests")
                                 (:file "articles-tests")
-                                (:file "check-model-tests")))))
+                                (:file "check-model-tests")
+                                (:file "time-zone-tests")
+                                (:file "model-fault-tests")
+                                (:file "settings-row-tests")))))

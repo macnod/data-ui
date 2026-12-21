@@ -17,6 +17,7 @@ This document explains everything about how Data UI deployment works: the big pi
 - [VIP Deploys: Handoff, Promotion, Recovery](#vip-deploys-handoff-promotion-recovery)
 - [The Model Drives Everything](#the-model-drives-everything)
 - [Environments](#environments)
+- [Time Zones: Rollout and Goldens](#time-zones-rollout-and-goldens)
 - [Deployment State: Where Things Live](#deployment-state-where-things-live)
 - [Secrets, and How to Get the Admin Password](#secrets-and-how-to-get-the-admin-password)
 - [Production Backups: Off-Site on S3](#production-backups-off-site-on-s3)
@@ -487,6 +488,47 @@ The model's `:domain` remains the canonical production FQDN, used by `deploy`. S
 ### Generate-button prompt log
 
 Every real `:generate-model` LLM call (the Generate button on Model Bank) writes its full prompt — system message, user message, LLM model, temperature, record name, timestamp — as one org-mode file to the shared host directory `/data/k8s/data-ui/generate-log/`, named `<app-name>-<record-name>-<timestamp>.org`. Format: one level-1 org heading per field (the former JSON keys); the `* system-prompt` heading carries two level-2 children mirroring the prompt's two parts — `** Model Syntax Reference` (`docs/model-reference.md` verbatim in a `#+begin_src markdown` block) and `** Examples` (the framing prose, then every demo in one `#+begin_src lisp` block). Both blocks are org-comma-escaped so a `C-c '` edit round-trips; in the JSON body the two parts ride one system string, with part 2 opening under a `# Examples` markdown heading. (2026-09-27: the prompt's NUL pollution — a `u:slurp` UTF-8 bug that sent ~233 literal NULs to the LLM — was fixed at the source in dc-eclectic.) Unconditional and best-effort: a logging failure (missing dir, full disk) is logged and never fails Generate; test runs using the LLM override write nothing. The API key is a header and never rides the logged body. The directory is host-level today (every host instance runs as the same user); `/data/k8s/` placement means extending it to deployed production apps later is a pure ops change — mount a hostPath PV at the same path into app pods, zero code delta. The instance cannot yet name its environment (a backlog item), so dev and staging generations are distinguished only by app + record name.
+
+## Time Zones: Rollout and Goldens
+
+Backlog item "Time zone" (December 2026) made the database clock a decision and the REST API zone-aware. Storage, the backend, hooks and the public pages stay UTC; each user's Settings **Time Zone** field names the IANA zone the API reads and renders that user's `:timestamp` values in, `UTC` by default ([docs/rest.md](rest.md#timestamps-and-the-callers-time-zone)). Nothing in a deploy changes shape — no manifest, no model key, no environment variable — but three things are new: a dependency on a deploy host, an ownership a start needs, and what a site's goldens must contain.
+
+### Deploy-host prerequisite: `local-time`
+
+The zone arithmetic is the `local-time` library: a new dependency in `data-ui.asd` and a new `ros install local-time` line in the `Dockerfile`, which also installs the `tzdata` package — the system zone repository under `/usr/share/zoneinfo/` that the engine reads explicitly at start-up. The image build carries both, and a fresh AMI bake replays the Dockerfile's `ros install` lines. A **deploy host** runs the compile gate on its own SBCL before it builds the image, so its own Quicklisp needs `local-time` before its first deploy of this code — as the user that runs `scripts/publish-data-ui` and `scripts/data-ui deploy`:
+
+    ros install local-time
+
+`make install-dependencies` does the same through the Makefile's `third-party-stuff` target, which is what CI runs. The existing **prod-2 deploy host** gets the line by hand before its first deploy rather than waiting for a bake. A host without it fails the compile gate on a missing-component error for `local-time`: do not continue past that with a workaround — install the dependency. The host's own `tzdata` is never read; only the image's is.
+
+### Preflight: the connecting user must be able to alter the database
+
+Every start pins the instance's database clock to UTC — `ALTER DATABASE "<name>" SET TIME ZONE 'UTC'`, then `SET TIME ZONE 'UTC'` on the initializing session — and verifies both before any table or user is written; a pin it cannot verify stops the start (`init-database` → `pin-database-time-zone`, `lisp/database.lisp`). `ALTER DATABASE` needs the database's ownership, and every start runs it again, so the user the app connects as has to hold that ownership itself: the owner, or a member of the owning role. Each instance has its own database by construction ([Environments](#environments)), created by the user that connects to it, so a fresh instance — a new deploy, a new profile, a new item — needs no check. The check is for a database that came from somewhere else, and **prod-2's was not verified while this was built**. Before the first deploy of this code to such a site, run as the app's user (`scripts/data-ui psql prod-2:prd:<name>`, or the `psql` verb for the site at hand):
+
+    select current_user as app_user,
+           pg_get_userbyid(datdba) as owner,
+           (datdba = (select oid from pg_roles where rolname = current_user)
+            or pg_has_role(current_user, datdba, 'member')
+            or (select rolsuper from pg_roles where rolname = current_user)) as can_pin
+    from pg_database
+    where datname = current_database();
+
+`can_pin` must be `t`. When it is `f`, the present owner or a superuser gives the ownership once, before the deploy:
+
+    ALTER DATABASE "<name>" OWNER TO "<app_user>";
+
+or, keeping the ownership where it is, `GRANT "<owner>" TO "<app_user>";`. Running the two pin statements by hand as the owner instead does **not** help: the next start runs the `ALTER` again as the app's user and stops there, with an error naming the statements and the ownership. A missed preflight is therefore a loud CrashLoop at the first start, never a silently unpinned clock. And add nothing that would override the pin on a connection — no `PGTZ` in an instance's environment, no `SET TIME ZONE` of your own in a connection setup: either moves that connection's clock off UTC while the database default still reads UTC, the start's own session still verifies, and nothing shows it.
+
+### Per-site rollout
+
+Once per site, in this order:
+
+1. **Snapshot the site** — the ordinary pre-deploy save, `scripts/data-ui snapshot save prd-<name>-<stamp> prd:<name>` from the deploy host ([docs/snapshots.md](snapshots.md)).
+2. **Deploy, then read the start's log.** The first start pins the clock — one line, `"in":"pin-database-time-zone","status":"database clock pinned to UTC"` — and on a database that predates the item `create-tables` then adds `settings.setting_time_zone` (nullable, default `UTC`, so every existing row reads UTC) as a `"state":"added column"` line and converts a legacy `usage_when` to a timestamp as a `"state":"converted column"` line, both under `in=create-tables`. All of it happens before the web server listens. Read it with `kubectl -n dataui-<name> logs deploy/dataui-<name>`, or the unit's journal for a profile. The pin line is not optional: a start without it is a CrashLoop carrying the pin's error (the preflight above). A usage cast that fails is an error line under `in=create-tables` and the start goes on — finish it by hand as [docs/migration.md](migration.md#the-one-applied-type-change-usage_when) says, after looking at each value it refused.
+3. **Set the zones by hand.** Each real and demo account's Settings **Time Zone** field is set to the zone it works in — Donnie's, or Sofia's when he asks her. Machine accounts stay `UTC`. Until an account's zone is set it reads and types in UTC, as everything did before this item. Know what the setting does to old data, Donnie's decision of 2026-12-20: a timestamp typed before the item was stored exactly as typed, so it now reads in the account's zone at the instant that wall clock names in UTC, and visibly moves by the old typist's offset — an 08:00 typed in Los Angeles before the item is 08:00 UTC, midnight there. Nothing is rebased.
+4. **Take the site's new golden at once** — `stg-<profile>-golden` for each e-demo, and Model Bank's manually restored golden. A golden taken before step 3 restores `UTC` to every account at each nightly reset; one taken before the item restores `usage_when` as text, which the next start converts again by itself ([docs/migration.md](migration.md#the-one-applied-type-change-usage_when)).
+
+Rolling this item back is a restore of the pre-deploy snapshot under the old image, never the old image over the converted database: [docs/migration.md](migration.md#the-one-applied-type-change-usage_when).
 
 ## Deployment State: Where Things Live
 
@@ -1002,6 +1044,7 @@ The app logs structured JSON lines. A crash prints a full backtrace and exits (`
 
 - **CrashLoopBackOff with "permission 'create' already exists":** the database is half-initialized: a previous first boot died partway through RBAC initialization (which is not yet idempotent; a post-MVP fix). Recovery: clean slate (below). The classic trigger, an admin password that failed rbac's complexity policy, is fixed, but other mid-init interruptions (OOM, node reboot) could reproduce it.
 - **503 from the domain, NodePort fine:** HAProxy doesn't know the backend. Almost always the conf.d/EXTRAOPTS reload-vs-restart issue, on a host where conf.d was newly enabled.
+- **Start fails with `The database clock could not be pinned to UTC`:** the app's user cannot run `ALTER DATABASE` on its database, or the pin's verification read another zone. The connecting user must be the database's owner or a member of the owning role — a statement run once by hand as the owner does not spare the next start. The query and the fix are in [Time Zones](#preflight-the-connecting-user-must-be-able-to-alter-the-database).
 - **401s in the browser after a redeploy:** are you *sure* you're using the current admin password? Read [Secrets](#secrets-and-how-to-get-the-admin-password). Ask us how we know.
 - **Docker build suddenly slow:** check the build context size in the first lines of build output. A fat log file in the repo once inflated the context to 44 GB. `.dockerignore` excludes `*.log` now, but entropy never sleeps.
 - **Docker build pathologically slow (minutes per `RUN ros` step, low I/O, ~1 core CPU):** first build after the Ubuntu 26.04 upgrade (Sept 2026): BuildKit `RUN` processes inherited the daemon's `LimitNOFILE=infinity` (=2147483584), and SBCL's startup fd sweep (`close()` across the whole fd space) takes minutes at that limit — one `ros install sbcl-bin` went from ~2s to 592s. Two fixes, both in place: a systemd drop-in (`/etc/systemd/system/docker.service.d/limit-nofile.conf`, `LimitNOFILE=1048576`) and `ulimit -n 1048576 &&` prefixes on every `RUN ros …` in the Dockerfile (host-independent). Verified: same step 592s → 4s.

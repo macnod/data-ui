@@ -223,6 +223,110 @@ guesses."
 (defun admin-user-present ()
   (When (a:get-id *rbac* *users-table* *admin-user*) t))
 
+(defun quoted-database-name (name)
+  ":private: NAME — the server's own current_database() text — as a
+double-quoted SQL identifier: every embedded double quote is doubled."
+  (format nil "\"~a\"" (re:regex-replace-all "\"" name "\"\"")))
+
+(defun database-time-zone-setting ()
+  ":private: The TimeZone setting the server stores for the current
+database as a whole (pg_db_role_setting, no role) — the text of its
+setconfig array, such as \"{TimeZone=UTC}\" — or NIL when none stands."
+  (a:with-rbac (*rbac*)
+    (a:rbac-query
+      (list
+        (format nil
+          "select s.setconfig::text from pg_db_role_setting s ~
+           where s.setdatabase = (select oid from pg_database ~
+                                  where datname = current_database()) ~
+             and s.setrole = 0"))
+      :single)))
+
+(defun database-setting-pinned-p (setting)
+  ":private: T when SETTING, a pg_db_role_setting setconfig text, holds
+the element TimeZone=UTC — compared as its own element, so TimeZone=UTCx
+or a mention inside another setting does not pass."
+  (and (stringp setting)
+    (member "TimeZone=UTC"
+      (u:split-n-trim (string-trim "{}" setting) :on-regex ",")
+      :test #'string-equal)
+    t))
+
+(defun pin-database-time-zone ()
+  ":public: Make UTC the database's clock by decision, not by the
+server's default (backlog item \"Time zone\"). On one connection it runs
+
+  ALTER DATABASE \"<current database>\" SET TIME ZONE 'UTC'
+  SET TIME ZONE 'UTC'
+
+— the first takes no TO: with one it is a syntax error (42601) — and then
+verifies both: the session (SHOW TIME ZONE) and the stored database
+setting (pg_db_role_setting). The database setting is what every
+connection opened later inherits, the pooled ones of every request
+included; the session statement covers this connection, the one
+initializing tables and the first admin and guest rows. Every now(), the
+UTC timestamp defaults and trigger, the retention and :last-days /
+:calendar comparisons and RBAC's own last_login then read one clock.
+
+init-database calls this once, after *rbac* stands and before any table
+or user is written. A failed statement or a failed verification signals
+report-e's error — startup stops rather than run on a clock left to
+chance — naming the two statements, spelled as they run here, and the
+ownership ALTER DATABASE requires. That ownership is the connecting
+user's to hold: every start runs the ALTER again, so a statement run once
+by hand as the owner does not spare the next start. This file loads
+before aux.lisp, so the report goes through gmn-e, the function report-e
+expands to. Returns T."
+  (let* ((database-name (a:with-rbac (*rbac*)
+                          (a:rbac-query
+                            (list "select current_database()") :single)))
+         (alter-sql (format nil "ALTER DATABASE ~a SET TIME ZONE 'UTC'"
+                      (quoted-database-name database-name)))
+         (session-sql "SET TIME ZONE 'UTC'"))
+    (labels
+        ((pin-fail (message &rest log)
+           ;; report-e's expansion: aux.lisp is not loaded when this
+           ;; file compiles, so the macro is unavailable here. The
+           ;; text is rendered first and handed to format as an
+           ;; argument, never as its control string: a database name
+           ;; or an error text holding a tilde is data. The remedy is
+           ;; the ownership, not a statement someone else runs once:
+           ;; every start runs the ALTER again as the connecting user.
+           (gmn-e "pin-database-time-zone" "~a"
+             :params
+             (list
+               (format nil
+                 "The database clock could not be pinned to UTC: ~a. ~
+                  The two statements run on every start as this ~
+                  connection's user, and ALTER DATABASE needs the ~
+                  database's ownership: make that user the database's ~
+                  owner, or a member of its owning role, then restart. ~
+                  To run by hand as the owner meanwhile: ~a; ~a."
+                 message alter-sql session-sql))
+             :log (list* :database database-name log))))
+      (destructuring-bind (session-zone database-zone)
+          (handler-case
+              (a:with-rbac (*rbac*)
+                (a:rbac-query (list alter-sql))
+                (a:rbac-query (list session-sql))
+                (list (a:rbac-query (list "show time zone") :single)
+                  (database-time-zone-setting)))
+            (error (e)
+              (pin-fail (format nil "the statement failed (~a)" e) :error e)))
+        (unless (and (stringp session-zone) (string-equal session-zone "UTC"))
+          (pin-fail (format nil "the session still reports time zone ~a"
+                  session-zone)
+            :session-zone session-zone))
+        (unless (database-setting-pinned-p database-zone)
+          (pin-fail (format nil "the stored database setting reads ~a"
+                  database-zone)
+            :database-setting database-zone))
+        (pl:pinfo :in "pin-database-time-zone"
+          :status "database clock pinned to UTC"
+          :database database-name
+          :time-zone session-zone)
+        t))))
+
 (defun init-database ()
   (pl:pinfo :in "init-database"
     :host *db-host*
@@ -239,6 +343,10 @@ guesses."
                  :resource-regex "^.+$"))
   (pl:pdebug :in "init-database" :status "set *rbac*"
     :rbac *rbac*)
+  ;; UTC by decision (backlog item "Time zone"): the database and this
+  ;; session are pinned before any table or initial user is written,
+  ;; and a pin that cannot be verified stops startup here.
+  (pin-database-time-zone)
   (unless (admin-user-present) (initialize-tables))
   *rbac*)
 

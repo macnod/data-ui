@@ -1722,11 +1722,13 @@ shape: resource-id strings."
 
 (defun user-allowed-resource (user uuid permission)
   ":private: Returns T if USER has PERMISSION on the resource with UUID and NIL
-otherwise."
+otherwise. A base :user-setting row (:settings) is asked who owns it
+too: user-setting-row-allowed-p, beside the type resource."
   (let ((type-key (id-to-type-key uuid)))
     (if (base-type-p type-key)
-      (a:user-allowed *rbac* user permission
-        (type-resource-name type-key))
+      (and (a:user-allowed *rbac* user permission
+             (type-resource-name type-key))
+        (user-setting-row-allowed-p user type-key uuid))
       (let ((resource-name (id-to-resource-name uuid))
              (resource-type (id-to-type-key uuid)))
         (when resource-name
@@ -1734,6 +1736,42 @@ otherwise."
             (equal user "admin")
             (a:user-allowed *rbac* user permission
               (id-to-resource-name uuid))))))))
+
+(defun user-setting-row-owner-p (user type-key uuid)
+  ":private: T when the :user-setting base row UUID of TYPE-KEY belongs
+to USER: one primary-key lookup on the row's storage column. NIL — fail
+closed — when the type declares no :user column, when USER does not
+exist, and when no row has UUID."
+  (let* ((user-def (u:tree-get *compiled-model* type-key :fields :user))
+         (column (getf user-def :name-sql))
+         (table (u:tree-get *compiled-model* type-key :table-name))
+         ;; measure-scope-predicate's rule: a :target :users column
+         ;; stores users.id, a plain-text one the username.
+         (owner (and user
+                     (if (eq (getf user-def :target) :users)
+                       (a:get-id *rbac* "users" user)
+                       user))))
+    (and column table owner
+      (a:with-rbac (*rbac*)
+        (a:rbac-query
+          (list (format nil "select 1 from ~a where id = $1 and ~a = $2"
+                    table column)
+                uuid owner)
+          :single))
+      t)))
+
+(defun user-setting-row-allowed-p (user type-key uuid)
+  ":private: The ownership arm of user-allowed-resource. Base
+:user-setting rows have no resources row to carry an answer, and every
+user but guest holds the settings role, so the type resource alone
+would let any of them at any row. T for every type that is not a
+base :user-setting type — asked first, so that no other type pays a
+query — then for a holder of the admin role and for the row's owner;
+NIL for anyone else, whatever the type resource granted."
+  (or (not (and (base-type-p type-key)
+                (u:tree-get *compiled-model* type-key :user-setting)))
+      (admin-user-p user)
+      (user-setting-row-owner-p user type-key uuid)))
 
 (defun permitted-row-ids (type-key user permission)
   ":private: Resource ids of TYPE-KEY rows USER holds PERMISSION on —
@@ -1773,7 +1811,10 @@ it is dead code, and not because the else branch re-derives what
 base-type-p rejected — that argument is false — but because
 base-resource-type-keys holds only non-internal base types whose
 rows have no resources rows, so the when resource-name gate ahead of
-it already returns nil). The model-level :update / :delete
+it already returns nil). A base :user-setting row of another user
+never reaches here — such lists are scoped to the caller's own row
+(filters-for-be-list) — so the flags carry no ownership test. The
+model-level :update / :delete
 capabilities gate per type with user-capability's own truthiness —
 non-nil = granted (:EQ T IS WRONG: base types store :AUTO) — and a
 nil model capability forces :false on every row with no query, which
@@ -3701,7 +3742,11 @@ alias mapping happens here — only value conversion:
   - :list / :distinct → array_agg vectors to Lisp lists (nil when
     empty).
   - boolean pass-throughs → SQL t → :true, SQL nil → :false (never
-    bare nil; plist-to-json renders nil as []). :null stays :null."
+    bare nil; plist-to-json renders nil as []). :null stays :null.
+  - :timestamp with :agg :first → the driver's universal-time integer
+    to the UTC wire string, page-row-value's form, so the wire value
+    matches every other surface and the REST edge can render it in the
+    caller's zone (backlog item \"Time zone\"); nil and :null stay :null."
   (let* ((fields (u:tree-get *compiled-model* type-key :fields))
          (field-def (getf fields field-key))
          (agg (u:tree-get field-def :source :agg))
@@ -3721,6 +3766,11 @@ alias mapping happens here — only value conversion:
           ((eq value :null) :null)
           (value :true)
           (t :false)))
+      ((and (eq field-type :timestamp) (eq agg :first))
+        (cond
+          ((or (null value) (eq value :null)) :null)
+          ((integerp value) (dt:timestamp-string :universal-time value))
+          (t value)))
       (t value))))
 
 (defun measure-row-to-plist (type-key row)
@@ -4341,9 +4391,10 @@ This function returns the ID of the updated record, or a list of errors if the
 update fails.
 
 The update is allowed when USER holds update on the matched record's own
-resource. Base types degenerate to the type resource, and the built-in
-:tokens type alone is gated on the type resource; every other built-in is
-checked on its row's resource."
+resource. Base types degenerate to the type resource — except a base
+:user-setting row (:settings), which is also asked who owns it — and the
+built-in :tokens type alone is gated on the type resource; every other
+built-in is checked on its row's resource."
   (valid-compiled-model)
   (valid-type-key type-key)
   (valid-non-rollup-type-key type-key)
@@ -5183,7 +5234,7 @@ Inserts as USER (record-usage passes \"admin\" — :create nil
 compiles to a nil create function, so be-insert / be-insert-internal
 cannot write this type; store-token's :tokens precedent). Does not
 call id-from-data: id-from-data filters on every local column, and
-:when is one-second text, so two identical events in the same
+:when has one-second resolution, so two identical events in the same
 second would return the existing id and drop the second row. The
 resource insert (a:add-resource) supplies the uuid; the compiled
 :insert-sql :main runs through insert-main-query for its side

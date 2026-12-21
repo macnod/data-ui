@@ -541,48 +541,226 @@ value stays []: a :type :list field, a join-table (M2M) field, or a
     (getf field-def :join-table)
     (member (u:tree-get field-def :source :agg) '(:list :distinct))))
 
-(defun wire-field-value (type-key field-key value)
+(defun timestamp-column-p (type-key field-key)
+  ":private: T when the compiled field FIELD-KEY of TYPE-KEY is :type
+:timestamp."
+  (eq (u:tree-get *compiled-model* type-key :fields field-key :type)
+    :timestamp))
+
+(defun timestamp-source-column-p (source)
+  ":private: T when SOURCE — a compiled :source or :source-all plist —
+names a :table and a :column whose field, on that table's type, is :type
+:timestamp: the column a reference field or a table-sourced list
+displays."
+  (let ((table (getf source :table))
+        (column (getf source :column)))
+    (and table column
+      (eq (u:tree-get *compiled-model* table :fields column :type)
+        :timestamp)
+      t)))
+
+(defun timestamp-field-p (type-key field-key)
+  ":private: T when a value of FIELD-KEY on TYPE-KEY is a timestamp cell,
+so the wire renders it in the caller's zone and input reads it in that
+zone (backlog item \"Time zone\"). A field's own :type decides first;
+otherwise its row-display :source does — a :target field declares :type
+:text though it displays another type's column, and a join-table list
+declares :type :list — so a reference field displaying a timestamp
+column is typed by the column it displays, never by the text it is
+declared as. The same predicate types the operands the backend matches
+against that column (inbound-*)."
+  (or (timestamp-column-p type-key field-key)
+    (timestamp-source-column-p
+      (u:tree-get *compiled-model* type-key :fields field-key :source))))
+
+(defun timestamp-palette-p (type-key field-key)
+  ":private: T when the :allowed-values palette under FIELD-KEY of
+TYPE-KEY holds timestamps. A palette is typed by the field its values
+are read from, never by the referencing field's own :type — the
+allowed-values-for-field resolution: a :target / :join-table palette
+through the referencing field's :source-all, else its :source; a static
+:ui :options palette by the referencing field itself, since those
+option strings are its own stored values. The synthetic :roles palette
+names no model field and is never typed."
+  (let ((field-def (u:tree-get *compiled-model* type-key :fields field-key)))
+    (if (u:tree-get field-def :ui :options)
+      (timestamp-column-p type-key field-key)
+      (timestamp-source-column-p
+        (or (getf field-def :source-all) (getf field-def :source))))))
+
+(defun wire-cell (value zone)
+  ":private: VALUE — one cell of a timestamp column — as a caller in
+ZONE (a zone name) sees it. A list-valued cell (a join-table list's, a
+:list / :distinct aggregate's) is walked element by element; a scalar is
+one value. In either, an integer — the driver's universal time, for a
+column view-result left unformatted — is formatted to the UTC wire
+string and then rendered, a wire string is rendered, and nil, :null and
+anything else pass through: an empty list stays nil and renders [],
+while a nil scalar still becomes :null in wire-field-value."
+  (if (consp value)
+    (mapcar (lambda (element) (zone-value-out element zone)) value)
+    (zone-value-out value zone)))
+
+(defun wire-allowed-values (type-key allowed-values zone)
+  ":private: A copy of an :allowed-values plist with each timestamp
+palette (timestamp-palette-p) passed through wire-cell in ZONE. Every
+other palette — a text one, the synthetic :roles — is kept as the same
+object, so its JSON is byte-identical."
+  (loop for (key value) on allowed-values by #'cddr
+    append (list key
+             (if (timestamp-palette-p type-key key)
+               (wire-cell value zone)
+               value))))
+
+(defun wire-field-value (type-key field-key value &key (zone *utc-zone-name*))
   ":private: VALUE as it rides the wire: :null (JSON null) when VALUE is nil
 and FIELD-KEY is a scalar field of TYPE-KEY, else VALUE unchanged. Keys that
 are not model fields (the synthetic :roles, the capability flags, the
-<field>-id siblings) pass through untouched."
-  (let ((field-def (u:tree-get *compiled-model* type-key :fields field-key)))
-    (if (and (null value)
-          field-def
-          (not (list-valued-field-p field-def)))
-      :null
+<field>-id siblings) pass through untouched. A timestamp cell
+(timestamp-field-p) is then rendered in ZONE, a zone name; UTC — the
+default, and every direct caller's — leaves a wire string byte-identical
+and still formats an integer to the UTC wire string."
+  (let ((value
+          (let ((field-def (u:tree-get *compiled-model* type-key :fields
+                              field-key)))
+            (if (and (null value)
+                  field-def
+                  (not (list-valued-field-p field-def)))
+              :null
+              value))))
+    (if (timestamp-field-p type-key field-key)
+      (wire-cell value zone)
       value)))
 
-(defun wire-record (type-key record)
+(defun wire-record (type-key record &key (zone *utc-zone-name*))
   ":private: RECORD (a field plist of TYPE-KEY) with each nil scalar value
 replaced by :null. List-valued fields keep nil, which plist-to-json renders
-as []."
+as []. Timestamp cells are rendered in ZONE."
   (loop for (key value) on record by #'cddr
-    append (list key (wire-field-value type-key key value))))
+    append (list key (wire-field-value type-key key value :zone zone))))
 
-(defun wire-list-result (result)
-  ":private: A be-list RESULT with its :records passed through wire-record.
-The envelope's own keys (:records, :allowed-values, :type-roles, ...) are
-untouched, so an empty :records stays []."
+(defun wire-list-result (result &key (zone *utc-zone-name*))
+  ":private: A be-list RESULT with its :records passed through wire-record
+and each timestamp palette of its :allowed-values through wire-cell, in
+ZONE. The copy is non-destructive and the two walks are independent: an
+empty :records must not skip a palette, and a palette is converted when
+there are no records. The envelope's own keys (:type-key,
+:allowed-values, :type-roles, ...) are otherwise untouched, so an empty
+:records stays []."
   (let ((type-key (getf result :type-key))
-        (records (getf result :records)))
-    (if (and type-key records)
+        (records (getf result :records))
+        (allowed-values (getf result :allowed-values)))
+    (if (and type-key (or records allowed-values))
       (let ((copy (copy-list result)))
-        (setf (getf copy :records)
-          (mapcar (lambda (record) (wire-record type-key record)) records))
+        (when records
+          (setf (getf copy :records)
+            (mapcar (lambda (record)
+                      (wire-record type-key record :zone zone))
+              records)))
+        (when allowed-values
+          (setf (getf copy :allowed-values)
+            (wire-allowed-values type-key allowed-values zone)))
         copy)
       result)))
 
-(defun wire-item-result (result)
-  ":private: A be-rec RESULT with its :record passed through wire-record. A
-nil RESULT or a nil :record (unreadable or missing row) is returned as is."
+(defun wire-item-result (result &key (zone *utc-zone-name*))
+  ":private: A be-rec RESULT with its :record passed through wire-record
+and each timestamp palette of its :allowed-values through wire-cell, in
+ZONE — the list helper's twin, reading its type key from :type where
+wire-list-result reads :type-key. A nil RESULT or a nil :record
+(unreadable or missing row) keeps its palettes converted; a nil RESULT
+is returned as is."
   (let ((type-key (getf result :type))
-        (record (getf result :record)))
-    (if (and type-key record)
+        (record (getf result :record))
+        (allowed-values (getf result :allowed-values)))
+    (if (and type-key (or record allowed-values))
       (let ((copy (copy-list result)))
-        (setf (getf copy :record) (wire-record type-key record))
+        (when record
+          (setf (getf copy :record)
+            (wire-record type-key record :zone zone)))
+        (when allowed-values
+          (setf (getf copy :allowed-values)
+            (wire-allowed-values type-key allowed-values zone)))
         copy)
       result)))
+
+;;
+;; Caller-zone input (backlog item "Time zone"): the inbound twins of
+;; the wire helpers. A timestamp cell that arrives as a wire-shape
+;; string in the caller's zone becomes the UTC wire string of the same
+;; instant before it reaches the backend, so every be-* function,
+;; hook, validator and SQL comparison sees UTC. A conversion error is a
+;; validation-error, and each inbound-* helper answers it with
+;; abort-bad-request itself (the parse-filters rule), naming type,
+;; field, value and zone — no handler relies on its own handler-case
+;; for it.
+;;
+
+(defun inbound-cell (type-key field-key value zone)
+  ":private: One data, filter or action value of FIELD-KEY on TYPE-KEY as
+it is stored. A field that is not a timestamp cell (timestamp-field-p)
+returns VALUE untouched, whatever it looks like. On one, a list is
+walked element by element — an :in / :not-in / :has-all operand list, a
+join-table list's data — and anything else is one scalar: a string
+becomes its UTC wire string (time-string-from-zone; a string that does
+not match *timestamp-regex* is left for the validators), and every other
+element passes through."
+  (if (not (timestamp-field-p type-key field-key))
+    value
+    (if (consp value)
+      (mapcar
+        (lambda (element)
+          (zone-value-in element zone
+            :type-key type-key
+            :field-key field-key))
+        value)
+      (zone-value-in value zone
+        :type-key type-key
+        :field-key field-key))))
+
+(defun inbound-filter (filter zone)
+  ":private: One filter tuple — (type-key field-key op-key value) — with
+its value converted on the tuple's own type key (inbound-cell)."
+  (destructuring-bind (type-key field-key op-key value) filter
+    (list type-key field-key op-key
+      (inbound-cell type-key field-key value zone))))
+
+(defun inbound-filters (filters zone)
+  ":private: FILTERS — a list of tuples as parse-filters returns them, or
+a bare UUID string — with each tuple's value converted (inbound-filter).
+Anything that is not a four-element list passes through untouched for
+the validators that already reject it."
+  (handler-case
+      (if (and filters (listp filters))
+        (mapcar
+          (lambda (filter)
+            (if (and (consp filter) (= (length filter) 4))
+              (inbound-filter filter zone)
+              filter))
+          filters)
+        filters)
+    (validation-error (e)
+      (abort-bad-request e :filters filters :zone zone))))
+
+(defun inbound-data (type-key data zone)
+  ":private: DATA — a field plist of TYPE-KEY — with each timestamp
+field's value converted (inbound-cell). DATA that is not a plist passes
+through for the backend's own rejection."
+  (handler-case
+      (if (u:plistp data)
+        (loop for (key value) on data by #'cddr
+          append (list key (inbound-cell type-key key value zone)))
+        data)
+    (validation-error (e)
+      (abort-bad-request e :type type-key :data data :zone zone))))
+
+(defun inbound-value (type-key field-key value zone)
+  ":private: One VALUE of FIELD-KEY on TYPE-KEY converted (inbound-cell)."
+  (handler-case
+      (inbound-cell type-key field-key value zone)
+    (validation-error (e)
+      (abort-bad-request e
+        :type type-key :field field-key :value value :zone zone))))
 
 (h:define-easy-handler (health :uri "/health") ()
   (format nil "OK~%"))
@@ -640,7 +818,8 @@ Optional. Free-text search term matched with ILIKE against fields marked
 :searchable t. Blank/whitespace is ignored. Clamped to 200 characters."
   (let* ((type-key (parse-type type))
           (user (require-auth))
-          (filters-parsed (parse-filters filters))
+          (zone (user-time-zone user))
+          (filters-parsed (inbound-filters (parse-filters filters) zone))
           (form-key (when form (parse-form form)))
           (limit-val (parse-page-param limit "limit" 20))
           (offset-val (parse-page-param offset "offset" 0))
@@ -662,7 +841,7 @@ Optional. Free-text search term matched with ILIKE against fields marked
     ;; nothing — record-usage's self-log guard drops it.
     (record-usage user :list :on type-key :detail search-val
       :ip (h:real-remote-addr))
-    (render-output (wire-list-result result))))
+    (render-output (wire-list-result result :zone zone))))
 
 (h:define-easy-handler (rest-item :uri "/api/item" :default-request-type :get)
   (type id (form :init-form "update-form"))
@@ -692,6 +871,7 @@ GET /api/item"
   (let* ((id (parse-id id))
           (type-key (parse-type type))
           (user (require-auth))
+          (zone (user-time-zone user))
           (form-key (when form (parse-form form)))
           (result (handler-case
                     (be-rec id user :type-key type-key :form form-key)
@@ -707,7 +887,7 @@ GET /api/item"
       (record-usage user :view :on type-key
         :detail (usage-detail-for type-key id) :dedup nil
         :ip (h:real-remote-addr)))
-    (render-output (wire-item-result result))))
+    (render-output (wire-item-result result :zone zone))))
 
 (h:define-easy-handler (rest-id :uri "/api/id" :default-request-type :get)
   (type filters)
@@ -739,7 +919,8 @@ JSON-encoded list of lists.
 GET /api/id"
   (let* ((type-key (parse-type type))
           (user (require-auth))
-          (filters-parsed (parse-filters filters))
+          (zone (user-time-zone user))
+          (filters-parsed (inbound-filters (parse-filters filters) zone))
           (result (handler-case
                     (be-id type-key filters-parsed user)
                     (validation-error (e)
@@ -777,9 +958,11 @@ Required. The value to look up in the specified field.
 GET /api/id"
   (let* ((type-key (parse-type type))
           (user (require-auth))
+          (zone (user-time-zone user))
           (field-key (parse-field type-key field))
+          (value-in (inbound-value type-key field-key value zone))
           (result (handler-case
-                    (be-value-id type-key field-key value user)
+                    (be-value-id type-key field-key value-in user)
                     (validation-error (e)
                       (abort-bad-request e
                         :type type :field field :value value))
@@ -816,6 +999,7 @@ GET /api/value"
   (let* ((id (parse-id id))
           (type-key (parse-type type))
           (user (require-auth))
+          (zone (user-time-zone user))
           (form-key (if form (parse-form form) :update-form))
           (field-key (parse-field type-key field))
           (result (handler-case
@@ -826,7 +1010,7 @@ GET /api/value"
                     (error (e)
                       (abort-error e
                         :type type :id id :field field :form form)))))
-    (render-output (wire-field-value type-key field-key result))))
+    (render-output (wire-field-value type-key field-key result :zone zone))))
 
 (h:define-easy-handler (rest-column :uri "/api/column"
                          :default-request-type :get)
@@ -866,8 +1050,9 @@ are 'list-form', 'update-form', 'add-form', and 'view-form'.
 GET /api/column"
   (let* ((type-key (parse-type type))
           (user (require-auth))
+          (zone (user-time-zone user))
           (field-key (parse-field type-key field))
-          (filters-parsed (parse-filters filters))
+          (filters-parsed (inbound-filters (parse-filters filters) zone))
           (form-key (parse-form form))
           (result (handler-case
                     (be-list-column type-key field-key user
@@ -878,7 +1063,18 @@ GET /api/column"
                     (error (e)
                       (abort-error e
                         :type type :field field :filters filters :form form)))))
-    (render-output result)))
+    ;; :values are cells of the request type's own field and bypass
+    ;; the wire helpers: on a timestamp field each goes through the
+    ;; same cell function in the caller's zone, a list-valued cell
+    ;; among them walked element by element. Nothing else changes.
+    (render-output
+      (if (timestamp-field-p type-key field-key)
+        (let ((copy (copy-list result)))
+          (setf (getf copy :values)
+            (mapcar (lambda (cell) (wire-cell cell zone))
+              (getf result :values)))
+          copy)
+        result))))
 
 (h:define-easy-handler (rest-insert :uri "/api/insert"
                          :default-request-type :post)
@@ -954,8 +1150,10 @@ POST /api/insert"
           (type-key (parse-type type))
           (type-roles (get-type-roles type-key))
           (user (require-auth type-roles))
+          (zone (user-time-zone user))
           (path-field (path-field type-key))
-          (logical-path (when path-field (getf data path-field))))
+          (logical-path (when path-field (getf data path-field)))
+          (data-in (inbound-data type-key data zone)))
     (pl:pdebug :in "rest-insert" :endpoint "/api/insert"
       :path-field path-field :logical-path logical-path
       :type type-key :user user :roles roles :type-roles type-roles)
@@ -963,7 +1161,7 @@ POST /api/insert"
       (handler-case
         (progn
           (valid-new-directory type-key logical-path file-token user roles)
-          (be-insert type-key data user :roles roles :file-token file-token))
+          (be-insert type-key data-in user :roles roles :file-token file-token))
         (validation-error (e)
           (abort-bad-request
             e :type type :data data :roles roles :user user))
@@ -1190,11 +1388,16 @@ POST /api/update"
           (type (getf tree :type))
           (type-key (parse-type type))
           (user (require-auth))
-          (filters (getf tree :filters))
+          (zone (user-time-zone user))
+          ;; POST-body filters are already tuples (json-to-plist-aux
+          ;; keywordizes each four-element list), so they convert
+          ;; here; GET filters convert after parse-filters.
+          (filters (inbound-filters (getf tree :filters) zone))
           (data (getf tree :data))
           (roles (getf tree :roles))
+          (data-in (inbound-data type-key data zone))
           (result (handler-case
-                    (be-update type-key filters data user :roles roles)
+                    (be-update type-key filters data-in user :roles roles)
                     (validation-error (e)
                       (abort-bad-request e
                         :type type :filters filters :data data :roles roles))
@@ -1246,7 +1449,13 @@ POST /api/delete"
           (type (getf tree :type))
           (type-key (parse-type type))
           (user (require-auth))
-          (filters (parse-filters (getf tree :filters) :allow-id t))
+          (zone (user-time-zone user))
+          ;; One binding, converted once: the prefetch, be-id and
+          ;; be-delete all read this same value, so they can never
+          ;; disagree.
+          (filters (inbound-filters
+                     (parse-filters (getf tree :filters) :allow-id t)
+                     zone))
           (record (handler-case
                     (let ((id (if (stringp filters)
                                 filters
@@ -1336,6 +1545,8 @@ POST /api/actions"
           (data (getf tree :data))
           (type-key (parse-type type))
           (user (require-auth))
+          (zone (user-time-zone user))
+          (data-in (inbound-data type-key data zone))
           (field-key (when field
                        (if (stringp field)
                            (u:make-keyword field)
@@ -1343,7 +1554,7 @@ POST /api/actions"
                             "Parameter 'field' must be a string."
                             :field field))))
           (result (handler-case
-                    (be-action type-key id field-key user data)
+                    (be-action type-key id field-key user data-in)
                     (validation-error (e)
                       (abort-bad-request
                        e :type type :id id :field field :user user))
@@ -1418,9 +1629,11 @@ POST /api/validate-field"
           (type-key (parse-type type))
           (type-roles (get-type-roles type-key))
           (user (require-auth type-roles))
+          (zone (user-time-zone user))
           (field-key (parse-field type-key field))
+          (value-in (inbound-value type-key field-key value zone))
           (result (handler-case
-                    (be-validate-field type-key field-key value user)
+                    (be-validate-field type-key field-key value-in user)
                     (validation-error (e)
                       (abort-bad-request
                         e :type type :field field :value value))
@@ -1491,8 +1704,10 @@ POST /api/validate-form"
           (type-key (parse-type type))
           (type-roles (get-type-roles type-key))
           (user (require-auth type-roles))
+          (zone (user-time-zone user))
+          (data-in (inbound-data type-key data zone))
           (result (handler-case
-                    (be-validate-form type-key data user)
+                    (be-validate-form type-key data-in user)
                     (validation-error (e)
                       (abort-bad-request e :type type :data data))
                     (error (e)
