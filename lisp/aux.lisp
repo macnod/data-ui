@@ -97,7 +97,9 @@ the GMN-FNAME funcition."
                    log
                    (list :in in :error text :guru-meditation-number number))))
     (setf (gethash fname-hash *guru-meditation-number-function*) function-name)
-    (pl:plog :error logpl)
+    ;; The log gets a redacted copy (redact-log-plist); the condition
+    ;; keeps the original text.
+    (pl:plog :error (redact-log-plist logpl))
     (funcall condition text-gmn)))
 
 (defun gmn-ve (function-name format-string &key params log)
@@ -170,6 +172,262 @@ function."
     `(gmn-e ,function-name ,format-string
        :params (list ,@param-cleaned)
        :log (list ,@log-pairs))))
+
+;;
+;; BEGIN Log redaction
+;;
+;; A log at INFO and above carries no credential this repository knows by
+;; shape: a token, a password field's value, a raw JSON body, the
+;; built-in Secrets value. The two error funnels — guru-meditation-number
+;; above (report-e / report-ve) and abort-request in rest.lisp — log a
+;; copy of their plist through redact-log-plist, and the access line's
+;; URI goes through redact-uri. The rule reads keys and model metadata,
+;; never patterns: free text (a search term above all), third-party
+;; condition text, and a credential stored in an ordinary :text field are
+;; not recognized. DEBUG is not covered — rbac and the backend log query
+;; values there.
+;;
+
+(defparameter *log-redacted* "<redacted>"
+  ":private: What a redacted credential reads as in a log entry.")
+
+(defparameter *log-redacted-keys*
+  '(:token :auth :authorization :access-token :refresh-token
+    :password :current-password :new-password :json)
+  ":private: Log-plist keys whose value is a credential by the key alone,
+whatever it is and wherever it sits in a redacted plist.")
+
+(defparameter *log-filters-keys* '(:filters :filters-json :filter)
+  ":private: Log-plist keys whose value is a filters value and goes through
+redact-filters: the raw GET text (rest-list, rest-id, rest-column), the
+text a parse-filters failure reports (:filters-json), and the parsed
+tuples (inbound-filters, rest-update, rest-delete) — and the one tuple
+valid-filter reports under :filter.")
+
+(defun credential-field-p (type field)
+  ":private: T when FIELD of TYPE is a credential field: every compiled
+:password field (:users :password, :settings :current-password and
+:new-password, an author's own) and exactly the built-in :secrets
+:value, which is :type :text and secret all the same. TYPE and FIELD
+are each a wire string or a keyword. An argument that is neither, an
+unknown type or field, no compiled model and anything malformed answer
+NIL — it never signals, because the access line asks it of request
+text."
+  (and (or (stringp type) (keywordp type))
+       (or (stringp field) (keywordp field))
+       (u:plistp *compiled-model*)
+       (let* ((type-key (u:make-keyword type))
+              (type-def (getf *compiled-model* type-key))
+              (field-key (u:make-keyword field)))
+         (and (u:plistp type-def)
+           (u:plistp (getf type-def :fields))
+           (let ((field-def (u:tree-get *compiled-model* type-key :fields
+                            field-key)))
+             (and field-def
+               (or (eq (getf field-def :type) :password)
+                   (and (eq type-key :secrets) (eq field-key :value)))))))))
+
+(defun log-proper-list-p (list)
+  ":private: T when LIST is a proper list, nil-terminated at its last cons;
+NIL for an atom and for a dotted list, signaling on neither. The
+redaction walk asks this before u:plistp or length touches a list, so a
+malformed one is only a value."
+  (and (listp list)
+    (null (cdr (last list)))))
+
+(defun credential-tuple-p (tuple)
+  ":private: T when TUPLE — a proper list or a vector, as a handler holds a
+filter or as its wire text parses — has at least two elements whose
+first two, a type and a field in wire strings or in keywords, name a
+credential field (credential-field-p); well-formed or not. NIL for
+anything else; never signals."
+  (and (typecase tuple
+        (cons (log-proper-list-p tuple))
+        (vector t)
+        (t nil))
+    (>= (length tuple) 2)
+    (credential-field-p (elt tuple 0) (elt tuple 1))
+    t))
+
+(defun filters-json-safe-p (text)
+  ":private: T when TEXT — a filters parameter as the wire sends it — is a
+JSON array no tuple of which names a credential field. NIL for anything
+else, text that does not parse included."
+  (handler-case
+      (let ((parsed (y:parse text :json-arrays-as-vectors t
+                             :object-as :hash-table)))
+        (and (vectorp parsed)
+          (notany #'credential-tuple-p parsed)
+          t))
+    (error () nil)))
+
+(defun redact-filters (filters)
+  ":private: One filters value — as the wire sends it (the GET parameter's
+text) or as a handler holds it (a list of tuples, one tuple, a bare
+UUID) — unchanged, or *log-redacted* in its place. Never a rewritten
+copy, and never a signal. A list is replaced whole when the list itself
+or any of its elements is a tuple whose first two elements name a
+credential field. A string passes only as a bare UUID (the allow-id form
+of /api/delete) or as a JSON array no tuple of which names one, so text
+that does not parse is replaced whole too. Whole on purpose: no
+request's text is re-serialized, no value hides inside a malformed
+tuple, and the cost falls only on the rare line that names a credential
+field — its other tuples go with it."
+  (cond
+    ((null filters) filters)
+    ((stringp filters)
+      (if (or (uuid-p filters) (filters-json-safe-p filters))
+        filters
+        *log-redacted*))
+    ((log-proper-list-p filters)
+      (if (or (credential-tuple-p filters)
+              (some #'credential-tuple-p filters))
+        *log-redacted*
+        filters))
+    (t filters)))
+
+(defun url-decoded (text)
+  ":private: TEXT as Hunchentoot decodes a query parameter — %XX pairs, and
++ as space — or TEXT itself when it does not decode."
+  (handler-case (h:url-decode text)
+    (error () text)))
+
+(defun uri-query-pieces (query)
+  ":private: QUERY — the text after a request URI's ? — one (name value
+raw) triple per &-separated piece: the name and the value split at the
+first = and each URL-decoded the way Hunchentoot decodes GET parameters
+(a missing = leaves the value empty), and the piece as sent."
+  (loop for raw in (re:split "&" query)
+    for at = (position #\= raw)
+    collect (list (url-decoded (if at (subseq raw 0 at) raw))
+                  (url-decoded (if at (subseq raw (1+ at)) ""))
+                  raw)))
+
+(defun query-value (pieces name)
+  ":private: The URL-decoded value of the first piece named NAME among
+PIECES — the one Hunchentoot's get-parameter answers — or NIL."
+  (loop for (piece-name value) in pieces
+    when (string= piece-name name)
+    return value))
+
+(defun redact-uri-piece (piece credential-lookup)
+  ":private: One (name value raw) PIECE of a URI query as the access log
+prints it: the piece as sent, or its name over *log-redacted* when it is
+the token parameter, the value parameter of a credential-field lookup
+(CREDENTIAL-LOOKUP), or a filters parameter redact-filters replaces."
+  (destructuring-bind (name value raw) piece
+    (flet ((redacted ()
+             (concatenate 'string
+               (if (position #\= raw) (subseq raw 0 (position #\= raw)) raw)
+               "=" *log-redacted*)))
+      (cond
+        ((string= name "token") (redacted))
+        ((and credential-lookup (string= name "value")) (redacted))
+        ((and (string= name "filters")
+              (string= (redact-filters value) *log-redacted*))
+          (redacted))
+        (t raw)))))
+
+(defun redact-uri (uri)
+  ":private: A request URI as the access log prints it, with its
+credentials replaced by *log-redacted*. Only the query changes, and in
+it only three parameters: token, wherever it appears — the
+case-sensitive name get-access-token reads, so tokens=, xtoken= and
+TOKEN= are not authentication spellings and stay as they are; value,
+when the same query's type and field parameters, URL-decoded, name a
+credential field (rest-value-id carries a looked-up value there, and
+every status it can answer logs the URI at info or above); and filters,
+whole, when redact-filters replaces its URL-decoded value. The path and
+every other parameter stay byte for byte as they were. A non-string is
+returned unchanged, and nothing signals: text that does not URL-decode
+is read as sent."
+  (if (not (stringp uri))
+    uri
+    (let ((at (position #\? uri)))
+      (if (not at)
+        uri
+        (let* ((pieces (uri-query-pieces (subseq uri (1+ at))))
+               (credential-lookup
+                 (credential-field-p (query-value pieces "type")
+                   (query-value pieces "field"))))
+          (concatenate 'string
+            (subseq uri 0 (1+ at))
+            (format nil "~{~a~^&~}"
+              (mapcar (lambda (piece)
+                        (redact-uri-piece piece credential-lookup))
+                pieces))))))))
+
+(defun redact-log-context (plist keys)
+  ":private: The first of PLIST's KEYS — :type or :type-key, :field or
+:field-key — that holds a string or a keyword: the model context the
+sibling :data and :value of that plist are read against."
+  (loop for key in keys
+    for value = (getf plist key)
+    when (or (stringp value) (keywordp value))
+    return value))
+
+(defun redact-log-data (data type)
+  ":private: Record DATA — a field plist of TYPE — with every credential
+field's value (credential-field-p) replaced by *log-redacted*. The other
+fields follow the ordinary value rules, except that a field named like a
+filters key is a field here, not a filters value."
+  (loop for (key value) on data by #'cddr
+    append
+    (list key
+      (cond
+        ((credential-field-p type key) *log-redacted*)
+        ((and value (member key *log-redacted-keys*)) *log-redacted*)
+        (t (redact-log-node value))))))
+
+(defun redact-log-value (key value type field)
+  ":private: VALUE, logged under KEY beside its plist's model context TYPE
+and FIELD (redact-log-context), under the rule the key names: a
+credential key is *log-redacted*; a filters key goes through
+redact-filters; a :value of a credential field is *log-redacted*; a
+:data is record data of TYPE; anything else is walked on."
+  (cond
+    ((and value (member key *log-redacted-keys*)) *log-redacted*)
+    ((member key *log-filters-keys*) (redact-filters value))
+    ((and (eq key :value) (credential-field-p type field)) *log-redacted*)
+    ((and (eq key :data) type
+          (log-proper-list-p value) (u:plistp value))
+      (redact-log-data value type))
+    (t (redact-log-node value))))
+
+(defun redact-log-node (node)
+  ":private: NODE — a value somewhere in a log plist — redacted: a plist is
+walked key by key (redact-log-value) and a proper list element by
+element, so a list of records or of tuples is covered. Anything else —
+an atom, a dotted list, a vector, an object — is a value and stays the
+same object."
+  (cond
+    ((and (log-proper-list-p node) (u:plistp node))
+      (let ((type (redact-log-context node '(:type :type-key)))
+            (field (redact-log-context node '(:field :field-key))))
+        (loop for (key value) on node by #'cddr
+          append (list key (redact-log-value key value type field)))))
+    ((log-proper-list-p node)
+      (mapcar #'redact-log-node node))
+    (t node)))
+
+(defun redact-log-plist (plist)
+  ":private: A redacted copy of PLIST — the plist report-e, report-ve and
+abort-request log — with PLIST itself untouched, so the response still
+carries the original details. Every key survives, in order, and only a
+credential value changes: the value of a credential key
+(*log-redacted-keys*) at any depth, a filters value that names a
+credential field (redact-filters) under :filters, :filters-json or
+:filter, a credential field's value in record :data beside a sibling
+:type or :type-key, and a single :value beside :type / :type-key and
+:field / :field-key naming a credential field. The internal spellings
+are read beside the wire ones because valid-value-type and db-value log
+:type-key and :field-key. Other keys and values survive as they are,
+and nothing signals: dotted lists, vectors, objects and nil are values."
+  (redact-log-node plist))
+
+;;
+;; END Log redaction
+;;
 
 ;; TODO: Tests
 (defun add-to-list (existing-list &rest new-elements)

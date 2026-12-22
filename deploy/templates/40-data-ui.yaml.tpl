@@ -102,6 +102,14 @@ spec:
               value: "{{MODEL_NAME}}"
             - name: PUBLIC_ORIGIN
               value: "https://{{DOMAIN}}"
+            # The log severity of the process's one p-log sink
+            # (lisp/startup.lisp install-log-sink): INFO, so a production
+            # log carries no debug query values. Blank means INFO too; a
+            # word outside debug / info / warn / error refuses the start.
+            # Changing it is a redeploy with this template edited, or a
+            # kubectl set env and a restart — never live.
+            - name: LOG_SEVERITY
+              value: "INFO"
             - name: SWANK_PORT #@repl
               value: "4005" #@repl
           ports:

@@ -1903,6 +1903,8 @@ On the parent type (`:items`), add `:item-files :files` to `:views :main :tables
 
 18. **Empty values on the wire.** Internally a missing value is Lisp nil, which `plist-to-json` renders as `[]` by default. Record values on `/api/list`, `/api/item`, and `/api/value` are converted at the REST edge: a scalar field's nil goes out as `null`, a list-valued field's nil (`:type :list`, `:join-table`, `:agg :list` / `:distinct`) stays `[]` (`docs/rest.md` → Data retrieval). Other payloads with an unregistered nil key still emit `[]` (e.g. the unread top-level settings in `/api/info`, the action result's `message`), so a client must not treat `[]` as a present value.
 
+19. **Credentials and the log.** A `:password` field's value and the built-in Secrets value (`:secrets :value`) are redacted from every log line of severity `info` and above: as record values (`:data`), as lookup values (`/api/value-id`), and in `filters` — a filters parameter naming a credential field is logged whole as `<redacted>`, on the access line's URI and on an error line's details. Validation messages (`validation-error-string`, `valid-value-type`, `valid-filter`) do not echo such a value either. The rule reads the model, not patterns: a credential stored in an arbitrary custom `:text` field is not automatically recognized and is logged as ordinary data, and `DEBUG` (development, tests) logs every value. See [docs/cli.md](cli.md#log-severity).
+
 ---
 
 ## Quick key index

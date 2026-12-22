@@ -656,6 +656,26 @@ api-type-roles-access-tests.lisp, which data-ui.asd loads first."
     (explain! results)
     (when collect results)))
 
+(defun run-log-severity-tests (&optional collect)
+  "LOG_SEVERITY and log redaction tests (the backlog item \"Debug
+logging in production\"; tests/log-severity-tests.lisp): the resolver
+and the startup gate, and the redaction that keeps credentials off the
+INFO / WARN / ERROR log paths. The credential rules read the compiled
+model (:password fields, :secrets :value) and the HTTP legs call the
+live server, so the suite runs on test-model — not database-free. The
+HTTP legs use the rest-tests device (make-url, http-get), so
+rest-tests.lisp is loaded first, and action-tests.lisp because the
+fixture's buttons resolve their hooks at compile time (both harmless
+when already loaded). The captures are sinks of the suite's own, closed
+again: the process's \"data-ui\" sink is never touched."
+  (load (u:join-paths *package-root* "tests" "action-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "rest-tests.lisp"))
+  (let ((results
+          (with-model "test-model" nil
+            (run 'log-severity-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-widget-tests (&optional collect)
   "Widget allow-list and UI emission tests. action-tests.lisp is
 loaded first so the test-model fixture's :button actions resolve
@@ -1872,7 +1892,8 @@ groups."
                    ("check-model"   . run-check-model-tests)
                    ("time-zone"     . run-time-zone-tests)
                    ("model-fault"   . run-model-fault-tests)
-                   ("settings-row"  . run-settings-row-tests))
+                   ("settings-row"  . run-settings-row-tests)
+                   ("log-severity"  . run-log-severity-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

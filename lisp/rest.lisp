@@ -24,7 +24,10 @@
 (defmethod h:acceptor-log-access ((acceptor fs-acceptor) &key return-code)
   "Override to route access logs through pl:plog."
   (let* ((code (h:return-code*))
-          (uri (h:request-uri*))
+          ;; redact-uri: the client puts a live token in /api/file's
+          ;; query (web/src/ImageWidgets.tsx fileUrl), a looked-up value
+          ;; in /api/value-id's, and a successful request logs at :info.
+          (uri (redact-uri (h:request-uri*)))
           (health-log (equal uri "/health"))
           (log-severity (cond
                           (health-log :debug)
@@ -164,7 +167,6 @@ token validates and user exists. Otherwise, logs a message and returns NIL."
             ((not (equal token-type type))
               (pl:pwarn :in "validate-jwt"
                 :status "invalid token type"
-                :token token
                 :expected-type type
                 :actual-type token-type
                 :claims claims)
@@ -172,7 +174,6 @@ token validates and user exists. Otherwise, logs a message and returns NIL."
             ((not user-id)
               (pl:pwarn :in "validate-jwt"
                 :status "missing user id in token"
-                :token token
                 :claims claims)
               nil)
             ((not user)
@@ -182,11 +183,11 @@ token validates and user exists. Otherwise, logs a message and returns NIL."
               nil)
             (t user)))))
     (jose/errors:jwt-claims-expired (e)
-      (abort-auth e :reason "token expired"
-        :token token :type type :condition (princ-to-string e)))
+      ;; The message is static and the details carry the condition's
+      ;; type, never its text: jose's own printout quotes the token.
+      (abort-auth "token expired" :type type :condition (type-of e)))
     (error (e)
-      (abort-auth e :reason "invalid token"
-        :token token :type type :condition (princ-to-string e)))))
+      (abort-auth "invalid token" :type type :condition (type-of e)))))
 
 (defun validate-access-token (token)
   ":private: Validate a JWT access token. Returns username if JWT token
@@ -204,12 +205,13 @@ validates and user exists. Otherwise, logs a message and returns NIL."
 
 (defun get-bearer-token ()
   "Extracts the JWT from the Authorization: Bearer header."
-  (let ((auth (h:header-in* "Authorization")))
-    (pl:pdebug :in "get-bearer-token" :auth auth)
-    (when (and auth (u:starts-with auth "Bearer "))
-      (let ((token (u:trim (subseq auth 7))))
-        (pl:pdebug :in "get-bearer-token" :token token)
-        token))))
+  (let* ((auth (h:header-in* "Authorization"))
+         (bearer (and auth (u:starts-with auth "Bearer ") t)))
+    ;; :present says a header came and :bearer that it was a Bearer one;
+    ;; neither the header nor the token is logged.
+    (pl:pdebug :in "get-bearer-token" :present (and auth t) :bearer bearer)
+    (when bearer
+      (u:trim (subseq auth 7)))))
 
 (defun get-access-token ()
   "Extract JWT from Bearer header or ?token= query parameter.
@@ -228,7 +230,9 @@ validates and user exists. Otherwise, logs a message and returns NIL."
           (allowed (if required-roles
                      (u:has-some required-roles user-roles)
                      t)))
-    (pl:pdebug :in "current-user" :token token :user user :user-roles user-roles
+    ;; The token itself is never logged: :token-present says one came.
+    (pl:pdebug :in "current-user" :token-present (and token t) :user user
+      :user-roles user-roles
       :required-roles required-roles :allowed allowed)
     (unless user
       (abort-auth "Invalid or expired token."))
@@ -243,8 +247,9 @@ validates and user exists. Otherwise, logs a message and returns NIL."
         (be-update :tokens id data "admin")
         (be-insert-internal :tokens data "admin")))
     (error (e)
+      ;; Neither the token nor its duplicate rides the error details.
       (abort-error e :reason "Error storing token in database."
-        :token token :username username :value token))))
+        :username username))))
 
 (defun make-json-error (status-code error-string &optional details-plist)
   (let ((errors (cond ((listp error-string)
@@ -329,13 +334,18 @@ validates and user exists. Otherwise, logs a message and returns NIL."
   (let ((details (loop for key in details-plist by #'cddr
                    for val in (cdr details-plist) by #'cddr
                    when val append (list key val))))
+    ;; The log gets a redacted copy of the details (redact-log-plist):
+    ;; this line is :error even for a 400, so a raised threshold removes
+    ;; none of it, and a raw :json body, a :data carrying a password
+    ;; field, or a filters parameter naming one all pass through here.
+    ;; The response still carries the details as they were.
     (pl:plog :error
       (add-to-plist
         (list
           :in "abort-request"
           :error-code error-code
           :reason message)
-        (when details-plist (list :details details))))
+        (when details-plist (list :details (redact-log-plist details)))))
     (h:abort-request-handler (make-json-error error-code message details))))
 
 (defun abort-not-found (error-object &rest details-plist)
@@ -1906,7 +1916,7 @@ POST /api/refresh"
                               (abort-error e
                                 :reason "Error looking up token"))))))
     (pl:pdebug :in "rest-refresh" :user user :user-id user-id
-      :token-exists token-exists :token token)
+      :token-exists token-exists)
     (if token-exists
       (render-output `(:access-token ,(issue-access-token user-id)))
       (abort-auth "Invalid or expired token"))))

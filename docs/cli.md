@@ -105,6 +105,7 @@ Behavior:
 - Allocates free HTTP / Swank / DB ports, skipping reserved ports (unnamed repl, tests, deploy compile), ports claimed by other profiles' `profile.env` files, ports claimed by item environments' `run/profile.env` files under `DATA_UI_DRIVER_ROOT`, and live listeners
 - Generates fresh secrets and prints the admin password on stdout
 - Writes `profile.env` (mode 600) with absolute paths; hyphens in the profile name become underscores in `DB_NAME` / `DB_USER` (the container name stays hyphenated)
+- Writes `LOG_SEVERITY=INFO`: a new profile's log carries info and above from its first start, with nothing to edit beforehand (see [Log severity](#log-severity))
 - Does not start Postgres or the REPL
 
 **Examples:**
@@ -200,7 +201,7 @@ Behavior:
 
 The item folder belongs to the **loop user** — the system user the planning driver runs as, which owns `/data/driver` ([Item environments](#item-environments)) — and its app, its databases and its suite are that user's alone. `create`, `start`, `stop`, `restart`, `model` and `serve`, and inside the clone `tests`, `debug` and `stop`, refuse a caller who is not that user, root included, before anything is read or started: `systemctl --user` reaches the *caller's* manager, and an app started there would run with the caller's powers over the clone's code; the suite wipes a directory and drives the owner's Podman socket. The refusal is exit 1 and names the one command to run by hand, in the item's clone — `sudo loop scripts/data-ui item start <item>`, and so for each verb (`loop` is the driver repository's door into the loop user's environment). `status` and `psql` answer a member of the loop user's group where they stand: they read the 640 settings file, connect by TCP, and touch no unit and no container.
 
-The app answers at `http://127.0.0.1:<HTTP_PORT>` — loopback only: no HAProxy, no hostname, no TLS — with the frontend at `/`. Its log is journald's: as the loop user, `journalctl --user -u dataui-item@<name> -f`; `item status` prints the line for whoever runs it. Swank listens on the item's `SWANK_PORT`, so a Slime client attaches to the app as a passenger, as it does to a profile's.
+The app answers at `http://127.0.0.1:<HTTP_PORT>` — loopback only: no HAProxy, no hostname, no TLS — with the frontend at `/`. Its log is journald's: as the loop user, `journalctl --user -u dataui-item@<name> -f`; `item status` prints the line for whoever runs it. Swank listens on the item's `SWANK_PORT`, so a Slime client attaches to the app as a passenger, as it does to a profile's. The app logs at the item's `LOG_SEVERITY` (`INFO` as `item create` writes it), and a changed value takes effect at the next `item restart` ([Log severity](#log-severity)).
 
 **Examples:**
 
@@ -217,7 +218,7 @@ Runs the full FiveAM test suite against a dedicated test database. Output is sup
 
 - **Database port:** 5445 (separate from the REPL database)
 
-In an item's clone the same command runs on the item's own test database instead: a fresh one each run (its `pgdata-test/` is wiped first), left up afterwards for `psql --test`. Nothing it writes lands in the clone — the init SQL and the log go under `run/`. Without the item's settings file it refuses and names `item start`; it never falls back to 5445. The suite is the loop user's alone, like every verb that touches the item's app and databases: by hand, `sudo loop scripts/data-ui tests`.
+In an item's clone the same command runs on the item's own test database instead: a fresh one each run (its `pgdata-test/` is wiped first), left up afterwards for `psql --test`. Nothing it writes lands in the clone — the init SQL and the log go under `run/`. Without the item's settings file it refuses and names `item start`; it never falls back to 5445. The suite is the loop user's alone, like every verb that touches the item's app and databases: by hand, `sudo loop scripts/data-ui tests`. The suite's own image logs at `DEBUG` — `tests/test.log` in development, `run/test.log` in an item's clone; in a clone the test identity pins it there, whatever the shell or the item's settings file says ([Log severity](#log-severity)).
 
 **Example:**
 
@@ -512,6 +513,7 @@ Optional keys:
 - `PROTECTED_USERS` (FR-12; stamped `demos`)
 - `DEMO_CLASS` (D14; stamped `e-demo` or `demo` by the start verb — absent = not in the nightly set)
 
+`LOG_SEVERITY` is optional because an absent or blank value means `INFO`, and `profile create` writes `INFO` outright: the image opens its one log sink at that threshold, and a changed value takes effect at the profile's next start. [Log severity](#log-severity) has the four accepted values, the startup refusal, and the rollout note for profiles whose file was written before the variable reached the sink.
 Per-profile runtime files live beside `profile.env`:
 
 - `repl.log` (`LOG_FILE` default; the systemd unit wrapper unsets it, so demo units log to journald instead)
@@ -549,7 +551,7 @@ This layout stands under `DATA_UI_DRIVER_ROOT` (default `/data/driver`). An item
 - `MODEL_NAME`, `WEB_DIRECTORY`, `LOG_SEVERITY` (`INFO`), `RUN_TESTS`, `PUBLIC_ORIGIN`
 - `ITEM_NAME`, `ITEM_DIR`
 
-There is no `LOG_FILE` (journald owns the log), no `PROTECTED_USERS` and no `DEMO_CLASS`. A file missing a required key is refused loudly, never made up. It holds secrets and is mode 640: the owner's group reads it — the member who reviews and commits in the clone, and the staging checkout's port allocator, which reads every item's claims — nobody else, and only the owner writes it. `PG_UID` and `PG_GID` are the ids of the item folder's owner. No log line and no launched run's environment carries a secret. `LOG_SEVERITY=INFO` is written as a profile's is, but it filters nothing today: the image reads it at load into `*log-severity-threshold*` and the log sink `init` makes takes no threshold (`lisp/startup.lisp`), so an item's journal carries debug lines, as a profile's does.
+There is no `LOG_FILE` (journald owns the log), no `PROTECTED_USERS` and no `DEMO_CLASS`. A file missing a required key is refused loudly, never made up. It holds secrets and is mode 640: the owner's group reads it — the member who reviews and commits in the clone, and the staging checkout's port allocator, which reads every item's claims — nobody else, and only the owner writes it. `PG_UID` and `PG_GID` are the ids of the item folder's owner. No log line and no launched run's environment carries a secret. `LOG_SEVERITY=INFO` is the item's running severity: the image reads it at load and `init` opens its one log sink at that threshold (`install-log-sink`, `lisp/startup.lisp`), while the suite's own image is pinned to `DEBUG`. To debug an item at debug severity, change that line to `LOG_SEVERITY=DEBUG` and run `sudo loop scripts/data-ui item restart` in the clone; restore `INFO` the same way ([Log severity](#log-severity)).
 
 Six ports per item, claimed from `item create` until the folder goes, running or not. The allocator is one union: `collect_taken_ports` reads every item's `run/profile.env`, so `profile create` can never take a stopped item's port, and `item create` reads the profiles' files and the live listeners in return. The app draws from 8183 (HTTP), 4112 (Swank) and 5547 (database) — a hundred above the profiles' bases — and the test identity takes the next free port of each sequence.
 
@@ -592,6 +594,7 @@ The script reads several environment variables with hardcoded defaults. Override
 - `HTTP_HOST` (default: `127.0.0.1`)
 - `HTTP_PORT` (default: varies by subcommand — 8081 for repl)
 - `ADMIN_PASSWORD` (default: `admin-password-1` — the static development admin password; profiles and deploys carry their own. Snapshot restore re-stamps this value — the destination's own — into the restored database's admin hash.)
+- `LOG_SEVERITY` (default: `INFO` when unset or blank; `repl` and `tests` in the development checkout default it to `DEBUG`, keeping an exported value) — the threshold of the process's one log sink: `debug`, `info`, `warn` or `error`; any other word refuses the start. See [Log severity](#log-severity)
 
 **Deployment (override with environment variables):**
 
@@ -611,6 +614,22 @@ The script reads several environment variables with hardcoded defaults. Override
 - `DRY_RUN` (set to `1` for dry-run deploys)
 - `FORCE` (set to `1` to skip the delete / profile-delete confirmations and the question a named `psql` target asks, to let `snapshot copy` overwrite an existing destination, to skip the delete verb's farewell snapshot (`prd-<name>-last`), and as the one escape when `snapshot save` hits an unreachable `dev:` `/api/info`. It NEVER overrides a snapshot model mismatch, and the restore-unreachable skip needs no FORCE.)
 
+### Log severity
+
+`LOG_SEVERITY` is the threshold of the process's one p-log sink: the image reads it once, at load (`log-severity`, `lisp/data-ui.lisp`), and `init` opens the sink at it (`install-log-sink`, `lisp/startup.lisp`). Four values are accepted — `debug`, `info`, `warn`, `error`, in any case, with surrounding space ignored — and an entry is written when its severity is at or above the threshold. Unset or blank means `INFO`. Any other word (`warning` is not an alias) refuses the start: the image signals before a sink or Swank opens, naming the word and the four accepted, so a typo cannot silently select a level.
+
+Each launch path writes its own value, and no verb changes it afterwards:
+
+- development: `repl` without a profile, and `tests` in the development checkout, default to `DEBUG` (an exported `LOG_SEVERITY` is kept as it stands, so a bad exported word refuses that start too)
+- a host profile: `INFO`, as `profile create` writes it — a profile created before the variable reached the sink may still say `LOG_SEVERITY=DEBUG`
+- an item environment: `INFO` in `run/profile.env`; the suite's own image is pinned to `DEBUG` whatever that file or the shell says, so the item's `run/test.log` keeps its debug lines
+- production: `LOG_SEVERITY=INFO` in the deploy template's app container
+
+There is no live setter. To change a running instance's severity, change its environment and restart it: edit `profile.env` and `e-demo stop` / `e-demo start` (or the `demo` pair) for a profile; edit `run/profile.env` and `sudo loop scripts/data-ui item restart` in the item's clone for an item; `kubectl set env` and a rollout, or a redeploy on an edited template, for a production app. The start's log then opens with the confirmation — `"in":"install-log-sink","status":"log sink open"` — whose top-level `severity` field names the level the sink took.
+
+At `INFO` and above a log line from this repository carries no credential it knows by shape: the access line's URI hides a `?token=` value, a `/api/value-id` lookup on a credential field, and a `filters` parameter that names one, and the two error funnels (`report-e` / `report-ve` and `abort-request`) redact tokens, raw JSON bodies, `:password` field values and the built-in Secrets value. `DEBUG` is not credential-safe: rbac and the backend log query values and password hashes there, and its volume shortens the time a container log keeps. Open it for a deliberate investigation and restore `INFO` after.
+
+**Standing profiles are rollout state, not something a verb rewrites.** A `profile.env` written while the variable was inert still says `LOG_SEVERITY=DEBUG`, and with the variable reaching the sink that profile now logs at debug, every query's bound values included. Before the first `staging update` that restarts profiles on this code, review every `/data/data-ui/profiles/*/profile.env` and change each `LOG_SEVERITY=DEBUG` to `LOG_SEVERITY=INFO`; no verb scans or rewrites those files.
 ---
 
 ## `publish-data-ui`

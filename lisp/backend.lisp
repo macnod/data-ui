@@ -2637,9 +2637,16 @@ in the model. Otherwise, returns NIL."
   (unless (value-type-p type-key field-key value)
     (let ((field-type (u:tree-get *compiled-model*
                         type-key :fields field-key :type)))
+      ;; A credential field's message names the expected type and stops
+      ;; there: the message is the client's 400 and the validation
+      ;; error's text, and both reach the log. (The log plist's :value
+      ;; is redacted by the report funnel; a value interpolated into
+      ;; the message would not be.)
       (report-ve
         "valid-value-type"
-        "Invalid value type for field ~s ~s. Expected type ~s, but got value ~s."
+        (if (credential-field-p type-key field-key)
+          "Invalid value type for field ~s ~s. Expected type ~s."
+          "Invalid value type for field ~s ~s. Expected type ~s, but got value ~s.")
         ~type-key ~field-key ~field-type ~value))))
 
 (defun valid-filter (filter &key required)
@@ -2654,7 +2661,22 @@ FILTER."
   (unless (listp filter)
     (report-ve "valid-filter" "Filter ~s is not a list." ~filter))
   (unless (= (length filter) 4)
-    (report-ve "valid-filter" "Filter ~s does not have 4 elements." ~filter))
+    ;; A malformed tuple naming a credential field is described — its
+    ;; type, its field, how many elements — never printed: the message
+    ;; is the client's 400 as well as the log's :error, so a value
+    ;; inside the tuple must not reach it. (The "not a list" arm above
+    ;; needs no such care: a value that is not a list names no field.)
+    ;; The tuple still rides the log as :filter, where the report
+    ;; funnel's filters rule replaces it whole.
+    (let ((type-key (first filter))
+          (field-key (second filter))
+          (count (length filter)))
+      (if (credential-tuple-p filter)
+        (report-ve "valid-filter"
+          "Filter on ~s ~s with ~a element~:p does not have 4 elements."
+          ~type-key ~field-key ~count filter)
+        (report-ve "valid-filter" "Filter ~s does not have 4 elements."
+          ~filter))))
   (destructuring-bind (type-key field-key op-key value) filter
     (unless (type-key-p type-key)
       (report-ve "valid-filter" "Invalid type key ~s." ~type-key))
@@ -2698,15 +2720,22 @@ FILTER."
     (unless (filter-value-type-p type-key field-key op-key value)
       (let* ((field-type (u:tree-get *compiled-model*
                            type-key :fields field-key :type))
-              (err (if (member op-key '(:in :not-in))
-                     (eformat "
+             ;; A credential field's message stops at the expected
+             ;; type: this message is the client's 400 as well as the
+             ;; log's :error (report-ve is given the formatted text
+             ;; alone, so no funnel can redact a value inside it).
+             (got (if (credential-field-p type-key field-key)
+                    ""
+                    (format nil ", but got value ~s" value)))
+             (err (if (member op-key '(:in :not-in))
+                    (eformat "
 Invalid value type for field ~s ~s.
-Expected a non-empty list of values of type ~s, but got value ~s."
-                       type-key field-key field-type value)
-                     (eformat "
+Expected a non-empty list of values of type ~s~a."
+                      type-key field-key field-type got)
+                    (eformat "
 Invalid value type for field ~s ~s.
-Expected a value of type ~s, but got value ~s."
-                       type-key field-key field-type value))))
+Expected a value of type ~s~a."
+                      type-key field-key field-type got))))
         (report-ve "valid-filter" err)))))
 
 (defun valid-filters (filters &key required (type-key nil type-key-p))

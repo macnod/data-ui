@@ -751,7 +751,7 @@ MODEL_NAME=${MODEL_NAME}
 HTTP_HOST=127.0.0.1
 DB_HOST=127.0.0.1
 WEB_DIRECTORY=web/dist
-LOG_SEVERITY=DEBUG
+LOG_SEVERITY=INFO
 RUN_TESTS=false
 PUBLIC_ORIGIN=http://127.0.0.1:${HTTP_PORT}
 ENV
@@ -793,7 +793,7 @@ function create_profile {
     echo "  DB container: pg-data-ui-${PROFILE_NAME}"
     echo "  Admin:      admin / ${ADMIN_PASSWORD}"
     echo
-    echo "Next: edit $(profile_env_path "$PROFILE_NAME") (LOG_SEVERITY=INFO),"
+    echo "Next:"
     if [[ "$PROFILE_NAME" == "$MODEL_NAME" ]]; then
         echo "  optional, for a public URL (needs sudo): $SCRIPT_NAME profile expose ${PROFILE_NAME}"
     fi
@@ -8356,7 +8356,10 @@ function item_test_identity {
     # clone. The two load directories are the app's own, as in
     # development: the suite's deletes follow rows of its own database.
     # ADMIN_PASSWORD stays the file's, which is the suite's expected
-    # value.
+    # value. LOG_SEVERITY is DEBUG, assigned the same unconditional way
+    # and exported: the suite's image (init) opens its log sink from it,
+    # and the item's own INFO — loaded just before — must not silence the
+    # debug log the suite keeps in run/test.log.
     DB_CONTAINER="$TEST_DB_CONTAINER"
     DB_SERVICE=pg-data-ui
     DB_PORT="$TEST_DB_PORT"
@@ -8366,8 +8369,9 @@ function item_test_identity {
     DB_INIT_TEMPLATE=tests/init-template.sql
     DB_INIT_SQL="$ITEM_DIR/run/init.sql"
     LOG_FILE="$ITEM_DIR/run/test.log"
+    LOG_SEVERITY=DEBUG
     export DB_CONTAINER DB_SERVICE DB_PORT SWANK_PORT HTTP_PORT PGDATA_DIR \
-           DB_INIT_TEMPLATE DB_INIT_SQL LOG_FILE
+           DB_INIT_TEMPLATE DB_INIT_SQL LOG_FILE LOG_SEVERITY
     export PGPASSWORD="$DB_PASSWORD"
 }
 

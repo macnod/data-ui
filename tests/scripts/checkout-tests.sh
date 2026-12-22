@@ -3100,6 +3100,14 @@ test_routing_inner_arms_enter_staging_first() {
     set_fields stgonly name=stgonly "title=S" version=1 domain=stgonly.demo.data-ui.com repl=NIL
     expect_ok run_cli profile create stgonly
     assert_dir "$H/state/profiles/stgonly"
+    # A new profile is written at LOG_SEVERITY=INFO — the variable reaches
+    # the sink now — and the instructions no longer open with the edit
+    # that setting DEBUG used to need; the start and golden-snapshot lines
+    # still follow.
+    assert_eq "$(item_env_value "$H/state/profiles/stgonly/profile.env" LOG_SEVERITY)" "INFO"
+    assert_not_contains "$LAST_OK_OUTPUT" "Next: edit"
+    assert_contains "$LAST_OK_OUTPUT" "then: data-ui e-demo start stgonly"
+    assert_contains "$LAST_OK_OUTPUT" "snapshot save stg-stgonly-golden stg:stgonly"
 }
 
 test_routing_named_repl_db_psql_run_no_npm() {
@@ -4317,7 +4325,7 @@ test_item_clone_dev_verbs_use_the_item() {
     rm -f "$STUB"/ros-env-*
     # a stray inherited identity must not aim the suite elsewhere
     out=$(run_cmdline env DB_PORT=5445 HTTP_PORT=8082 SWANK_PORT=4011 DB_CONTAINER=pg-data-ui-test \
-        DOCUMENT_ROOT=/elsewhere FS_TEMP_DIRECTORY=/elsewhere \
+        DOCUMENT_ROOT=/elsewhere FS_TEMP_DIRECTORY=/elsewhere LOG_SEVERITY=INFO \
         run_item_cli "$ITEM_NAME" tests 2>&1); st=$?
     (( st == 1 )) || fail "a stubbed suite reports FAIL, exit 1 (got ${st}): $out"
     assert_eq "$(tail -1 <<<"$out")" "FAIL"
@@ -4339,11 +4347,15 @@ test_item_clone_dev_verbs_use_the_item() {
         "LOG_FILE=$ITEM_FOLDER/run/test.log" "DOCUMENT_ROOT=$ITEM_FOLDER/run/files" \
         "FS_TEMP_DIRECTORY=$ITEM_FOLDER/run/temp" "DB_NAME=dataui" "DB_USER=dataui" \
         "DB_PASSWORD=pw-$ITEM_NAME" "PGPASSWORD=pw-$ITEM_NAME" "ADMIN_PASSWORD=admin-password-1" \
-        "DB_HOST=127.0.0.1"; do
+        "DB_HOST=127.0.0.1" "LOG_SEVERITY=DEBUG"; do
         grep -qxF "$pair" "$STUB/ros-env-0" || fail "the suite's environment lacks the line [$pair]"
     done
     assert_not_contains "$envfile" "tests/shared-files" "the load directories are the app's own"
     assert_not_contains "$envfile" "tests/temp-uploads"
+    # the suite's image logs at DEBUG whatever was inherited or the item
+    # file says: the test identity assigns LOG_SEVERITY unconditionally, or
+    # the item's INFO would silence the suite's own debug log
+    assert_eq "$(grep -c "^LOG_SEVERITY=" "$STUB/ros-env-0")" "1" "one LOG_SEVERITY line"
     assert_eq "$(stat -c %s "$ITEM_FOLDER/run/test.log")" "0" "the log is emptied before the run"
     assert_file "$ITEM_FOLDER/run/init.sql"
     assert_no_file "$ITEM_REPO/tests/init.sql"
@@ -5737,6 +5749,27 @@ test_registry_vip_bytes_change_the_tag() {
     tag2=$(grep 'data-ui/vipspec' "$STUB/ecr-images" | tail -1)
     [[ -n "$tag1" && -n "$tag2" && "$tag1" != "$tag2" ]] \
         || fail "changed VIP bytes at the same SHA must produce a different tag (${tag1:-none} vs ${tag2:-none})"
+}
+
+test_deploy_template_sets_log_severity() {
+    # The app container's environment carries LOG_SEVERITY=INFO — the
+    # value production logs at — outside the #@repl lines (kept only for
+    # a REPL-enabled model) and in the app container alone, never in the
+    # postgres init container's env. A text assertion on the template: no
+    # deploy, no cluster.
+    local tpl="$REPO_ROOT/deploy/templates/40-data-ui.yaml.tpl" app init
+    assert_file "$tpl"
+    # the app container's env block, from its name to its ports, with the
+    # #@repl lines dropped as a deploy drops them
+    app="$(awk '/^        - name: data-ui$/ { on=1 } /^          ports:$/ { on=0 } on' "$tpl" | grep -v '#@repl')"
+    assert_contains "$app" $'- name: LOG_SEVERITY\n              value: "INFO"'
+    assert_eq "$(grep -c -- '- name: LOG_SEVERITY' <<<"$app")" "1"
+    # the init container's env, before the app container: nothing named so
+    init="$(awk '/^      initContainers:$/ { on=1 } /^      containers:$/ { on=0 } on' "$tpl")"
+    assert_not_contains "$init" "LOG_SEVERITY"
+    # the template names it once in all, and never on a #@repl line
+    assert_eq "$(grep -c -- 'name: LOG_SEVERITY' "$tpl")" "1"
+    assert_not_contains "$(grep -- '#@repl' "$tpl")" "LOG_SEVERITY"
 }
 
 test_init_sql_failure_is_loud() {
@@ -8105,6 +8138,7 @@ main() {
     t site_production_only_boundary_routing_shapes
     t forwarder_entry_env_membership
     t init_sql_failure_is_loud
+    t deploy_template_sets_log_severity
     t registry_hit_skips_compile_and_build
     t registry_miss_builds_imports_pushes
     t registry_push_failure_warns_and_succeeds

@@ -60,10 +60,15 @@ returns S. If S is not a string or a number, this function returns NIL."
 (defun validation-error-string (type-key field-key value message)
   (let ((type (u:singular (format nil "~(~a~)" type-key)))
          (field (format nil "~(~a~)" field-key))
-         (short-value (when (stringp value)
-                        (if (> (length value) 20)
-                          (format nil "~a..." (subseq value 0 20))
-                          value))))
+         ;; A credential field's value is never echoed, not even the
+         ;; twenty characters: the message is the client's 400 and the
+         ;; validation error's text, and both reach the log — the report
+         ;; funnel redacts the plist, not a value inside a message.
+         (short-value (and (not (credential-field-p type-key field-key))
+                          (stringp value)
+                          (if (> (length value) 20)
+                            (format nil "~a..." (subseq value 0 20))
+                            value))))
     (format nil "~a ~a~a~a"
       type
       field

@@ -20,11 +20,56 @@
         :style :spawn
         :dont-close t))))
 
+(defun valid-log-severity (severity)
+  ":private: T when SEVERITY is one of *log-severities* (:debug, :info,
+:warn, :error); otherwise signals report-e, naming the value and the
+words accepted. The gate in front of pl:make-log-stream, which answers
+a bad threshold with nil and an error line of its own: a typo'd
+LOG_SEVERITY refuses the start by name instead of selecting a level."
+  (let ((words *log-severities*))
+    (unless (member severity words)
+      (report-e "valid-log-severity"
+        "Invalid log severity ~s. LOG_SEVERITY must be one of ~{~(~a~)~^, ~}, ~
+         or left unset for info."
+        ~severity ~words))
+    t))
+
+(defun install-log-sink (&key (name "data-ui")
+                            (destination *log-file*)
+                            (threshold *log-severity-threshold*))
+  ":private: Opens the process's one p-log sink: NAME (the name
+pl:close-log-stream takes later) on DESTINATION (a file path, or a
+stream), admitting entries of THRESHOLD and above. THRESHOLD is
+validated first (valid-log-severity) and a nil destination is refused
+— both with report-e, before a sink exists — and p-log answering nil
+is an error too. On success the sink writes one confirmation entry at
+the selected threshold, `in: install-log-sink, status: log sink open`,
+so even an :error sink says it opened: the entry's JSONL `severity`
+field is the level's own name, since p-log records the severity
+argument there. The keyword defaults let a test open a sink of its own
+on a string stream without touching the process sink. Returns the
+sink. It never closes or replaces an existing sink, and there is no
+live setter: a severity change is a restart."
+  (valid-log-severity threshold)
+  (unless destination
+    (report-e "install-log-sink" "No log destination." ~name ~threshold))
+  (let ((sink (pl:make-log-stream name destination
+                :severity-threshold threshold)))
+    (unless sink
+      (report-e "install-log-sink" "p-log made no log sink."
+        ~name ~destination ~threshold))
+    ;; pl:plog takes the severity and one plist — pl:pinfo takes a &rest
+    ;; plist, so a keyword-argument spelling here would be read as
+    ;; arguments. The entry carries no :severity of its own: p-log
+    ;; reserves that key (and :message and :timestamp), strips it, and
+    ;; answers with a "reserved keys ignored" error line.
+    (pl:plog threshold (list :in "install-log-sink" :status "log sink open"))
+    sink))
+
 (defun init ()
   "One-time process initialization: logging, swank and database. Safe to call
 from a REPL; does not block."
-  (when *log-file*
-    (pl:make-log-stream "data-ui" *log-file*))
+  (install-log-sink)
   (start-swank-server)
   (init-database))
 
