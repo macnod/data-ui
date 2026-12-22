@@ -550,7 +550,8 @@ Authorization → RBAC read permissions → view scope → request filters + sea
 List reads on ordinary table types run in two phases:
 
 - **Phase A** selects the page of primary ids with SQL `WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` — fast and indexed. Joins appear in Phase A **only when filters reference joined tables or the sort field is a `:target` field**, in which case it becomes `SELECT DISTINCT id FROM … JOIN …`; with a sort, the ORDER BY column joins the `SELECT DISTINCT` projection, `:total` counts `COUNT(DISTINCT id)`, and the base id stays the tiebreaker before paging.
-- **Phase B** hydrates only those ids (the full join view, `WHERE id = any($1::uuid[])` — the ids travel as one bind parameter, as the readable-id filter of Phase A does) and collapses join fan-out into one plist per record in Lisp (`:agg :first`, `:list`, `:distinct`…).
+- **Phase B** hydrates only those ids, using one bound `uuid[]` per statement. It reads the root and requested to-one columns together, then each requested to-many segment separately across the whole page. A nested collection includes its ancestor joins. The same planner serves single-record reads. Lisp collapses each segment's rows per id; the list retains Phase A order. Neither path orders values within a collection. Captions and scope checks use the same physical rows as their values.
+- To preserve existing aggregates, a `:list`, `:sum`, `:count` or `:avg` with any to-many edge outside its source path uses the full flat view, even if that edge isn't requested. Missing or ambiguous projections and dependencies spanning segments also use the flat view. Separate statements can observe different snapshots under concurrent changes. See [performance](performance.md).
 
 **Collapse is not paging.** Collapse reduces fan-out rows to one record per id; it is a display-shaping step, not a result-limiting step. Paging happens entirely in Phase A; the count query runs the same predicates without ORDER BY / LIMIT / OFFSET.
 
@@ -1060,7 +1061,7 @@ Why the rule exists: when a type's `:main` view includes **two or more one-to-ma
 
 `:agg :list` collects every non-null value from those rows, so the duplicates become visible in list cells and edit forms: a single completer renders as `("amanda" "amanda")` as soon as the chore has 2 tags. With only one arm in the view (e.g. todos: tags only) `:list` would show each value once; the bug is invisible until a second arm is added — which is why the rule is unconditional, not "two or more arms".
 
-This is inherent to flat-join view SQL (no per-arm subqueries in the MVP); the data itself is not duplicated. `:source-all` stays `:agg :list`; it reads a dedicated single-table view, so it has no fan-out to dedupe.
+The stored data is not duplicated. Segmented hydration avoids sibling products, but the flat fallback still produces them. The set contract is unconditional, independent of the plan selected. `:source-all` stays `:agg :list`; it reads a dedicated single-table view, so it has no fan-out to dedupe.
 
 ```lisp
 ;; chores: main view joins chore-tags AND chore-users arms

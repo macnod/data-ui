@@ -121,4 +121,5 @@
                                 (:file "time-zone-tests")
                                 (:file "model-fault-tests")
                                 (:file "settings-row-tests")
-                                (:file "log-severity-tests")))))
+                                (:file "log-severity-tests")
+                                (:file "hydration-fanout-tests")))))

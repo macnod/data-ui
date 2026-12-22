@@ -194,6 +194,16 @@ converting timetstamps from integers to ISO 8601 strings."
                               (t value)))
         appending (list key final-value)))))
 
+(defvar *hydration-mode* :segments "Bind to :legacy for comparisons.")
+
+(defstruct hydration mode reason stats ids buckets flat)
+
+(defun hydration-rows (source alias id)
+  "Accept raw rows too, for the flat collapse and direct callers."
+  (cond ((not (hydration-p source)) source)
+    ((eq :legacy (hydration-mode source)) (hydration-flat source))
+    (t (gethash id (getf (hydration-buckets source) alias)))))
+
 (defun view-result-values (type-key field-keys view-result &key user)
   ":private: Given a VIEW-RESULT, which is the result of running one of the
 :VIEWS queries associated with TYPE-KEY, and which can contain multiple rows for
@@ -214,7 +224,9 @@ the 3 roles."
     (loop
       with alias-keys = (alias-keys type-key field-keys)
       with id-key = (car alias-keys)
-      with distinct-ids = (view-result-ids type-key field-keys view-result)
+      with distinct-ids = (if (hydration-p view-result)
+                            (hydration-ids view-result)
+                            (view-result-ids type-key field-keys view-result))
       with aggregations = (aggregations type-key field-keys)
       with scope-args = (scope-args type-key field-keys)
       for id in distinct-ids
@@ -227,7 +239,8 @@ the 3 roles."
           appending
           (list
             key
-            (field-values-for-id view-result id-key id alias aggregation
+            (field-values-for-id (hydration-rows view-result alias id)
+              id-key id alias aggregation
               :scope-alias (getf scope-arg :alias)
               :scope-value (scope-value-for-kind
                              (getf scope-arg :kind) user))))))))
@@ -347,12 +360,16 @@ add-where-clause would print it three times per call."
     ((consp value) (mapcar #'log-brief value))
     (t value)))
 
-(defun add-where-clause (sql filters user)
+(defun add-where-clause (sql filters user &key lookup-type)
   ":private: Given SQL and FILTERS, this function extends the SQL with a where
 clause that includes placeholders and returns a list of the SQL plus the values
 for the placeholders."
   (if filters
     (loop
+      with base = (when lookup-type
+                    (format nil "~a." (u:tree-get *compiled-model*
+                                       lookup-type :table-name)))
+      with joined = nil
       for index = (next-param-index sql)
       then (1+ (length (u:flatten values)))
       for (table-key field-key op-key value) in filters
@@ -438,6 +455,11 @@ for the placeholders."
                              (format nil "(~{~a~^~%    and ~})"
                                has-all-fragments))
                            (t (format nil "$~d" index)))
+      ;; ID lookup only: classify the actual predicate, not just its type
+      ;; key. EXISTS supplies its own tables except for the correlated root.
+      when (and base (not (if has-all-p (eq table-key lookup-type)
+                            (and (stringp alias) (eql 0 (search base alias))))))
+      do (setf joined t)
       collect (cond
                 (null-eq-p nil)
                 ;; The id set is one bind value, joined as given and
@@ -496,7 +518,9 @@ for the placeholders."
       into conditions
       finally
       (let ((where (format nil "~a~%where~%  ~{~a~^~%  and ~}~%"
-                     sql conditions))
+                     (if joined (u:tree-get *compiled-model* lookup-type
+                                  :views :main :phase-a-join-sql) sql)
+                     conditions))
              (params (u:flatten values)))
         (pl:pdebug :in "add-where-clause" :where where
           :params (log-brief params) :filters (log-brief filters))
@@ -1108,9 +1132,112 @@ plist-to-json as {\"field\": ..., \"dir\": ...} / JSON null."
       :dir (or (second sort) :asc))
     :null))
 
+(defun hydration-reads (type-key field-keys)
+  "Each read needs a group of aliases from the same physical row."
+  (loop for key in field-keys
+    for field = (u:tree-get *compiled-model* type-key :fields key)
+    for source = (getf field :source)
+    for scope = (getf source :scope-alias)
+    collect (list (getf source :agg) (getf source :alias-key)
+              scope (getf source :caption-alias-key))
+    when (and (singular-target-field-p field) (not (getf field :suppress-sibling)))
+    collect (list :first (target-storage-alias-key type-key key) scope)))
+
+(defun hydration-read-problem (plan read)
+  (destructuring-bind (agg alias &rest companions) read
+    (let* ((columns (getf plan :columns))
+           (column (getf columns alias)))
+      (cond
+        ((or (not column) (some (lambda (key) (and key (not (getf columns key))))
+                            companions)) :missing-alias)
+        ((some (lambda (key)
+                 (and key (not (eq (getf column :segment)
+                                 (u:tree-get columns key :segment)))))
+           companions) :cross-segment)
+        ;; Even an unread arm multiplies a trunk count in the flat view.
+        ((and (not (member agg '(:first :distinct)))
+           (loop for edge in (getf plan :edges)
+             thereis (and (getf edge :many)
+                       (not (member (getf edge :child) (getf column :path))))))
+          :multiplicity)))))
+
+(defun segment-statement (plan segment aliases)
+  (let* ((columns (getf plan :columns))
+         (paths (loop for key in aliases append (u:tree-get columns key :path)))
+         (joins (loop for edge in (getf plan :edges)
+                  when (member (getf edge :child) paths) collect (getf edge :join)))
+         (select (loop for key in aliases collect (u:tree-get columns key :select))))
+    (list :segment segment :aliases aliases
+      :sql (format nil "select ~{~a~^, ~} from ~a~{~%  ~a~}"
+             select (getf plan :from) joins))))
+
+(defun segment-statements (plan reads)
+  "Preflight the entire request before executing even the trunk."
+  (let ((reason (cond ((null plan) :missing-plan)
+                  ((getf plan :reason))
+                  ((null reads) :empty-fields)
+                  (t (some (lambda (read) (hydration-read-problem plan read))
+                       reads)))))
+    (when reason (return-from segment-statements (values nil reason))))
+  (let* ((id (second (first reads)))
+         (groups (list (list (getf plan :root)))))
+    (dolist (read reads)
+      (dolist (alias (cdr read))
+        (when (and alias (not (eq alias id)))
+          (let ((segment (u:tree-get plan :columns alias :segment)))
+            (pushnew alias (cdr (or (assoc segment groups)
+                                  (car (push (list segment) groups)))))))))
+    (loop for (segment . aliases) in (nreverse groups)
+      collect (segment-statement plan segment (cons id (nreverse aliases))))))
+
+(defun bucket-hydration (hydration statement rows ids)
+  (let* ((aliases (getf statement :aliases))
+         (id-key (car aliases))
+         (index (make-hash-table :test 'equal)))
+    (dolist (row rows) (push row (gethash (getf row id-key) index)))
+    (maphash (lambda (id bucket) (setf (gethash id index) (nreverse bucket)))
+      index)
+    ;; Only the trunk owns the ID alias, though every query projects it.
+    (unless (hydration-buckets hydration)
+      (setf (hydration-ids hydration) (remove-if-not (lambda (id) (gethash id index)) ids)
+        (getf (hydration-buckets hydration) id-key) index))
+    (dolist (alias (cdr aliases))
+      (setf (getf (hydration-buckets hydration) alias) index))))
+
+(defun hydrate (type-key ids field-keys)
+  "One bound batch per segment. Never retry a failed query with the flat view."
+  (let ((view (u:tree-get *compiled-model* type-key :views :main)))
+    (multiple-value-bind (statements reason)
+        (if (eq *hydration-mode* :legacy) (values nil :forced)
+          (segment-statements (getf view :hydrate-plan)
+            (hydration-reads type-key field-keys)))
+      (let ((result (make-hydration :mode (if reason :legacy :segments)
+                      :reason reason)))
+        (when (and ids reason)
+          (setf statements (list (list :sql (getf view :sql) :segment :legacy))))
+        (when ids
+          (setf (hydration-stats result)
+            (loop for stmt in statements
+              for query = (add-ids-clause type-key (getf stmt :sql) ids)
+              for start = (get-internal-real-time)
+              for rows = (view-result type-key query)
+              do (if reason (setf (hydration-flat result) rows)
+                   (bucket-hydration result stmt rows ids))
+              collect (list :segment (getf stmt :segment) :rows (length rows)
+                        :width (if rows (/ (length (car rows)) 2)
+                                 (length (getf stmt :aliases)))
+                        :seconds (/ (- (get-internal-real-time) start)
+                                   internal-time-units-per-second)))))
+        result))))
+
+(defun hydration-values (type-key field-keys hydration user)
+  (view-result-values type-key field-keys
+    (if (eq :legacy (hydration-mode hydration))
+      (hydration-flat hydration) hydration) :user user))
+
 (defun list-result (type-key user form &key
                      field-keys view-result total skip-allowed-values
-                     records sort)
+                     records sort hydration)
   ;; Record-permalink siblings ride list records too (same
   ;; decoration, same data on both public read surfaces; list
   ;; cells ignore the key). Public pages: :public-url rides the
@@ -1119,10 +1246,13 @@ plist-to-json as {\"field\": ..., \"dir\": ...} / JSON null."
   ;; call around the record pipeline that validates the origin,
   ;; checks public-type-p, and harvests the guest-readable ids once
   ;; for the whole page instead of once per record.
-  (let* ((decorated-records
+  (let* ((view-result (or hydration view-result))
+         (decorated-records
            (or records
+             (and hydration (hydration-values type-key field-keys hydration user))
+             (unless hydration
              (view-result-values type-key field-keys view-result
-               :user user)))
+               :user user))))
          (id-alias
            (when (and view-result field-keys)
              (u:tree-get *compiled-model* type-key :fields :id
@@ -1181,7 +1311,10 @@ plist-to-json as {\"field\": ..., \"dir\": ...} / JSON null."
                                               on sibling-keys by (lambda (l)
                                                                    (nthcdr 4 l))
                                             for value = (field-values-for-id
-                                                          view-result id-alias
+                                                          (hydration-rows
+                                                            view-result storage
+                                                            (getf blanked :id))
+                                                          id-alias
                                                           (getf blanked :id)
                                                           storage :first
                                                           :scope-alias scope-alias
@@ -1992,7 +2125,8 @@ string. No resolver, no second query."
              (scope-kind
                (u:tree-get field-def :source :scope-kind))
              (value
-               (field-values-for-id view-result id-alias
+               (field-values-for-id
+                 (hydration-rows view-result storage (getf record :id)) id-alias
                  (getf record :id) storage :first
                  :scope-alias scope-alias
                  :scope-value (scope-value-for-kind scope-kind
@@ -2034,7 +2168,10 @@ the key. No resolver, no second query."
                (scope-kind
                  (u:tree-get field-def :source :scope-kind))
                (field-pairs
-                 (caption-pairs-for-id view-result id-alias
+                 (caption-pairs-for-id
+                   (hydration-rows view-result
+                     (u:tree-get field-def :source :alias-key) (getf record :id))
+                   id-alias
                    (getf record :id)
                    (u:tree-get field-def :source :alias-key)
                    caption-alias
@@ -2046,7 +2183,7 @@ the key. No resolver, no second query."
         into pairs
         finally (return (apply #'append pairs))))))
 
-(defun rec (id user &key (form :update-form) type-key (public t)
+(defun rec (id user &key (form :update-form) type-key (public t) return-hydration
              (blank-passwords t))
   ":private: Returns the TYPE-KEY record with the given ID, provided that it is
 accessible to USER. Given the IDs are UUIDs (globally unique), TYPE-KEY is
@@ -2055,11 +2192,9 @@ lookup. PUBLIC tells this function to accept only non-internal TYPE-KEYs.
 BLANK-PASSWORDS controls whether password hashes are nilled out before returning
 (default T for frontend safety; pass NIL for internal callers that need the real
 hash, e.g. be-update).
-Record permalinks: rec returns a second value — the raw
-view-result rows it already computed — beside the unchanged
-envelope, for be-rec's sibling decoration (nil exactly when the
-record is inaccessible). Internal callers read the first value
-only and never see the sibling key."
+Record permalinks: the second value is the projected trunk rows (flat
+rows on fallback), or the complete hydration when RETURN-HYDRATION is
+requested by be-rec for sibling decoration. Denial returns nil."
   (valid-existing-user user)
   (when type-key (if public
                    (valid-be-type-key type-key)
@@ -2071,13 +2206,11 @@ only and never see the sibling key."
     (valid-non-rollup-type-key type-key)
     (when (and (user-allowed-resource user id "read") (uuid-exists-p id))
       (pl:pdebug :in "rec" :filters (list type-key :id :eq id))
-      (let* ((m *compiled-model*)
-              (type-key (if type-key type-key (id-to-type-key id)))
-              (sql (u:tree-get m type-key :views :main :sql))
-              (where (add-where-clause
-                       sql (list (list type-key :id :eq id)) user))
-              (view-result (view-result type-key where))
-              (field-keys (form-field-keys type-key form)))
+      ;; Unlike Phase A IDs, a caller's UUID may be mixed case. Match
+      ;; PostgreSQL's lowercase keys for both hydration and the row lookup.
+      (let* ((canonical-id (string-downcase id))
+             (field-keys (form-field-keys type-key form))
+             (hydration (hydrate type-key (list canonical-id) field-keys)))
         (values
           (list
             :type type-key
@@ -2089,10 +2222,12 @@ only and never see the sibling key."
                           (if blank-passwords
                             (lambda (r) (blank-password-fields type-key r))
                             #'identity)
-                          (view-result-values type-key field-keys view-result
-                            :user user))))
+                          (hydration-values type-key field-keys hydration user))))
           :allowed-values (allowed-values type-key user))
-          view-result)))))
+          (if return-hydration hydration
+            (hydration-rows hydration
+              (u:tree-get *compiled-model* type-key :fields :id :source :alias-key)
+              canonical-id)))))))
 
 (defun join-field-meta (owner-type-key list-field-key)
   "Return plist :other-type :owner-fk-key :other-fk-key for a
@@ -3189,6 +3324,12 @@ when renamed."
 ;; BEGIN Public backend functions
 ;;
 
+(defun id-lookup-query (type-key filters user)
+  (add-where-clause
+    (u:tree-get *compiled-model* type-key :views :main :phase-a-base-sql)
+    (if (uuid-p filters) `((,type-key :id :eq ,filters)) filters)
+    user :lookup-type type-key))
+
 (defun be-id (type-key filters user)
   ":public: Returns the ID of the resource of type TYPE-KEY that matches
 FILTERS, provided the record is accessible to USER. FILTERS is a list of
@@ -3197,8 +3338,7 @@ field key, an operator, and a value. All filters must match in order for a
 record to be selected. Matching more than one record is an error.
 
 Alternatiively, FILTERS may be a string instead of a list, and in that case,
-FILTERS must be the UUID of the record. If FILTERS is a string, then this
-function simply returns FILTERS, without performing any database query.
+FILTERS must be the UUID of the record. This still checks existence and access.
 
 Matching no records returns NIL.
 
@@ -3224,21 +3364,8 @@ error:
     (valid-uuid filters)
     (valid-filters filters :required t :type-key type-key))
   (pl:pdebug :in "be-id" :filters filters)
-  (let* ((m *compiled-model*)
-          (internal (u:tree-get m type-key :internal))
-          (is-base (u:tree-get m type-key :base))
-          (is-admin (member "admin"
-                      (a:list-user-role-names *rbac* user)
-                      :test 'equal))
-          (sql (u:tree-get m type-key :views :main :sql))
-          (efilters (if (uuid-p filters)
-                      `((,type-key :id :eq ,filters))
-                      filters))
-          (where (add-where-clause sql efilters user))
-          (view-result (view-result type-key where))
-          (field-keys '(:id))
-          (result (view-result-values type-key field-keys view-result
-                   :user user)))
+  (let* ((query (id-lookup-query type-key filters user))
+         (result (a:with-rbac (*rbac*) (a:rbac-query query))))
     (cond
       ((zerop (length result)) nil)
       ((> (length result) 1) (error "More than one match."))
@@ -3294,7 +3421,7 @@ callers (be-update, be-val, be-delete, be-action) never see it."
   (valid-compiled-model)
   (valid-non-rollup-type-key (if type-key type-key (id-to-type-key id)))
   (multiple-value-bind (result rows)
-    (rec id user :form form :type-key type-key :public t)
+    (rec id user :form form :type-key type-key :public t :return-hydration t)
     (let* ((record (getf result :record))
            (record-type (or type-key (getf result :type)))
            (field-keys (when record
@@ -3597,26 +3724,23 @@ restores it."
                          sort)
   ":private: Hydrate and collapse the given ID set.
 
-Runs the existing join query with WHERE id = any(ids) (add-ids-clause: the
+Runs projected batches with WHERE id = any(ids) (add-ids-clause: the
 ids travel as one uuid[] parameter), collapses fan-out via aggregate-values,
 and returns the list-result plist. No filters are applied here; all filtering
 happened in Phase A. The only WHERE condition is that id test.
 
 Record order is restored to match the Phase A ID order via reorder-to-match,
 because the query does not guarantee row ordering in PostgreSQL."
-  (let* ((m *compiled-model*)
-          (sql (u:tree-get m type-key :views :main :sql))
-          (ids-query (add-ids-clause type-key sql ids))
-          (view-result (view-result type-key ids-query))
+  (let* ((hydration (hydrate type-key ids field-keys))
           (result (list-result type-key user form
                     :field-keys field-keys
-                    :view-result view-result
+                    :hydration hydration
                     :total total
                     :sort sort
                     :skip-allowed-values skip-allowed-values)))
     (setf (getf result :records)
       (reorder-to-match (getf result :records) ids))
-    result))
+    (values result hydration)))
 
 (defun valid-list-read-access (type-key user)
   ":private: The be-list read gate, extracted so be-list and the

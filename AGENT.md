@@ -25,6 +25,7 @@ Detail lives in the docs, not here. Consult the right one before touching the co
 
 ## Key Architecture
 
+- **List and record hydration** — [performance measurements and guest benchmark](docs/performance.md), including how to distinguish segmented reads from the legacy aggregate fallback.
 - `lisp/model.lisp` – model compilation and the RBAC base model (`*base-model*`); `heal-model` — idempotent schema/RBAC re-sync for a live image (the tail of `set-model` without the table drops)
 - `lisp/backend.lisp` – backend functions (`be-list`, `be-insert`, `be-update`, `be-delete`, `be-action`, `be-landing-page`, ...)
 - `lisp/public-pages.lisp` – request-time public renderer and routes (`/p/`, `/p/files/`, `/sitemap.xml`, `/robots.txt`, the `:public-url` wire key); pure render functions plus one thin Hunchentoot adapter; the styling sanitizer (`sanitize-styling-html`, the `cl-sanitize-html` policy plus the authoritative pass) lives here too

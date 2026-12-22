@@ -1063,6 +1063,16 @@ derived value is asserted there)."
     (explain! results)
     (when collect results)))
 
+(defun run-hydration-fanout-tests (&optional collect)
+  (let ((results
+          (append
+            (with-model "hydration-fanout-test" nil (run 'hydration-fanout))
+            (with-model "captions-test" #'seed-captions-fixture
+              (run 'hydration-captions))
+            (with-model "modelbank-test" nil (run 'hydration-modelbank)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-caption-tests (&optional collect)
   "Authored image captions (:ui :caption on :image / :image-list):
   the compile rules as pure compile-model probes (no model needed)
@@ -1815,6 +1825,7 @@ groups."
                    ("saved-views"    . run-saved-views-tests)
                    ("widget"         . run-widget-tests)
                    ("m2m"            . run-m2m-tests)
+                   ("hydration"      . run-hydration-fanout-tests)
                    ("bi-m2m"         . run-bi-m2m-tests)
                    ("generator"      . run-generator-tests)
                    ("nullable-fk"    . run-nullable-fk-tests)

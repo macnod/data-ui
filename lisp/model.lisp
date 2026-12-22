@@ -2868,12 +2868,8 @@ JOINED-TABLES is a list of tables that have already been joined."
 (~s) and target (~s) are in the already-joined tables ~s"
          source target joined-tables))))
 
-(defun view-sql (model view-def)
-  ":private: Returns an SQL query that selects all the fields associated with
-the tables in VIEW-DEF (a list of type/table keys). If more than one table
-is provided in VIEW-DEF, then the SQL query will necessarily include joins,
-which this code assembles automatically. This code also aliases the fields as
-necessary."
+(defun view-join-edges (model view-def)
+  "The flat view's join tree, in SQL order. Following a held FK is to-one."
   (loop
     with view-tables = (u:deep-copy (getf view-def :tables))
     with joined-tables = (list (car view-tables))
@@ -2896,14 +2892,48 @@ necessary."
                          "id")
     for join = (format nil "left join ~a on ~a.~a = ~a.~a"
                  join-table join-table join-field target-table target-field)
-    collect join into joins
-    do (push (if reversed target source) joined-tables)
-    finally
-    (let ((format-string "~%select~%~{  ~a~^,~%~}~%from ~{~a~^~%  ~}")
-           (first-table (u:tree-get model (car view-tables) :table-name))
-           (columns (formatted-table-columns model (getf view-def :tables))))
-      (return
-        (format nil format-string columns (cons first-table joins))))))
+    for child = (if reversed target source)
+    collect (list :child child :parent (if reversed source target)
+              :child-column join-field :parent-column target-field
+              :many (not reversed) :join join)
+    do (push child joined-tables)))
+
+(defun view-sql (model view-def)
+  "Select all aliased columns of the flat left join."
+  (let ((tables (getf view-def :tables)))
+    (format nil "~%select~%~{  ~a~^,~%~}~%from ~{~a~^~%  ~}"
+      (formatted-table-columns model tables)
+      (cons (u:tree-get model (car tables) :table-name)
+        (loop for edge in (view-join-edges model view-def)
+          collect (getf edge :join))))))
+
+(defun hydrate-plan (model view-def)
+  "Index columns by alias. A segment is named by its nearest many child,
+or the root for the trunk. Paths include ancestors across segment boundaries."
+  (let* ((tables (getf view-def :tables))
+         (root (car tables))
+         (edges (view-join-edges model view-def))
+         (paths (list root nil))
+         (segments (list root root))
+         (columns nil))
+    (loop for edge in edges
+      for child = (getf edge :child) for parent = (getf edge :parent)
+      do (setf (getf paths child) (cons child (getf paths parent))
+           (getf segments child)
+           (if (getf edge :many) child (getf segments parent))))
+    (dolist (table tables)
+      (unless (getf segments table)
+        (return-from hydrate-plan (list :reason :unresolved-path :table table)))
+      (dolist (column (table-columns model table))
+        (let ((alias (getf column :alias-key)))
+          (when (getf columns alias)
+            (return-from hydrate-plan (list :reason :ambiguous-alias)))
+          (setf (getf columns alias)
+            (list :segment (getf segments table) :path (getf paths table)
+              :select (format nil "~a ~a" (getf column :column)
+                        (getf column :alias)))))))
+    (list :root root :from (u:tree-get model root :table-name)
+      :edges edges :columns columns)))
 
 (defun phase-a-join-sql (model view-def)
   ":private: Returns Phase A SQL for join-filter pushdown: SELECT DISTINCT
@@ -4503,6 +4533,10 @@ sync."
                            :scope (valid-view-scope type-key scope-def)
                            :sql (unless measure
                                   (view-sql model view-def))
+                           :hydrate-plan
+                           (when (and (not measure) (eq view-key :main)
+                                   (eq type-key (car (getf view-def :tables))))
+                             (hydrate-plan model view-def))
                            :phase-a-base-sql
                            (unless measure
                              (format nil "select ~a.id from ~a"
@@ -8981,4 +9015,3 @@ usage-sweep consults this on every sweep."
 is declared, or NIL."
   (when (model-guest-allowed)
     (model-publisher-logo)))
-
