@@ -12,9 +12,12 @@
 # journalctl, curl, npm, psql (except the one real-PostgreSQL drain
 # test), and ros are recording/stateful stubs on PATH; the remote
 # forwarder's command strings are re-evaluated with the declared shell
-# (bash -c) exactly as the remote login shell would reparse them. Tests
-# never touch real /data/data-ui profiles, snapshots, locks, or
-# services — everything goes through overrides and the stub PATH.
+# (bash -c) exactly as the remote login shell would reparse them. The
+# ssh stub carries standard input as the real client does — `-n`
+# excepted — so a remote that reads none of it costs this side its
+# feed. Tests never touch real /data/data-ui profiles, snapshots,
+# locks, or services — everything goes through overrides and the stub
+# PATH.
 #
 # Usage: tests/scripts/checkout-tests.sh [test-name-substring...]
 #   RUN_SLOW_SBCL=0 skips the real two-checkout SBCL load test
@@ -968,10 +971,12 @@ EOF
 #!/bin/bash
 # ssh stub: records the full command and evaluates the remote command
 # string with bash -c — the same single reparse the remote login shell
-# performs. Set STUB_NO_SSH_EXEC=1 to record only; $STUB/ssh-fails
-# exits 1; $STUB/ssh-unreachable answers like a host nobody can reach
-# (its message on stderr, exit 255). The destination is the first
-# argument that is neither an option nor the value of an -o.
+# performs. Standard input is carried as the real client carries it
+# (the foot of this stub). Set STUB_NO_SSH_EXEC=1 to record only;
+# $STUB/ssh-fails exits 1; $STUB/ssh-unreachable answers like a host
+# nobody can reach (its message on stderr, exit 255). The destination
+# is the first argument that is neither an option nor the value of an
+# -o.
 host=""; skip=0
 for a in "$@"; do
     if (( skip )); then skip=0; continue; fi
@@ -1032,10 +1037,33 @@ fi
 # harness root, so a remote-side deploy's update_local_projects can
 # never reach the operator's real ~/.roswell clones.
 export ROS_LOG="${ROS_LOG:-$STUB/ros-remote.log}"
-exec env -i PATH="$PATH" HOME="${STUB_REMOTE_HOME:-$HOME}" TERM="${TERM:-xterm}" \
+# Standard input, as the real client carries it. With -n the remote
+# reads /dev/null. Without it the remote reads this side's standard
+# input, and what stands unread when the remote exits is thrown
+# away: the real client has been reading all along, and everything
+# it read that the remote never took is gone with the connection.
+# The stub used to hand every call the same untouched standard
+# input, which is how `psql <site>:prd:<name> < fix.sql` passed its
+# relay test while the identity check's ssh ate the feed. Two
+# standard inputs are left alone: a terminal (handed to the remote
+# as before, so nothing stays behind reading it), and one with
+# nothing to read — read -t 0 answers at once, true when bytes or
+# an end stand on it (a drain then returns at once), false when
+# nothing does — an idle pipe must not hold the stub open.
+remote=(env -i PATH="$PATH" HOME="${STUB_REMOTE_HOME:-$HOME}" TERM="${TERM:-xterm}" \
      TMPDIR="${TMPDIR:-/tmp}" STUB="$STUB" ROS_LOG="$ROS_LOG" STUB_SSH_REMOTE=1 \
      UPDATE_LOCAL_PROJECTS_ROOT="${UPDATE_LOCAL_PROJECTS_ROOT:-${STUB%/stub}/local-projects}" \
-     bash -c "$cmd"
+     bash -c "$cmd")
+n_opt=0 skip=0 a
+for a in "$@"; do
+    if (( skip )); then skip=0; continue; fi
+    case "$a" in -o) skip=1 ;; -n) n_opt=1 ;; -*) ;; *) break ;; esac
+done
+if (( n_opt )); then exec "${remote[@]}" </dev/null; fi
+if [[ -t 0 ]]; then exec "${remote[@]}"; fi
+"${remote[@]}"; st=$?
+if IFS= read -r -t 0 _; then cat >/dev/null; fi
+exit "$st"
 EOF
 
     _write_stub "$bin/scp" <<'EOF'
@@ -3438,6 +3466,15 @@ test_psql_prd_relay_two_sites() {
         fail "the identity check must precede the relay (ssh.log lines ${id_at:-?} and ${relay_at:-?})"
     fi
     assert_contains "$log" 'export\ FORCE=1' "the relayed export carries FORCE=1"
+    # The identity check's ssh carries -n — it is site_ssh, whose argv is
+    # the whole request: standard input is the session's to carry. Without
+    # it the check read the feed itself and the relay started on EOF (a
+    # fed script ran nothing and exited 0, evo-x2 to prod-2, 2026-12-21).
+    # The relay's ssh carries none: a feed must cross.
+    assert_contains "$(sed -n "${id_at}p" "$STUB/ssh.log")" 'ssh -n\ -o\ BatchMode=yes' \
+        "the identity check's ssh never reads standard input"
+    assert_not_contains "$(sed -n "${relay_at}p" "$STUB/ssh.log")" 'ssh -n\ ' \
+        "the relay's ssh carries the session's standard input: no -n"
     assert_not_contains "$log" "DEPLOY_HOST=" "the invoking host's DEPLOY_HOST stays home"
     assert_not_contains "$log" "STAGING_HOST=" "and so does its STAGING_HOST"
     assert_not_contains "$(sed -n "${relay_at}p" "$STUB/ssh.log")" '-t\ prod-2' \
@@ -3445,11 +3482,28 @@ test_psql_prd_relay_two_sites() {
     assert_contains "$(cat "$STUB/kubectl.log")" "kubectl exec -i -n dataui-backlog deploy/dataui-backlog-postgres" \
         "the exec is the site's own, on dataui-backlog"
     assert_not_contains "$(cat "$STUB/kubectl.log")" "dataui-todos" "and none on a local namespace"
-    # A feed lands in the pod through the relay.
+    # A feed lands in the pod through the relay. The ssh stub carries
+    # standard input as the real client does — an ssh without -n throws
+    # away what stands unread when its remote exits — so this is what
+    # refuses an identity check that reads the feed: the relay then finds
+    # EOF, the session runs nothing, and the verb exits 0.
     touch "$STUB/kubectl-records-stdin"; rm -f "$STUB/kubectl.stdin"
     FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:backlog <<< 'select 1' >/dev/null 2>&1; st=$?
     (( st == 0 )) || fail "a feed through the relay connects (exit ${st})"
     assert_eq "$(cat "$STUB/kubectl.stdin")" "select 1" "the feed reaches the pod through the relay"
+    local feed="$H/work/relay-feed.sql" i
+    for (( i = 1; i <= 20000; i++ )); do echo "select ${i};"; done > "$feed"
+    FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:backlog < "$feed" >/dev/null 2>&1; st=$?
+    (( st == 0 )) || fail "a long feed through the relay connects (exit ${st})"
+    cmp -s "$STUB/kubectl.stdin" "$feed" || fail "a feed past a pipe's size must reach the pod whole: $(wc -c < "$STUB/kubectl.stdin" 2>/dev/null) bytes of $(wc -c < "$feed")"
+    # A fed script that errors is the site's status, under the option the
+    # docs tell scripts and agents to pass — the shape that used to come
+    # back 0 with nothing run.
+    echo 3 > "$STUB/kubectl-exec-exit"
+    FORCE=1 NO_TTY=1 run_cli psql prod-2:prd:backlog -v ON_ERROR_STOP=1 <<< 'select 1/0' >/dev/null 2>&1; st=$?
+    assert_eq "$st" "3" "a fed script's error comes back as the site's psql status"
+    assert_eq "$(cat "$STUB/kubectl.stdin")" "select 1/0" "and the feed reached the session that failed"
+    rm "$STUB/kubectl-exec-exit"
     rm "$STUB/kubectl-records-stdin"
     # The site's status comes back, with one line after its own answer.
     echo 3 > "$STUB/kubectl-exec-exit"
@@ -3470,13 +3524,16 @@ test_psql_prd_relay_two_sites() {
     # in the export (the operator did not type it); a wrong reply, not
     # at all; FORCE=1 typed on a terminal makes the relay's ssh carry -t
     require_pty || return 0
-    : > "$STUB/ssh.log"
+    : > "$STUB/ssh.log"; rm -f "$STUB/kubectl.stdin"; touch "$STUB/kubectl-records-stdin"
     pty_run "prod-2:prd:backlog" "select 1" "$cli" psql prod-2:prd:backlog -c 'select 1'; st=$?
     (( st == 0 )) || fail "with the right reply typed, the relay runs (exit ${st}): ${PTY_OUTPUT:0:300}"
     assert_contains "$PTY_OUTPUT" "Type the target ('prod-2:prd:backlog') to confirm: " "the question is asked here"
     assert_eq "$(wc -l < "$STUB/ssh.log")" "2" "one identity check and exactly one relay"
     assert_contains "$(cat "$STUB/ssh.log")" 'psql\ prod-2:prd:backlog\ -c\ select'
     assert_contains "$(sed -n '2p' "$STUB/ssh.log")" 'export\ FORCE=1' "the operator answered here: the relay sends FORCE=1"
+    assert_eq "$(cat "$STUB/kubectl.stdin" 2>/dev/null)" "select 1" \
+        "and the feed on standard input crossed with it: the identity check read none of it"
+    rm -f "$STUB/kubectl-records-stdin"
     : > "$STUB/ssh.log"
     pty_run "nope" "select 1" "$cli" psql prod-2:prd:backlog -c 'select 1'; st=$?
     (( st != 0 )) || fail "a wrong reply must abort before the relay"
@@ -3632,6 +3689,14 @@ test_snapshot_site_list_and_save_relay() {
     fi
     assert_not_contains "$log" "DEPLOY_HOST=" "the invoking host's DEPLOY_HOST stays home"
     assert_not_contains "$log" "STAGING_HOST=" "and so does its STAGING_HOST"
+    # Every ssh here is site_ssh's, and none of them reads standard input:
+    # the argv is the whole request. (The psql relay is the one cross-site
+    # call that carries a feed, on its own ssh.) A feed on this side's
+    # standard input is whole after the verb.
+    assert_eq "$(grep -c '^ssh -n\\ -o\\ BatchMode=yes' "$STUB/ssh.log")" "$(wc -l < "$STUB/ssh.log")" \
+        "every site protocol ssh carries -n"
+    out=$({ run_cli snapshot list prod-2: >/dev/null 2>&1 && cat; } <<< 'still here')
+    assert_eq "$out" "still here" "a site verb leaves the invoking side's standard input whole"
 }
 
 test_snapshot_site_copy_pull() {
@@ -7710,6 +7775,43 @@ test_harness_counts_dying_body_as_failed() {
         "skip_test followed by death fails instead of skipping"
 }
 
+test_harness_ssh_stub_carries_stdin() {
+    # The ssh stub carries standard input as the real client does. It
+    # used to hand every remote this side's standard input and read none
+    # of it itself, so the psql relay test passed while the real ssh of
+    # the identity check before its relay ate the feed
+    # (`psql <site>:prd:<name> < fix.sql` ran nothing and exited 0).
+    # Without -n the remote reads standard input and what stands unread
+    # at its exit is thrown away; with -n the remote reads /dev/null and
+    # this side's standard input is never touched.
+    local ssh="$H/bin/ssh" out st
+    assert_file "$ssh"
+    # No -n: a remote that reads nothing still costs this side its feed.
+    out=$(printf 'select 1\n' | { "$ssh" -o BatchMode=yes prod-2 true; cat; } 2>/dev/null)
+    assert_eq "$out" "" "without -n the feed is gone once the remote exits"
+    # A remote that reads gets it whole, and its status is the stub's.
+    out=$(printf 'select 1\n' | "$ssh" -o BatchMode=yes prod-2 'cat; exit 3' 2>/dev/null); st=$?
+    assert_eq "$out" "select 1" "a remote that reads standard input gets the feed"
+    assert_eq "$st" "3" "and its status is the stub's"
+    # -n: the feed stays where it was.
+    out=$(printf 'select 1\n' | { "$ssh" -n -o BatchMode=yes prod-2 true; cat; } 2>/dev/null)
+    assert_eq "$out" "select 1" "with -n standard input is left whole"
+    out=$(printf 'select 1\n' | "$ssh" -n -o BatchMode=yes prod-2 'cat; exit 3' 2>/dev/null); st=$?
+    assert_eq "$out" "" "with -n the remote reads /dev/null instead"
+    assert_eq "$st" "3" "and its status is still the stub's"
+    # A standard input with nothing to read does not hold the stub open
+    # once the remote has exited: the stub returns at once with the
+    # remote's status. The writer (sleep 30) outlives the timeout (2s) on
+    # purpose: a stub that waits for the writer to close — a drain with
+    # no read -t 0 before it — is killed by timeout, status 124 and no
+    # output. A writer that ends first (sleep 5 under timeout 20) let
+    # that stub pass as well.
+    out=$(timeout 2 bash -c '{ sleep 30 & } | { "$0" -o BatchMode=yes prod-2 "exit 7"; echo " rc=$?"; }' "$ssh" 2>/dev/null); st=$?
+    assert_eq "$st" "0" \
+        "the stub does not wait for a silent standard input's writer to close"
+    assert_eq "$out" " rc=7" "and returns with the remote's status"
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -8205,6 +8307,7 @@ main() {
     t ci_quicklisp_pin_mirrors_dockerfile
     t host_nvme_by_id_keeps_the_vol_prefix
     t harness_counts_dying_body_as_failed
+    t harness_ssh_stub_carries_stdin
 
     t swank_production_only_refusal
     t swank_one_hop_start_happy_path

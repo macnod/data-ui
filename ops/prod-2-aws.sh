@@ -176,6 +176,13 @@ JSON
 }
 
 write_role_policy() {
+    # SiteObjects carries s3:GetObjectTagging for the backup timers'
+    # daily promotion. 'aws s3 cp' between two S3 paths copies in parts
+    # from 8 MiB and there reads the source's tags first: without this
+    # action every triple holding an object that size failed to
+    # promote. The scripts now call CopyObject directly; the grant
+    # stays so a plain 'aws s3 cp' works too.
+    #
     # WildcardDns01Only carries one _acme-challenge.<name> TXT name per
     # lineage ops/prod-2-host.sh issues (TLS_LINEAGES); a lineage
     # missing here renews nowhere. The heredoc below is JSON, so this
@@ -195,7 +202,7 @@ write_role_policy() {
                 "ecr:PutImage", "ecr:DescribeImages"],
      "Resource": "arn:aws:ecr:us-east-1:$ACCOUNT_ID:repository/data-ui/*"},
     {"Sid": "SiteObjects", "Effect": "Allow",
-     "Action": ["s3:PutObject", "s3:GetObject",
+     "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectTagging",
                 "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
      "Resource": "arn:aws:s3:::$BUCKET/prod-2/*"},
     {"Sid": "ReadSourceSiteForMoves", "Effect": "Allow",

@@ -315,7 +315,15 @@ promote_verified() { # $1 = source key, $2 = dest key (S3-to-S3 copy)
     local src=$1 dst=$2 src_size dst_size
     src_size=$(s3_head_size "$src")
     [[ -n $src_size ]] || die "cannot promote: $src missing"
-    aws s3 cp "$(s3_uri "$src")" "$(s3_uri "$dst")" \
+    # The CopyObject API itself, never 'aws s3 cp': the high-level
+    # command copies in parts from its built-in 8 MiB (it does not
+    # read AWS_S3_MULTIPART_THRESHOLD) and on that path first calls
+    # GetObjectTagging on the source, which the backup identities are
+    # not granted -- so any triple holding an object of 8 MiB or more
+    # failed to promote. One request, no cliff, no extra call.
+    aws s3api copy-object --bucket "$AWS_BUCKET" --key "$dst" \
+        --copy-source "$AWS_BUCKET/$src" \
+        --query CopyObjectResult.ETag --output text \
         || die "server-side copy of $src -> $dst failed"
     dst_size=$(s3_head_size "$dst")
     [[ -n $dst_size && $dst_size == "$src_size" ]] \

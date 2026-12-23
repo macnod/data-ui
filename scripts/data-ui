@@ -2317,7 +2317,9 @@ function psql_target {
                 # cannot land a session on the wrong site — as it
                 # matters for a copy, since during a move an app can
                 # stand on both sites. The namespace is the far side's
-                # to resolve.
+                # to resolve. That check's ssh carries -n (site_ssh):
+                # the SQL on standard input stays whole for the relay
+                # below.
                 snapshot_site_check "$PSQL_SITE"
                 what="Opening a read/write psql session on ${PSQL_TARGET} — site ${PSQL_SITE}, relayed over ssh; namespace dataui-${PSQL_NAME}, deployment dataui-${PSQL_NAME}-postgres."
             else
@@ -6433,14 +6435,23 @@ function site_ssh {
     # ssh never prompts (BatchMode; a first-ever connection learns the
     # host key, a changed key still refuses — swank_resolve_site's
     # options). No -t: these verbs have no sudo and no confirmation,
-    # and the helper answers must keep stdout and stderr apart. Returns
-    # ssh's status; stdout and stderr are the caller's.
+    # and the helper answers must keep stdout and stderr apart. And -n:
+    # the argv is the whole request, so this ssh never reads standard
+    # input — what the invoking script has there stays where it is. An
+    # ssh without -n reads its standard input whether or not the
+    # remote command does, and the lack was not visible from this
+    # function: psql_target runs snapshot_site_check before
+    # psql_site_relay, so `psql <site>:prd:<name> < fix.sql` reached
+    # the site as EOF, ran nothing and exited 0 (2026-12-21, evo-x2 to
+    # prod-2). A call that carries standard input runs its own ssh, as
+    # psql_site_relay does. Returns ssh's status; stdout and stderr are
+    # the caller's.
     local site="$1"
     shift
     local env_str script
     env_str=$(remote_forward_env_string DEPLOY_HOST STAGING_HOST)
     script="${env_str:+export ${env_str}; }$(remote_launcher_script "$@")"
-    checkout_run_without_locks ssh -o BatchMode=yes -o ConnectTimeout=10 \
+    checkout_run_without_locks ssh -n -o BatchMode=yes -o ConnectTimeout=10 \
         -o StrictHostKeyChecking=accept-new "$site" "bash -c $(printf '%q' "$script")"
 }
 
@@ -6460,9 +6471,11 @@ function psql_site_relay {
     # there, so this grants nothing new. The rest of the environment
     # crosses exactly as site_ssh forwards it: an allowlisted variable
     # the operator set, never secrets, and neither host pin (the site's
-    # own values must win there). ssh options as site_ssh's, so it never
-    # prompts. Returns ssh's status, which is the site's psql's; stdout
-    # and stderr are the caller's.
+    # own values must win there). ssh options as site_ssh's but -n —
+    # standard input is the session's here, and the identity check
+    # before this call (snapshot_site_check, on site_ssh) leaves it
+    # whole — so it never prompts. Returns ssh's status, which is the
+    # site's psql's; stdout and stderr are the caller's.
     local site="$1"
     shift
     local -a tty=()
