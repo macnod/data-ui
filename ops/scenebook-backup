@@ -1,15 +1,23 @@
 #!/bin/bash
 #
-# scenebook-backup -- half-hourly production backups of Mel's SceneBook
+# scenebook-backup -- weekly production backups of Mel's SceneBook
 # (prd:scenebook) into S3 (bucket data-ui-backups-232168665831,
-# prefix evo-x2/scenebook/), tiered by lifecycle rules.
+# prefix evo-x2/scenebook/), kept 30 days by lifecycle rules.
+#
+# Schedule (changed 2026-12-23): ONE full backup a week, Sundays at
+# 03:20, kept 30 days -- four or five backups. Until then it was
+# half-hourly database snapshots plus a nightly full triple. The
+# change was Donnie's call, on the evidence that the instance's own
+# data is idle: nothing of the customer's had changed in 27 days and
+# the photos in over a month. If SceneBook goes into daily use, a
+# week is a long way to fall: revisit the schedule then.
 #
 # Public verbs:
-#   start    install + enable the systemd user timers (base + daily);
-#            the first base backup fires immediately
-#   stop     disable both timers and remove the five unit files,
+#   start    install + enable the weekly systemd user timer; the
+#            first full backup fires immediately
+#   stop     disable the timer and remove the three unit files,
 #            waiting for any in-flight run first
-#   status   timer states, last-run results, newest object per tier,
+#   status   timer state, last-run result, newest object per tier,
 #            and the model file's sync date
 #   restore  [name] [tier]
 #            copy an S3 backup into the snapshot pool, where
@@ -18,31 +26,41 @@
 #            only), or --tier <t>)
 #   location print the S3 backup prefix
 #   run      [daily]
-#            one backup cycle (the timer's body; safe to run by hand)
+#            one backup cycle now: with 'daily', the weekly timer's
+#            full cycle; without it, a database-only pair (by hand)
 #
 # Internal verb:
 #   fail-ping   OnFailure hook -- Mattermost ping naming the failed
 #               unit, with the journal tail
 #
-# One base cycle (every 30 min, the RPO tier): save the full snapshot
-# triple prd-scenebook-<YYYYMMDD-HHMM> (.dump/.files.tar.gz/.meta)
+# One full cycle (the weekly timer's body, `run daily`): a fresh
+# FULL save each time -- the rpo tier has no tar, so there is nothing
+# to promote -- prd-scenebook-daily-<YYYYMMDD-HHMM>
+# (.dump/.files.tar.gz/.meta)
 # from prd:scenebook via the production clone's scripts/data-ui
-# (downtime-free), verify all three files, then upload ONLY .dump and
-# .meta (the RPO tier: no photos tar -- the daily-only tar kills the
-# tar-multiplication problem) to
-# s3://<bucket>/<site>/scenebook/rpo/, head-verify each object's
-# size, then rm all three pool files and prune the pool. Retention is
-# S3 lifecycle's job, never a script's: the rpo tier expires after
-# 1 day, the daily tier after 30 days.
+# (downtime-free), verify all three files, upload -- .meta,
+# .files.tar.gz, then .dump -- into <site>/scenebook/daily/,
+# head-verify each object's size, then rm the pool triple, prune the
+# pool and sync the model file (models/scenebook.lisp, or
+# models/local/ if only that exists in the production checkout --
+# set-model's shadow order) into <site>/scenebook/model/. Snapshots
+# do not carry the model; the model rides the backup so a cold host
+# never dies mid-crisis for lack of it. A missing model file fails
+# the run loudly.
 #
-# One daily cycle (03:20): a fresh FULL save (the rpo tier has no
-# tar, so there is nothing to promote) uploaded -- .meta, .files
-# .tar.gz, then .dump -- into <site>/scenebook/daily/, then sync the
-# model file (models/scenebook.lisp, or models/local/ if only that
-# exists in the production checkout -- set-model's shadow order)
-# into <site>/scenebook/model/. Snapshots do not carry the model; the
-# model rides the backup so a cold host never dies mid-crisis for
-# lack of it. A missing model file fails the run loudly.
+# The names keep "daily" -- the tier directory, the unit pair, the
+# snapshot prefix and the lifecycle rule (30 days) -- though the run
+# is weekly now: only the schedule changed.
+#
+# The base cycle (`run`, no longer scheduled): save
+# prd-scenebook-<YYYYMMDD-HHMM> the same way, then upload ONLY .dump
+# and .meta (the RPO tier: no photos tar -- the tar rides the full
+# cycle alone, which is what keeps it from being multiplied) to
+# <site>/scenebook/rpo/, which expires after 1 day. It is by hand
+# only (`scenebook-backup run` -- no unit runs it), and `recover`
+# still applies a newer rpo pair on top of the newest full triple
+# when one exists. Retention is S3 lifecycle's job, never a
+# script's.
 #
 # Site parameterization: the S3 prefix is
 # ${BACKUP_SITE:-<site marker, else evo-x2>}/scenebook — prod-2's
@@ -111,11 +129,11 @@ print_usage() {
     cat <<EOF
 Usage: $UNIT {start|stop|status|restore|recover|location|run|help}
 
-  start   install and enable the backup timers (30-min base + 03:20
-          daily); the first base backup fires immediately
-  stop    disable both timers and remove the five unit files; any
+  start   install and enable the weekly backup timer (Sundays at
+          03:20); the first full backup fires immediately
+  stop    disable the timer and remove the three unit files; any
           in-flight run is awaited first
-  status  timer states, last-run results, newest object per tier,
+  status  timer state, last-run result, newest object per tier,
           and the model file's sync date
   restore [name] [tier]   (or: restore [name] --tier <t>)
           copy that S3 backup into the snapshot pool, where
@@ -140,7 +158,8 @@ Usage: $UNIT {start|stop|status|restore|recover|location|run|help}
           site's prefix.
   location
           print the S3 backup prefix
-  run     [daily] one backup cycle now (what the timers run)
+  run     [daily] one backup cycle now: the weekly full cycle with
+          'daily', a database-only pair (no longer scheduled) without
   help    show this text
 EOF
 }
@@ -325,7 +344,7 @@ sync_model() { # the model rides the backup (snapshots lack it)
 
 # ----------------------------------------------------------------- run
 
-cmd_run() { # $1 = "" (base, 30-min rpo) or "daily"
+cmd_run() { # $1 = "" (base: database-only pair, by hand only) or "daily"
     local mode=${1:-}
     case $mode in
         "")    run_base ;;
@@ -418,34 +437,15 @@ cmd_run_daily() { # daily tier: fresh full save + model sync
 cmd_start() {
     mkdir -p "$UNIT_DIR" || die "cannot create $UNIT_DIR"
     local was_active=0
-    systemctl --user is-active --quiet "$UNIT.timer" 2>/dev/null \
+    systemctl --user is-active --quiet "$UNIT-daily.timer" 2>/dev/null \
         && was_active=1
 
-    cat > "$UNIT_DIR/$UNIT.service" <<UNITEOF
-[Unit]
-Description=SceneBook production backup - prd:scenebook snapshot
-OnFailure=$UNIT-fail.service
-
-[Service]
-Type=oneshot
-ExecStart=$SELF run
-UNITEOF
-
-    cat > "$UNIT_DIR/$UNIT.timer" <<UNITEOF
-[Unit]
-Description=SceneBook production backup - every 30 minutes
-
-[Timer]
-OnCalendar=*:0/30
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-UNITEOF
-
+    # "daily" stays in the unit names, as it does in the tier, the
+    # snapshot prefix and the lifecycle rule: only the schedule is
+    # weekly.
     cat > "$UNIT_DIR/$UNIT-daily.service" <<UNITEOF
 [Unit]
-Description=SceneBook production backup - daily full save + model sync
+Description=SceneBook production backup - weekly full save + model sync
 OnFailure=$UNIT-fail.service
 
 [Service]
@@ -455,10 +455,10 @@ UNITEOF
 
     cat > "$UNIT_DIR/$UNIT-daily.timer" <<UNITEOF
 [Unit]
-Description=SceneBook production backup - daily at 03:20
+Description=SceneBook production backup - weekly, Sundays at 03:20
 
 [Timer]
-OnCalendar=*-*-* 03:20:00
+OnCalendar=Sun *-*-* 03:20:00
 Persistent=true
 
 [Install]
@@ -474,16 +474,17 @@ Type=oneshot
 ExecStart=$SELF fail-ping
 UNITEOF
 
-    # Write all five unit files unconditionally (a later start can
-    # heal a missing daily pair); enabling stays idempotent.
+    # Write all three unit files unconditionally (a later start can
+    # heal a missing file); enabling stays idempotent.
     systemctl --user daemon-reload || die "systemctl daemon-reload failed"
-    systemctl --user enable --now "$UNIT.timer" "$UNIT-daily.timer" \
-        || die "enabling the timers failed"
+    retire_half_hourly_timer
+    systemctl --user enable --now "$UNIT-daily.timer" \
+        || die "enabling the timer failed"
     if (( ! was_active )); then
-        systemctl --user start --no-block "$UNIT.service" \
+        systemctl --user start --no-block "$UNIT-daily.service" \
             || die "starting the first backup failed"
     fi
-    echo "Backup started: every 30 minutes at :00/:30 (S3) + daily at 03:20."
+    echo "Backup started: weekly, Sundays at 03:20 (full triple incl. photos)."
     echo "  Persistent: missed runs catch up after a reboot."
     if (( was_active )); then
         echo "  Already running -- unit files rewritten, no extra first run."
@@ -507,6 +508,24 @@ wait_service_quiet() { # $1 = unit; wait for an in-flight run
     done
 }
 
+retire_half_hourly_timer() { # the 30-minute pair of the schedule before 2026-12-23
+    # A host whose units were written by an older `start` still runs
+    # scenebook-backup.timer; nothing schedules it now, so start
+    # stops and removes it here (stop clears it on its own). A no-op
+    # once the pair is gone -- nothing to disable, wait for or
+    # remove.
+    if [[ ! -e $UNIT_DIR/$UNIT.timer && ! -e $UNIT_DIR/$UNIT.service ]] \
+       && ! systemctl --user is-active --quiet "$UNIT.timer" 2>/dev/null; then
+        return 0
+    fi
+    systemctl --user disable --now "$UNIT.timer" 2>/dev/null || true
+    wait_service_quiet "$UNIT.service"
+    rm -f "$UNIT_DIR/$UNIT.timer" "$UNIT_DIR/$UNIT.service"
+    systemctl --user daemon-reload
+    systemctl --user reset-failed "$UNIT.service" 2>/dev/null || true
+    echo "  Retired the half-hourly timer of the old schedule ($UNIT.timer)."
+}
+
 cmd_stop() {
     if ! systemctl --user is-active --quiet "$UNIT.timer" 2>/dev/null \
        && ! systemctl --user is-active --quiet "$UNIT-daily.timer" 2>/dev/null \
@@ -525,7 +544,7 @@ cmd_stop() {
     systemctl --user daemon-reload
     systemctl --user reset-failed "$UNIT.service" "$UNIT-daily.service" \
         "$UNIT-fail.service" 2>/dev/null || true
-    echo "Backup stopped: both timers disabled, five units removed."
+    echo "Backup stopped: timer disabled, unit files removed."
     echo "S3 backups are kept (lifecycle owns their retention)."
     echo "Final snapshot is manual, e.g.:"
     echo "  $PROD_SCRIPT snapshot save prd-scenebook-final $APP_PROFILE"
@@ -568,7 +587,7 @@ show_tier() { # $1 = tier dir prefix, $2 = label
     bytes=$(jq '[.Contents[]?.Size] | add // 0' <<<"$json" 2>/dev/null)
     newest_key=$(jq -r '[.Contents[]?.Key] | max // empty' <<<"$json" 2>/dev/null)
     if [[ -z $newest_key ]]; then
-        echo "  $label: no objects yet under $(s3_uri "$tier")/"
+        echo "  $label no objects under $(s3_uri "$tier")/"
         return 0
     fi
     # anchor "newest" on the triple's .dump (the .meta of the same
@@ -591,23 +610,25 @@ cmd_status() {
     aws_env
     local next
 
-    if systemctl --user is-active --quiet "$UNIT.timer" 2>/dev/null; then
-        echo "scenebook backup: RUNNING (base timer active; every 30 min)"
-    elif [[ -f $UNIT_DIR/$UNIT.timer ]]; then
-        echo "scenebook backup: INSTALLED but base timer inactive"
+    if systemctl --user is-active --quiet "$UNIT-daily.timer" 2>/dev/null; then
+        echo "scenebook backup: RUNNING (weekly timer active; Sundays at 03:20)"
+    elif [[ -f $UNIT_DIR/$UNIT-daily.timer ]]; then
+        echo "scenebook backup: INSTALLED but timer inactive"
     else
-        echo "scenebook backup: STOPPED (no base timer installed)"
+        echo "scenebook backup: STOPPED (no timer installed)"
     fi
-    for next in "$UNIT.timer" "$UNIT-daily.timer"; do
-        if systemctl --user is-active --quiet "$next" 2>/dev/null; then
-            printf '  %-22s next: %s\n' "$next" \
-                   "$(systemctl --user show "$next" \
-                          -p NextElapseUSecRealtime --value)"
-        fi
-    done
+    next="$UNIT-daily.timer"
+    if systemctl --user is-active --quiet "$next" 2>/dev/null; then
+        printf '  %-22s next: %s\n' "$next" \
+               "$(systemctl --user show "$next" \
+                      -p NextElapseUSecRealtime --value)"
+    fi
+    # Only units written by an older start still carry it; start retires it.
+    if systemctl --user is-active --quiet "$UNIT.timer" 2>/dev/null; then
+        echo "  $UNIT.timer, the half-hourly schedule, is still active -- '$SELF start' retires it."
+    fi
 
-    show_service_result "$UNIT.service" "base"
-    show_service_result "$UNIT-daily.service" "daily"
+    show_service_result "$UNIT-daily.service" "weekly"
 
     echo
     echo "S3 tiers under $(s3_uri "$S3_APP_PREFIX"):"
@@ -626,7 +647,7 @@ cmd_status() {
                "$(human_size "$m_size")" \
                "$([[ -n $m_epoch ]] && human_age "$m_epoch" || echo "$m_iso")"
     else
-        echo "  model:  not synced yet (runs at 03:20 with the daily)"
+        echo "  model:  not synced yet (it rides the weekly run)"
     fi
     return 0
 }
