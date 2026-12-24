@@ -18,9 +18,6 @@
 #                                  the ~/.ssh/config alias
 #   snapshots-policy               A8: DLM hourly snapshots of the
 #                                  tagged data volume (retain 48)
-#   lifecycle                      A9: clone the evo-x2/ S3 lifecycle
-#                                  rules onto prod-2/ prefixes (merge,
-#                                  never replace)
 #   budget                         A10: $200 tag-filtered budget,
 #                                  email at 150/200 (BUDGET_EMAIL)
 #   replace [--adopt-data|--from-snapshot|--fresh-data] [--az AZ]
@@ -743,7 +740,11 @@ cmd_publish_eip() {
 }
 
 # ---------------------------------------------------------------------------
-# snapshots-policy / lifecycle / budget — A8..A10
+# snapshots-policy / budget — A8, A10
+#
+# There is no A9: the first build's one-time S3 lifecycle merge (the
+# evo-x2/ rules cloned onto prod-2/) ran once and is gone. The rules
+# live in the bucket, not on the host — a new app's are added by hand.
 # ---------------------------------------------------------------------------
 
 cmd_snapshots_policy() {
@@ -765,33 +766,6 @@ JSON
         --policy-details "file://$WORK/dlm.json" --tags Project="$PROJECT" \
         || die "create-lifecycle-policy failed."
     echo "hourly snapshots armed (follows Name=data-ui-prod-2-data; a retired volume must be retagged)."
-}
-
-cmd_lifecycle() {
-    aws s3api get-bucket-lifecycle-configuration --bucket "$BUCKET" \
-        > "$WORK/lifecycle-current.json" || die "cannot read the bucket lifecycle."
-    if jq -e '[.Rules[].ID | select(startswith("prod-2-"))] | length == 0' \
-        "$WORK/lifecycle-current.json" >/dev/null; then
-        echo "no prod-2 rules yet"
-    else
-        die "prod-2 lifecycle rules already merged; refusing to merge twice."
-    fi
-    # $c * {Rules: ...} keeps sibling keys (e.g. TransitionDefault-
-    # MinimumObjectSize); a bare {Rules: ...} rebuild drops them.
-    jq '. as $c | $c * {Rules: ($c.Rules
-        + [$c.Rules[] | select((.Filter.Prefix // "") | startswith("evo-x2/"))
-           | .ID = "prod-2-" + .ID
-           | .Filter.Prefix |= sub("^evo-x2/"; "prod-2/")]
-        + [{ID: "prod-2-site-noncurrent", Status: "Enabled",
-            Filter: {Prefix: "prod-2/site/"},
-            NoncurrentVersionExpiration: {NoncurrentDays: 90}}])}' \
-        "$WORK/lifecycle-current.json" > "$WORK/lifecycle-merged.json"
-    diff <(jq -S . "$WORK/lifecycle-current.json") \
-         <(jq -S . "$WORK/lifecycle-merged.json") || true   # review, then:
-    aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET" \
-        --lifecycle-configuration "file://$WORK/lifecycle-merged.json" \
-        || die "put-bucket-lifecycle-configuration failed."
-    echo "prod-2/ lifecycle rules merged (every evo-x2/ rule cloned onto prod-2/)."
 }
 
 cmd_budget() {
@@ -1056,9 +1030,9 @@ cmd_site_policy() {
         || die "no role ${NAME}; run foundation first."
     clone_repo
     write_role_policy
-    # Review, then put (cmd_lifecycle's idiom): the live 'site'
-    # may carry a hand edit; the diff shows what the re-apply
-    # changes before it changes it.
+    # Review, then put: the live 'site' policy may carry a hand
+    # edit; the diff shows what the re-apply changes before it
+    # changes it.
     if aws iam get-role-policy --role-name "$NAME" --policy-name site \
             > "$WORK/site-current.json" 2>/dev/null; then
         diff <(jq -S '.PolicyDocument' "$WORK/site-current.json") \
@@ -1084,7 +1058,6 @@ case "${1:-}" in
     launch)           shift; cmd_launch "$@" ;;
     publish-eip)      cmd_publish_eip ;;
     snapshots-policy) cmd_snapshots_policy ;;
-    lifecycle)        cmd_lifecycle ;;
     budget)           cmd_budget ;;
     replace)          shift; cmd_replace "$@" ;;
     ssh-allow)        cmd_ssh_allow ;;
@@ -1092,7 +1065,7 @@ case "${1:-}" in
     site-policy)      cmd_site_policy ;;
     retire)           shift; cmd_retire "${1:-}" ;;
     *)
-        sed -n '2,45p' "$0" >&2
+        sed -n '2,42p' "$0" >&2
         exit 1
         ;;
 esac

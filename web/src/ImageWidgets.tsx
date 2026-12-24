@@ -8,16 +8,22 @@
 // ThumbnailGrid), the live upload preview (LocalFileThumb), and
 // their helpers, all as they were. Two additions: FileThumb's
 // `fit` prop and MarkdownImageBlock, both for the Markdown image
-// blocks.
+// blocks — and, by item "Markdown fenced video", a third:
+// MarkdownVideoBlock, the player a `video` block draws.
 import { useEffect, useRef, useState } from 'react'
 import { defaultUrlTransform } from 'react-markdown'
 import { getAccessToken } from './api'
 import { captionFor } from './imageCaptions'
 import type { ImageCaption } from './imageCaptions'
-import { isBrowserImage, fileBadge, firstImageIndex } from './fileKind'
-import { IMAGE_BLOCK_DEFAULT_WIDTH, parseImageBlockLine }
-  from './markdownImageBlock'
-import type { ImageBlock, ImageBlockPicture } from './markdownImageBlock'
+import {
+  isBrowserImage, isBrowserVideo, fileBadge, firstImageIndex
+} from './fileKind'
+import {
+  IMAGE_BLOCK_DEFAULT_WIDTH, parseImageBlockLine, videoCaptionRow
+} from './markdownImageBlock'
+import type {
+  ImageBlockPicture, PictureBlock, VideoBlock
+} from './markdownImageBlock'
 
 export function ImagePreview({
   type, path, captions, showLabel = true
@@ -556,7 +562,7 @@ export function ThumbnailGrid({
 // like the widgets, not like an inline image, so a signed-in
 // reader sees any image they may read, a private one included.
 // The keys are indices: a list may repeat a path.
-export function MarkdownImageBlock({ block }: { block: ImageBlock }) {
+export function MarkdownImageBlock({ block }: { block: PictureBlock }) {
   const width = block.width ?? IMAGE_BLOCK_DEFAULT_WIDTH[block.kind]
   const pictures = block.pictures
   const type = pictures[0].type
@@ -613,5 +619,108 @@ export function MarkdownImageBlock({ block }: { block: ImageBlock }) {
         />
       )}
     </>
+  )
+}
+
+// One video block of a Markdown body (item "Markdown fenced video"):
+// the one entry a recognised `video` fence names (markdownImageBlock.ts)
+// as <figure className="md-video"> holding a native <video controls> —
+// the caption under it, and a link in the caption row, never around
+// the player: an anchor around <video controls> would make every
+// click on a playback control a navigation. So there is no lightbox
+// and no button wrapper either — a <button> may not hold interactive
+// content such as <video controls>. A width from the fence is the
+// figure's and the player's width, an upper bound (max-width 100%,
+// height auto: the player keeps the film's proportions and shrinks to
+// the column); with none the player takes its own width up to the
+// column — the picture blocks' defaults are thumbnail sizes and do not
+// apply. The aria-label is the caption, else the file name.
+//
+// The caption row is videoCaptionRow's: the caption as plain text, or
+// — with a link the public pages' URL policy keeps — an anchor that
+// opens in a new tab, the app's rule for every Markdown link wherever
+// the href points. One rule decides the link on both surfaces; the
+// app's other Markdown links keep react-markdown's.
+//
+// The bytes come through /api/file (fileUrl), as every block's do, so
+// they serve by the signed-in reader's permission. The URL embeds the
+// access token and fileUrl rebuilds it on every render, as the
+// widgets' do; but a <video> whose src attribute changes runs the
+// HTML media load algorithm, which stops playback and returns to the
+// start. So the player's src is held in state from its first render:
+// a token rotation leaves a playing player alone. The retry the
+// widgets get on a rotation is kept for a player that has nothing to
+// lose — onError swaps the render-time URL in when it differs from
+// the held one, and otherwise gives up (the tile); a later re-render
+// that finds it given up and the URL rebuilt swaps that in and tries
+// again.
+//
+// The fallback — a file whose extension a browser does not play, a
+// picture named by a `video` fence included, or a player that failed
+// — is the tile itself with the file's name, the two elements of
+// FileThumb's tile branch, at the size FileThumb's `fit` gives a
+// tile. Not FileThumb: it draws an <img> for a file the browser
+// draws by its extension, so a .png would be a small picture here
+// where the public pages draw the file card.
+export function MarkdownVideoBlock({ block }: { block: VideoBlock }) {
+  const picture = block.pictures[0]
+  const width = block.width
+  const built = fileUrl(picture.type, picture.path)
+  const [src, setSrc] = useState(built)
+  const [failed, setFailed] = useState(false)
+  // Given up, and the token has rotated since: retry with the URL
+  // built this render.
+  if (failed && src !== built) {
+    setSrc(built)
+    setFailed(false)
+  }
+  const { text: label, href } = videoCaptionRow(picture)
+  const captionRow = href
+    ? (
+      <figcaption>
+        <a href={href} target="_blank" rel="noopener noreferrer">
+          {label}
+        </a>
+      </figcaption>
+    )
+    : picture.caption !== null
+      ? <figcaption>{picture.caption}</figcaption>
+      : null
+  const figureStyle = width != null ? { width } : undefined
+
+  if (!isBrowserVideo(picture.path) || failed) {
+    return (
+      <figure className="md-video" style={figureStyle}>
+        {/* The name follows as text, so the tile is decorative. */}
+        <FileTile path={picture.path} size={Math.min(width ?? 80, 80)} />
+        <span style={{ overflowWrap: 'anywhere' }}>
+          {picture.name}
+        </span>
+        {captionRow}
+      </figure>
+    )
+  }
+  return (
+    <figure className="md-video" style={figureStyle}>
+      <video
+        src={src}
+        controls
+        preload="metadata"
+        playsInline
+        width={width ?? undefined}
+        aria-label={label}
+        onError={() => {
+          if (built !== src) setSrc(built)
+          else setFailed(true)
+        }}
+        style={{
+          width: width != null ? `${width}px` : undefined,
+          maxWidth: '100%',
+          height: 'auto',
+          display: 'block'
+        }}
+      />
+      {captionRow}
+    </figure>
   )
 }

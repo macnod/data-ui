@@ -540,6 +540,7 @@ main{max-width:44rem;margin:1.5rem auto;padding:0 1rem}
 a{color:#06c}
 img{max-width:100%;height:auto}
 img.md-icon{width:1.5em;height:1.5em;object-fit:contain;vertical-align:middle}
+video{display:block;max-width:100%;height:auto}
 figure{margin:1rem 0}
 figcaption{color:#888;font-size:.9rem}
 figure.file{border:1px solid #eee;border-radius:6px;padding:.5rem .75rem}
@@ -587,9 +588,9 @@ parity, no dark theme in v1.")
   ":private: SOURCE parsed with the tables and code-blocks extensions
 enabled for parsing only (3bmd's own HTML printer is never called —
 it interpolates URLs unescaped), and each top-level fenced code block
-that names an image block replaced by an :IMAGE-BLOCK node
-(md-lift-image-blocks): this is the one parse every walker starts
-from, so none can forget the lift."
+that names an image block — an `image`, `image-list` or `video` fence —
+replaced by an :IMAGE-BLOCK node (md-lift-image-blocks): this is the
+one parse every walker starts from, so none can forget the lift."
   (let ((mdt:*tables* t)
          (mdc:*code-blocks* t))
     (md-lift-image-blocks
@@ -1007,12 +1008,17 @@ string."
 ;;
 ;; BEGIN Markdown image blocks
 ;;
-;; A top-level fenced code block whose info line is `image` or
-;; `image-list` names pictures — one /p/files/<type>/<path> path per
-;; line, an optional quoted caption and an optional link after it —
-;; and draws as figures instead of a code block (item "Image widgets
-;; in markdown"). The spelling is in docs/model-reference.md, under
-;; Markdown image blocks. The app parses it with micromark
+;; A top-level fenced code block whose info line is `image`,
+;; `image-list` or `video` names entries — one /p/files/<type>/<path>
+;; path per line, an optional quoted caption and an optional link after
+;; it — and draws as figures instead of a code block (items "Image
+;; widgets in markdown" and "Markdown fenced video"): `image` and
+;; `video` name one entry, `image-list` several. What a block becomes
+;; is each renderer's decision (md-image-block-html): a picture is the
+;; image figure, an mp4 a `video` fence names is a native player
+;; (render-video-figure), and any other file the file card. The spelling
+;; is in docs/model-reference.md, under Markdown image blocks and
+;; Markdown video blocks. The app parses it with micromark
 ;; (web/src/markdownImageBlock.ts), a more permissive parser than 3bmd
 ;; in places and a stricter one in others, so the grammar is
 ;; deliberately narrow and each function here mirrors its counterpart
@@ -1042,19 +1048,20 @@ No sign, no unit, no second number."
     (parse-integer token)))
 
 (defun md-image-block-kind (word)
-  ":private: :image or :image-list for the keyword, lowercase and
-exact; nil for any other word."
+  ":private: :image, :image-list or :video for the keyword, lowercase
+and exact; nil for any other word."
   (cond
     ((string= word "image") :image)
     ((string= word "image-list") :image-list)
+    ((string= word "video") :video)
     (t nil)))
 
 (defun md-image-block-info (lang params)
-  ":private: (:kind :image | :image-list :width <integer> | nil) for a
-fenced block's info line — LANG is the whole line as 3bmd hands it,
-PARAMS the |… tail it keeps apart — or nil when the line is not
-one. PARAMS must be nil: micromark folds that tail into its meta, and
-the grammar has none. The lang is trimmed and split on whitespace:
+  ":private: (:kind :image | :image-list | :video :width <integer> |
+nil) for a fenced block's info line — LANG is the whole line as 3bmd
+hands it, PARAMS the |… tail it keeps apart — or nil when the line is
+not one. PARAMS must be nil: micromark folds that tail into its meta,
+and the grammar has none. The lang is trimmed and split on whitespace:
 the first word is the keyword, the rest is empty (no width) or one
 width."
   (when (and (stringp lang) (null params))
@@ -1200,18 +1207,19 @@ without regard to case."
 
 (defun md-image-block (lang params content)
   ":private: The image block one fenced code block names — (:kind
-:image | :image-list :width <integer> | nil :entries ((:url :type
-:path :name :kind :caption :link) …)) — or nil when it names none,
-which is an ordinary code block. LANG, PARAMS, and CONTENT are the
-3bmd code-block node's. First the carriage-return test, the app
+:image | :image-list | :video :width <integer> | nil :entries ((:url
+:type :path :name :kind :caption :link) …)) — or nil when it names
+none, which is an ordinary code block. LANG, PARAMS, and CONTENT are
+the 3bmd code-block node's. First the carriage-return test, the app
 gate's rule on what 3bmd hands over: nil when LANG or CONTENT holds a
 carriage return that is not immediately followed by a newline. Then
 the info line. Then the non-blank lines of CONTENT, each through
 md-image-block-line: nil when there is no entry, a malformed line, a
-second entry under :image, or a :type that differs from the first's
-under string-downcase. The carriage-return test and the info test
-come first, so an ordinary code block costs one scan and one
-re:split."
+second entry under :image or :video, or a :type that differs from the
+first's under string-downcase. The block's kind is the grammar's alone
+— what each entry is, a picture, a film, or another file, is decided
+when it is drawn. The carriage-return test and the info test come
+first, so an ordinary code block costs one scan and one re:split."
   (when (and (not (md-lone-carriage-return-p lang))
              (not (md-lone-carriage-return-p content)))
     (let ((info (md-image-block-info lang params)))
@@ -1256,14 +1264,18 @@ they are, so a fence inside a list item or a blockquote stays what
 
 (defun md-image-block-html (block)
   ":private: An :image-block node's block as figures through the
-figure printers: for :image the one figure; for :image-list a
+figure printers: for :image the one figure; for :video the video figure
+of its one entry (render-video-figure — the player, or the file card
+when the route does not serve the file as video); for :image-list a
 <div class=\"gallery\"> row around them, in written order."
-  (let ((figures
-          (apply #'concatenate 'string
-            (mapcar #'render-figure (getf block :entries)))))
-    (if (eq (getf block :kind) :image)
-      figures
-      (format nil "<div class=\"gallery\">~a</div>" figures))))
+  (if (eq (getf block :kind) :video)
+    (render-video-figure (first (getf block :entries)))
+    (let ((figures
+            (apply #'concatenate 'string
+              (mapcar #'render-figure (getf block :entries)))))
+      (if (eq (getf block :kind) :image)
+        figures
+        (format nil "<div class=\"gallery\">~a</div>" figures)))))
 
 (defun md-image-block-plain (block)
   ":private: An :image-block node's block as plain text: its captions
@@ -1278,11 +1290,15 @@ description. The empty string when no picture has a caption."
 (defun md-image-block-preview (block)
   ":private: (:url … :alt …) for the first picture of an :image-block
 node's block that the file route serves as an image, or nil when
-none is: :alt is media-caption-text of the entry."
-  (loop for entry in (getf block :entries)
-    when (eq (getf entry :kind) :image)
-    do (return (list :url (getf entry :url)
-                 :alt (media-caption-text entry)))))
+none is: :alt is media-caption-text of the entry. A :video block is
+never a preview, whatever its one entry is — a picture named by a
+`video` fence included, since the page draws that as the file card,
+not as a picture."
+  (unless (eq (getf block :kind) :video)
+    (loop for entry in (getf block :entries)
+      when (eq (getf entry :kind) :image)
+      do (return (list :url (getf entry :url)
+                   :alt (media-caption-text entry))))))
 
 ;;
 ;; END Markdown image blocks
@@ -2113,6 +2129,24 @@ Only an image-block entry carries :link; a widget's figure has none."
   (let ((link (getf entry :link)))
     (and (stringp link) (public-url-policy link))))
 
+(defun md-video-figcaption (entry)
+  ":private: The caption row of a video figure (item \"Markdown fenced
+video\"). With no kept link it is media-figcaption of media-caption-text.
+With a kept link (md-image-block-href, the walker's one URL policy) it
+is a <figcaption> around html-anchor of the caption, else of the file
+name — target / rel for an absolute http(s) URL. The link sits in the
+caption row and never around the player, where it would make every
+click on a playback control a navigation; a dropped link leaves an
+unlinked caption."
+  (let ((link (md-image-block-href entry))
+        (caption (media-caption-text entry)))
+    (if link
+      (format nil "<figcaption>~a</figcaption>"
+        (html-anchor link
+          (html-escape (or caption (getf entry :name)))
+          :external (external-link-p link)))
+      (media-figcaption caption))))
+
 (defun render-image-figure (entry)
   ":private: An image the route serves: <img> whose alt is the
 caption, else the file name — never the record title, which
@@ -2162,6 +2196,38 @@ image has one, is the <figcaption>."
       (html-escape (string-upcase (or (u:file-extension name) "FILE")))
       name-html
       (media-figcaption caption))))
+
+(defun render-video-figure (entry)
+  ":private: An mp4 the route serves (public-video-p) named by a
+`video` fence: <figure class=\"md-video\"> holding a native <video
+controls> and the caption row (md-video-figcaption) — a player with no
+script, no autoplay, and its link clear of the controls. The bytes come
+from /p/files/ as written, and the route authorizes the row as guest at
+fetch time: the renderer never authorizes, so a private mp4 is a player
+on the page and a 404 at fetch. A width is the figure's width (an
+inline style with max-width:100%) and the width attribute on the
+<video>; with none the player takes its own width up to the column. The
+aria-label is the caption, else the file name — the image figure's alt
+rule. Any other file the fence names — a picture, a .mov, an uppercase
+.MP4 the route refuses — is the file card, whatever width or link its
+line gives: the parsers recognise the grammar, and the renderer decides
+what a source is."
+  (if (public-video-p (getf entry :path))
+    (let* ((caption (media-caption-text entry))
+           (width (getf entry :width))
+           (video
+             (format nil
+               "<video src=\"~a\" controls preload=\"metadata\" playsinline~@[ width=\"~d\"~] aria-label=\"~a\"></video>"
+               (html-attribute (getf entry :url))
+               width
+               (or (html-attribute caption)
+                   (html-escape (getf entry :name))))))
+      (format nil
+        "<figure class=\"md-video\"~@[ style=\"width:~dpx;max-width:100%\"~]>~a~a</figure>"
+        width
+        video
+        (md-video-figcaption entry)))
+    (render-file-card entry)))
 
 (defun render-figure (entry)
   ":private: One <figure> per stored file: the image, or the card."
@@ -3108,8 +3174,9 @@ status and artifact (200 documents and robots max-age 60, files
 max-age 3600, 301s max-age 3600, every error no-store — a cached
 miss must not delay a row or image published a second later),
 nosniff always, and the document CSP (no script-src: the pages carry
-no executable script; the JSON-LD block is inert data). No
-Access-Control-Allow-Origin anywhere."
+no executable script; the JSON-LD block is inert data — and
+media-src 'self': a page's native <video> player loads a same-origin
+mp4 from /p/files/). No Access-Control-Allow-Origin anywhere."
   (let ((cache
           (case status
             (200 (case kind
@@ -3120,7 +3187,7 @@ Access-Control-Allow-Origin anywhere."
         (csp
           (when (and (= status 200)
                   (member kind '(:root :type :record :page)))
-            "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")))
+            "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")))
     (append
       (list (cons "Cache-Control" cache)
         (cons "X-Content-Type-Options" "nosniff"))
@@ -3214,8 +3281,11 @@ model must allow guests, the path segments must decode safely, the
 row must be readable by the guest at fetch time (authorized-file-path
 collapses :missing and :forbidden to 404 — a private file and a
 missing file are indistinguishable from outside), and the stored
-path's extension must be in the route's whitelist (images and pdf).
-Returns the values 200 / headers / file-plist / :file, or the 404."
+path's extension must be in the route's whitelist (images, mp4, and
+pdf). The 200's headers say the route answers byte ranges
+(Accept-Ranges: bytes) — the adapter serves one Range on a GET as a
+206 (serve-public-pages). Returns the values 200 / headers /
+file-plist / :file, or the 404."
   (let* ((type-key (u:make-keyword type-raw))
          (type-def (u:tree-get *compiled-model* type-key))
          (path-segments
@@ -3235,7 +3305,8 @@ Returns the values 200 / headers / file-plist / :file, or the 404."
             (declare (ignore reason))
             (if fs-path
               (values 200
-                (public-headers-for 200 :file)
+                (append (public-headers-for 200 :file)
+                  (list (cons "Accept-Ranges" "bytes")))
                 (list :file fs-path :content-type content-type)
                 :file)
               (public-not-found)))
@@ -3377,13 +3448,154 @@ the SPA (a raw prefix dispatcher for /p would also capture /posts and
       (string= raw-path "/favicon.ico"))))
 
 (defun open-public-file (path)
-  ":private: Open PATH as octets and return the stream and its
-length — inside the adapter's error boundary, so a vanished file, a
-directory, a permission error, or a bad path becomes the plain 500
-(the one race between the authorization check and the open; retried
-by the crawler)."
-  (let ((stream (open path :element-type '(unsigned-byte 8))))
-    (values stream (file-length stream))))
+  ":private: Open the authorized PATH as octets. The caller takes the
+length under unwind-protect so even an error there closes the file."
+  (open path :element-type '(unsigned-byte 8)))
+
+(defun public-range-header ()
+  ":private: The request's Range header, on a GET only — nil for every
+other method. RFC 9110 §14.2: a server MUST ignore a Range header field
+received with a request method for which range handling is not defined,
+and GET is the only method for which that specification defines it. So a
+HEAD with a Range runs the GET path on the full file: the 200's headers,
+no Content-Range, and no body."
+  (and (eq (h:request-method*) :get)
+    (h:header-in* :range)))
+
+(defun public-byte-range (header length)
+  ":private: The one byte range HEADER names in a body of LENGTH bytes
+— a `bytes=` range, its unit in any case — as two values, the inclusive
+byte offsets START and END with START ≤ END < LENGTH. Both nil when the
+header asks for nothing the route serves: absent, not a string, a
+second range after a comma, an unknown unit, whitespace, `bytes=-`, or
+a LENGTH that is not a positive integer — the caller then answers the
+full 200, which RFC 9110 lets a server do with any Range it does not
+serve. START is the keyword :unsatisfiable when the one range names no
+byte: a first position at or past LENGTH, a last position below the
+first, or a suffix of 0. A last position past the end is clamped to the
+file's last byte, and a suffix longer than the body is the whole body.
+Pure."
+  (let ((groups
+          (and (stringp header)
+            (integerp length)
+            (plusp length)
+            (nth-value 1
+              (re:scan-to-strings "(?i)^bytes=(\\d*)-(\\d*)\\z"
+                header)))))
+    (if (null groups)
+      (values nil nil)
+      (let* ((first-text (aref groups 0))
+             (last-text (aref groups 1))
+             (first (and (plusp (length first-text))
+                       (parse-integer first-text)))
+             (last (and (plusp (length last-text))
+                      (parse-integer last-text))))
+        (cond
+          ;; `bytes=-`: a line with no range in it
+          ((and (null first) (null last)) (values nil nil))
+          ;; a suffix: the last N bytes, the whole body when N is longer
+          ((null first)
+            (if (plusp last)
+              (values (max 0 (- length last)) (1- length))
+              (values :unsatisfiable nil)))
+          ;; first-last
+          (last
+            (if (or (>= first length) (< last first))
+              (values :unsatisfiable nil)
+              (values first (min last (1- length)))))
+          ;; first-: to the end of the file
+          ((>= first length) (values :unsatisfiable nil))
+          (t (values first (1- length))))))))
+
+(defun public-range-not-satisfiable (length)
+  ":private: The 416 of a public file answer whose one byte range names
+no byte: the error headers (no-store, nosniff), Content-Range: bytes
+*/<length> — the length the client needs to ask again — a text/plain
+content type, and the one-line body. Returns the body."
+  (setf (h:return-code*) 416)
+  (dolist (header (public-headers-for 416 :text))
+    (setf (h:header-out (car header)) (cdr header)))
+  (setf (h:header-out "Content-Range")
+    (format nil "bytes */~a" length))
+  (setf (h:content-type*) "text/plain; charset=utf-8")
+  "Range not satisfiable")
+
+(defun public-stream-bytes (out stream count path)
+  ":private: Send COUNT bytes of PATH from STREAM's current position to
+OUT, the client, and finish the output: the fixed-buffer loop, 8192
+bytes at a time. A read that returns fewer bytes than asked for ends
+the stream — the file shrank after its length was taken, and a loop
+that trusted the length would spin on read-sequence's 0 at end of file.
+A failure here is one after the headers are sent — the reader is gone
+(seeking makes a browser drop the response in flight and ask again), or
+a read failed mid-file — so nothing can be reported: it is one debug
+line naming the path, the byte offset reached, and the error, and a
+return. An error before the headers stays the adapter's plain 500."
+  (let ((offset (or (file-position stream) 0))
+        (total count)
+        (buf (make-array 8192 :element-type '(unsigned-byte 8))))
+    (handler-case
+        (progn
+          (loop
+            while (plusp count)
+            do (let* ((chunk-size (min 8192 count))
+                      (read (read-sequence buf stream :end chunk-size)))
+                 (write-sequence buf out :end read)
+                 (decf count read)
+                 (when (< read chunk-size) (return))))
+          (finish-output out))
+      (error (e)
+        (pl:pdebug :in "public-stream-bytes"
+          :status "stream ended early"
+          :path path
+          :offset (+ offset (- total count))
+          :error e)))))
+
+(defstruct (mp4-transfer (:constructor defer-mp4-transfer (send)))
+  "An authorized MP4 response. Only SEND runs outside the request gate,
+on the same Hunchentoot worker, with the already open file."
+  send)
+
+(defun serve-public-file (stream path length headers content-type status
+                          start end)
+  ":private: Set the route's headers and position the open file for a
+full or partial response. Send ordinary files here. For an MP4 on
+either route, hand the send and close to acceptor-dispatch-request."
+  (let ((ranged (integerp start))
+        (count (if (integerp start) (+ 1 (- end start)) length)))
+    (setf (h:return-code*) (if ranged 206 status))
+    (dolist (header headers)
+      (setf (h:header-out (car header)) (cdr header)))
+    (when ranged
+      (setf (h:header-out "Content-Range")
+        (format nil "bytes ~a-~a/~a" start end length)))
+    (setf (h:content-type*) content-type)
+    (setf (h:content-length*) count)
+    (when ranged (file-position stream start))
+    (if (equal content-type "video/mp4")
+      (defer-mp4-transfer
+        (lambda ()
+          ;; A HEAD exits nonlocally from send-headers.
+          (with-open-stream (input stream)
+            (public-stream-bytes (h:send-headers) input count path))))
+      (public-stream-bytes (h:send-headers) stream count path))))
+
+(defun serve-authorized-file (path headers content-type status)
+  ":private: Open the file under the same gate as its authorization.
+Never reopen by name after the gate: another request could have
+replaced it. Only a completed MP4 handoff takes ownership of STREAM."
+  (let ((stream (open-public-file path))
+        (response nil))
+    (unwind-protect
+        (let ((length (file-length stream)))
+          (multiple-value-bind (start end)
+              (public-byte-range (public-range-header) length)
+            (if (eq start :unsatisfiable)
+              (public-range-not-satisfiable length)
+              (setf response
+                (serve-public-file stream path length headers
+                  content-type status start end)))))
+      (unless (mp4-transfer-p response) (close stream)))))
 
 (defun serve-public-pages ()
   "The Hunchentoot handler. Phase one runs inside one handler-case on
@@ -3391,38 +3603,22 @@ error (the server runs *show-lisp-errors-p* t, so an unhandled error
 would leak the condition in an HTML page): the public-route call and,
 for a file body, the open and file-length. Phase two — reached only
 with a known outcome, nothing set before it — sets the status and
-headers and either returns the string body or streams the file
-(content-length*, send-headers, the fixed-buffer loop, the close in
-unwind-protect). HEAD runs the GET path; Hunchentoot drops the body.
-The 500 is built from nothing, so it never inherits a max-age or an
-image content type from the route's own answer."
+headers and returns a string, streams a file or defers an MP4 transfer
+until the gate opens. HEAD runs the GET path; Hunchentoot drops the body.
+A file answer reads the request's Range on a GET only
+(public-range-header) through the pure public-byte-range: a range it
+serves is a 206 with Content-Range and the range's bytes
+(serve-public-file), one that names no byte is the 416 of
+public-range-not-satisfiable, and anything else the full 200. The 500 is
+built from nothing, so it never inherits a max-age or an image content
+type from the route's own answer."
   (handler-case
       (multiple-value-bind (status headers body kind)
         (public-route (h:request-method*) (public-raw-path))
         (cond
-          ((and (listp body) (getf body :file))
-            (multiple-value-bind (stream length)
-              (open-public-file (getf body :file))
-              (unwind-protect
-                  (progn
-                    (setf (h:return-code*) status)
-                    (dolist (header headers)
-                      (setf (h:header-out (car header)) (cdr header)))
-                    (setf (h:content-type*) (getf body :content-type))
-                    (setf (h:content-length*) length)
-                    (let ((out (h:send-headers))
-                          (buf (make-array 8192
-                                 :element-type '(unsigned-byte 8))))
-                      (loop
-                        for chunk-size = (min 8192 length)
-                        while (plusp length)
-                        do (let ((read
-                                   (read-sequence buf stream
-                                     :end chunk-size)))
-                             (write-sequence buf out :end read)
-                             (decf length read)))
-                      (finish-output out)))
-                (close stream))))
+          ((eq kind :file)
+            (serve-authorized-file (getf body :file) headers
+              (getf body :content-type) status))
           (t
             (setf (h:return-code*) status)
             (dolist (header headers)

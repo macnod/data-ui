@@ -29,7 +29,7 @@ const mod = await import(
 const {
   IMAGE_BLOCK_DEFAULT_WIDTH, topLevelBacktickFence,
   parseImageBlockInfo, parseImageBlockLine, imageBlockOfCode,
-  imageBlockOfElement
+  imageBlockOfElement, publicLinkPolicy, videoCaptionRow
 } = mod
 
 let passed = 0
@@ -638,6 +638,199 @@ ok('element: no class is no language', () => {
   assert.equal(imageBlockOfElement(undefined, PIC_FENCE), null)
   assert.equal(imageBlockOfElement(null, PIC_FENCE), null)
   assert.equal(imageBlockOfElement('code', PIC_FENCE), null)
+})
+
+// ---- video blocks (item "Markdown fenced video") ----
+//
+// A `video` fence is the single-`image` grammar under a third
+// keyword: the parsers recognise by grammar alone, and what the one
+// source is — an mp4 the player plays, or any other file — the
+// renderer decides. The recognition cases here are the same, by name,
+// as *mdv-matrix* in tests/markdown-video-tests.lisp, and the link
+// cases the same as *mdv-links* there: a caption's link follows the
+// public pages' URL policy on both surfaces.
+
+// The item's fence: its line, and a block around it.
+const CLIP = '/p/files/files/demos/introduction.mp4 "Data UI in 30 seconds"'
+const CLIP_PICTURE = {
+  url: '/p/files/files/demos/introduction.mp4', type: 'files',
+  path: '/demos/introduction.mp4', name: 'introduction.mp4',
+  caption: 'Data UI in 30 seconds', link: null
+}
+
+const VIDEO_MATRIX = [
+  ['Both: the first line of a body', fence('video 640', [CLIP])],
+  ['Both: after a blank line that follows a paragraph',
+    'Para.\n\n' + fence('video 640', [CLIP])],
+  ['Both: a body with CRLF line endings',
+    crlf(fence('video 640', [CLIP]))],
+  ['Neither: the info line Video', fence('Video 640', [CLIP])],
+  ['Neither: the info line video-list', fence('video-list 640', [CLIP])],
+  ['Neither: two sources', fence('video 640', [CLIP, CLIP])],
+  ['Neither: a tilde fence', '~~~video 640\n' + CLIP + '\n~~~\n'],
+  ['Neither: an indented fence', ' ```video 640\n' + CLIP + '\n ```\n'],
+  ['Neither: unclosed', '```video 640\n' + CLIP + '\n']
+]
+
+for (const [name, source] of VIDEO_MATRIX) {
+  ok(`video matrix: ${name}`, () => {
+    assert.equal(appDraws(source), name.startsWith('Both:'), name)
+  })
+}
+
+ok('video info: video, with no width and with one', () => {
+  assert.deepEqual(parseImageBlockInfo('video', undefined),
+    { kind: 'video', width: null })
+  assert.deepEqual(parseImageBlockInfo('video', null),
+    { kind: 'video', width: null })
+  assert.deepEqual(parseImageBlockInfo('video', '640'),
+    { kind: 'video', width: 640 })
+})
+
+ok('video info: null for every other spelling', () => {
+  for (const [lang, meta] of [
+    ['Video', undefined], ['VIDEO', undefined], ['video-list', undefined],
+    ['videos', undefined], ['video', 'px'], ['video', '0640'],
+    ['video', '640 480'], ['video', '640px'],
+    // a |params tail: micromark folds it into the meta
+    ['video', '|params']
+  ]) {
+    assert.equal(parseImageBlockInfo(lang, meta), null,
+      `${lang} ${meta}`)
+  }
+})
+
+ok('video block: the item\'s fence — the kind, the width, one picture',
+  () => {
+    assert.deepEqual(blockOf(fence('video 640', [CLIP])),
+      { kind: 'video', width: 640, pictures: [CLIP_PICTURE] })
+    // no width
+    assert.deepEqual(blockOf(fence('video', [CLIP])),
+      { kind: 'video', width: null, pictures: [CLIP_PICTURE] })
+    // the parser reads the item's line untouched
+    assert.deepEqual(parseImageBlockLine(CLIP),
+      { picture: { ...CLIP_PICTURE, link: null } })
+  })
+
+ok('video block: exactly one source', () => {
+  assert.equal(blockOf(fence('video 640', [CLIP, CLIP])), null)
+  assert.equal(blockOf(fence('video 640', [CLIP, '', CLIP])), null)
+  // a blank line beside the one source changes nothing
+  assert.deepEqual(blockOf(fence('video 640', ['', CLIP])),
+    { kind: 'video', width: 640, pictures: [CLIP_PICTURE] })
+  // no source
+  assert.equal(blockOf(fence('video', [''])), null)
+  // a malformed line
+  assert.equal(blockOf(fence('video', ['not a path'])), null)
+})
+
+ok('video block: recognition is the grammar\'s, not the file\'s', () => {
+  // a source that is not an .mp4, a picture included, is a block the
+  // same: what it draws is the renderer's decision
+  for (const source of ['/p/files/images/a.png', '/p/files/images/a.mov',
+    '/p/files/images/demos/INTRO.MP4', '/p/files/images/demos/intro']) {
+    assert.equal(blockOf(fence('video', [source])).kind, 'video', source)
+  }
+})
+
+ok('video block: the picture kind is still the picture kind', () => {
+  // the third keyword moved nothing: image names one picture,
+  // image-list several, and neither takes the other's count
+  assert.equal(blockOf(fence('image', [CLIP])).kind, 'image')
+  assert.equal(blockOf(fence('image', [CLIP, CLIP])), null)
+  assert.equal(
+    blockOf(fence('image-list', [CLIP, CLIP])).pictures.length, 2)
+})
+
+// The same cases, by order, as *mdv-links* in
+// tests/markdown-video-tests.lisp: [link, kept].
+const VIDEO_LINKS = [
+  ['/p/about/', true],
+  ['#frag', true],
+  ['https://x.example/a', true],
+  ['http://x.example', true],
+  ['HTTP://X.EXAMPLE/a', true],
+  ['mailto:a@b.example', true],
+  ['//x.example/a', false],
+  ['https://user@x.example/a', false],
+  ['mailto:a@b@example', false],
+  ['mailto:@b.example', false],
+  ['MAILTO:a@b.example', false],
+  ['javascript:alert(1)', false],
+  ['data:text/plain,x', false],
+  ['ftp://x.example/', false],
+  ['file:///etc/passwd', false],
+  ['/api/file?type=images&path=/a.png', false],
+  ['/p', false]
+]
+
+for (const [link, kept] of VIDEO_LINKS) {
+  ok(`video link: ${kept ? 'kept' : 'dropped'} — ${link}`, () => {
+    assert.equal(publicLinkPolicy(link), kept ? link : null)
+    // the very fence the Lisp test renders, its line spelled with
+    // the fixture's type
+    const picture = blockOf(fence('video',
+      ['/p/files/images/mv-01-intro.mp4 "Cap" ' + link])).pictures[0]
+    // the parser keeps the token whatever it is: a dropped link is
+    // the policy's answer, made here in the app, not the parser's
+    assert.equal(picture.link, link)
+    assert.deepEqual(videoCaptionRow(picture),
+      { text: 'Cap', href: kept ? link : null })
+  })
+}
+
+ok('video link: the policy is public-url-policy\'s, arm by arm', () => {
+  // the characters of code 32 and below and DEL are removed first —
+  // an obfuscated scheme is read as the scheme — and nothing left
+  // is dropped
+  assert.equal(publicLinkPolicy('java\tscript:alert(1)'), null)
+  assert.equal(publicLinkPolicy('ht\ntps://x.example/a'),
+    'https://x.example/a')
+  assert.equal(publicLinkPolicy('/p/\u0000about/'), '/p/about/')
+  assert.equal(publicLinkPolicy(''), null)
+  assert.equal(publicLinkPolicy(' \t\u007f'), null)
+  // mailto: exactly one @, a character on each side, lowercase only
+  assert.equal(publicLinkPolicy('mailto:a@b.example'), 'mailto:a@b.example')
+  assert.equal(publicLinkPolicy('mailto:a@b@c.example'), null)
+  assert.equal(publicLinkPolicy('mailto:a@'), null)
+  // http(s): a host, and no userinfo
+  assert.equal(publicLinkPolicy('https://x.example'), 'https://x.example')
+  assert.equal(publicLinkPolicy('https://x.example?x=1'), 'https://x.example?x=1')
+  assert.equal(publicLinkPolicy('https://x.example/a@b'), 'https://x.example/a@b')
+  assert.equal(publicLinkPolicy('https://@x.example/a'), null)
+  assert.equal(publicLinkPolicy('https:///a'), null)
+  assert.equal(publicLinkPolicy('https://user:pw@x.example/'), null)
+  assert.equal(publicLinkPolicy('HTTPS://x.example'), 'HTTPS://x.example')
+  assert.equal(publicLinkPolicy('httpx://x.example/'), null)
+  assert.equal(publicLinkPolicy('/p'), null)
+  assert.equal(publicLinkPolicy('/px/'), null)
+  assert.equal(publicLinkPolicy('#'), '#')
+  // a path under /p/ keeps its query and fragment as written
+  assert.equal(publicLinkPolicy('/p/files/images/a.png?v=2#top'),
+    '/p/files/images/a.png?v=2#top')
+})
+
+ok('video caption: the text is the caption, else the file name', () => {
+  // no link, a caption: the caption, unlinked
+  assert.deepEqual(
+    videoCaptionRow(blockOf(fence('video', [CLIP])).pictures[0]),
+    { text: 'Data UI in 30 seconds', href: null })
+  // no link, no caption: the file name
+  assert.deepEqual(
+    videoCaptionRow(blockOf(
+      fence('video', ['/p/files/images/mv-01-intro.mp4'])).pictures[0]),
+    { text: 'mv-01-intro.mp4', href: null })
+  // a link, no caption: the file name is the anchor's text
+  assert.deepEqual(
+    videoCaptionRow(blockOf(
+      fence('video', ['/p/files/images/mv-01-intro.mp4 /p/about/']))
+      .pictures[0]),
+    { text: 'mv-01-intro.mp4', href: '/p/about/' })
+  // an empty caption is no caption
+  assert.deepEqual(
+    videoCaptionRow(blockOf(
+      fence('video', ['/p/files/images/mv-01-intro.mp4 ""'])).pictures[0]),
+    { text: 'mv-01-intro.mp4', href: null })
 })
 
 console.log(`${passed} passed`)

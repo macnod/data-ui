@@ -1,26 +1,38 @@
-// Markdown image blocks (item "Image widgets in markdown"). Pure
-// and import-free: the node tests transpile this module and
-// import it from a data: URL.
+// Markdown image blocks (item "Image widgets in markdown") and
+// Markdown video blocks (item "Markdown fenced video"). Pure and
+// import-free: the node tests transpile this module and import it
+// from a data: URL.
 //
-// A top-level fenced block whose info line is `image` or
-// `image-list` names pictures — one /p/files/<type>/<path> path
-// per line, each with an optional quoted caption and an optional
-// link — and renders the way the image widgets do: uncropped
-// thumbnails that open the lightbox (MarkdownImageBlock in
-// ImageWidgets.tsx). A block that breaks the grammar is an
-// ordinary code block, so its lines stay visible as code and
+// A top-level fenced block whose info line is `image`, `image-list` or
+// `video` names entries — one /p/files/<type>/<path> path per line,
+// each with an optional quoted caption and an optional link — and
+// renders instead of as a code block. A block that breaks the grammar
+// is an ordinary code block, so its lines stay visible as code and
 // nothing an author wrote disappears silently.
 //
+// The recognition is the grammar's alone — the keyword, the width,
+// and the picture lines — and what a source is, each renderer decides
+// when it draws: `image` and `image-list` are pictures that render
+// the way the image widgets do (MarkdownImageBlock in
+// ImageWidgets.tsx: uncropped thumbnails that open the lightbox), and
+// `video` is a native player for the mp4 its one entry names
+// (MarkdownVideoBlock), with the file tile as its fallback for
+// anything else.
+//
 // The public pages (/p/) parse the same spelling with 3bmd
-// (lisp/public-pages.lisp: md-image-block and friends). The
-// grammar is deliberately narrow because two independent parsers
-// must agree on it, and this module mirrors the Lisp line for
-// line: the recognition gate (topLevelBacktickFence), the info
-// line (parseImageBlockInfo), and the six steps of the picture
-// line (parseImageBlockLine). The spelling is documented in
-// docs/model-reference.md, "Markdown image blocks".
+// (lisp/public-pages.lisp: md-image-block and friends). The grammar is
+// deliberately narrow because two independent parsers must agree on
+// it, and this module mirrors the Lisp line for line: the
+// recognition gate (topLevelBacktickFence), the info line
+// (parseImageBlockInfo), and the six steps of the picture line
+// (parseImageBlockLine). The spelling is documented in
+// docs/model-reference.md, "Markdown image blocks" and "Markdown
+// video blocks".
 
-export type ImageBlockKind = 'image' | 'image-list'
+// The two keywords that name pictures; `video` stands apart, so the
+// block type can narrow on it.
+export type PictureBlockKind = 'image' | 'image-list'
+export type ImageBlockKind = PictureBlockKind | 'video'
 
 export interface ImageBlockPicture {
   // The path as written, cut at its first ? or # — the public
@@ -38,18 +50,33 @@ export interface ImageBlockPicture {
   link: string | null
 }
 
-export interface ImageBlock {
-  kind: ImageBlockKind
+// A block of pictures: `image` names exactly one, `image-list` one or
+// more. The two kinds share one shape, so the picture renderer takes
+// either.
+export interface PictureBlock {
+  kind: PictureBlockKind
   // The width of each picture in pixels, null when the block
   // gives none.
   width: number | null
   pictures: ImageBlockPicture[]
 }
 
+// A `video` block: exactly one entry, the mp4 the player plays.
+export interface VideoBlock {
+  kind: 'video'
+  // The player's width in pixels, null when the block gives none.
+  width: number | null
+  pictures: ImageBlockPicture[]
+}
+
+// What a recognised fence is: one or the other, told apart by `kind`.
+export type ImageBlock = PictureBlock | VideoBlock
+
 // The width of a picture when the block gives none: the sizes
 // the image widgets use on view forms (ImagePreview's 60,
-// ThumbnailGrid's 80).
-export const IMAGE_BLOCK_DEFAULT_WIDTH: Record<ImageBlockKind, number> = {
+// ThumbnailGrid's 80). A video has no default: with no width the
+// player takes its own width up to the column.
+export const IMAGE_BLOCK_DEFAULT_WIDTH: Record<PictureBlockKind, number> = {
   image: 60,
   'image-list': 80
 }
@@ -89,17 +116,18 @@ export function topLevelBacktickFence(
     && (before === '' || /(^|\n)[ \t]*\r?\n$/.test(before))
 }
 
-// The info line: the keyword and the width. LANG is `image` or
-// `image-list`, lowercase and exact; META is absent, or, trimmed
-// of spaces and tabs, empty (no width) or one number that does not
-// start with 0. Both arguments matter: data.meta is undefined when
+// The info line: the keyword and the width. LANG is `image`,
+// `image-list` or `video`, lowercase and exact; META is absent, or,
+// trimmed of spaces and tabs, empty (no width) or one number that does
+// not start with 0. Both arguments matter: data.meta is undefined when
 // the info line has no tail, and micromark keeps trailing spaces
 // in it ("320 " for an info line `image 320 `).
 export function parseImageBlockInfo(
   lang: string | null | undefined,
   meta: string | null | undefined
 ): { kind: ImageBlockKind, width: number | null } | null {
-  if (lang !== 'image' && lang !== 'image-list') return null
+  if (lang !== 'image' && lang !== 'image-list' && lang !== 'video')
+    return null
   const kind: ImageBlockKind = lang
   const tail = (meta ?? '').replace(/^[ \t]+|[ \t]+$/g, '')
   if (tail === '') return { kind, width: null }
@@ -206,6 +234,47 @@ export function parseImageBlockLine(line: string): ImageBlockLineResult {
   return { picture: { ...located, caption, link } }
 }
 
+// The public pages' URL policy for a link — the link arm of
+// public-url-policy (lisp/public-pages.lisp), written once more here —
+// so one rule keeps or drops a video caption's link on both surfaces
+// (item "Markdown fenced video"). The characters of code 32 and below
+// and DEL are removed and nothing left is dropped; then, in the Lisp's
+// order: a string beginning /p/ is kept; one beginning # is kept; one
+// spelling mailto: in lowercase, with exactly one @ and a character on
+// each side of it, is kept; one beginning http:// or https:// in
+// either case, with a host and no userinfo — the text after // opens
+// with characters that are neither / nor @, and that run ends at a /,
+// a ?, a #, or the end — is kept; and every other spelling is dropped,
+// mailto: in any other case included. The app's other Markdown links
+// and its image blocks keep react-markdown's defaultUrlTransform, a
+// different rule: it keeps what this drops (//host/a, a URL with
+// credentials), and that difference predates the video block.
+export function publicLinkPolicy(url: string): string | null {
+  const clean = url.replace(/[\x00-\x20\x7f]/g, '')
+  if (clean === '') return null
+  if (clean.startsWith('/p/') || clean.startsWith('#')) return clean
+  if (clean.startsWith('mailto:'))
+    return /^mailto:[^@\s]+@[^@\s]+$/.test(clean) ? clean : null
+  if (/^https?:\/\//i.test(clean))
+    return /^https?:\/\/[^/@]+([/?#]|$)/i.test(clean) ? clean : null
+  return null
+}
+
+// The caption row of a video block's one picture: `text` is the
+// caption, else the file name, and `href` is the picture's link
+// through publicLinkPolicy — null with no link or a dropped one, and
+// then the text sits in the caption as plain text. The same decision
+// the public pages' md-video-figcaption makes: a link is an anchor in
+// the caption row, never around the player.
+export function videoCaptionRow(
+  picture: ImageBlockPicture
+): { text: string, href: string | null } {
+  return {
+    text: picture.caption ?? picture.name,
+    href: picture.link === null ? null : publicLinkPolicy(picture.link)
+  }
+}
+
 // The facts of one mdast code node, as micromark reports it.
 export interface ImageBlockCodeFacts {
   lang: string | null | undefined
@@ -227,8 +296,8 @@ function loneCarriageReturn(text: string | null | undefined): boolean {
 // The block of one fenced code node: null — an ordinary code
 // block — unless the gate and the info line pass, every non-blank
 // line of VALUE (split on newline; step 1 trims the carriage
-// return a CRLF body leaves) is a picture, `image` names exactly
-// one, and the type is the same on every picture.
+// return a CRLF body leaves) is a picture, `image` and `video` name
+// exactly one, and the type is the same on every picture.
 export function imageBlockOfCode(
   code: ImageBlockCodeFacts, source: string
 ): ImageBlock | null {
@@ -252,10 +321,14 @@ export function imageBlockOfCode(
     if ('picture' in result) pictures.push(result.picture)
   }
   if (pictures.length === 0) return null
-  if (info.kind === 'image' && pictures.length !== 1) return null
+  // Only a list names several.
+  if (info.kind !== 'image-list' && pictures.length !== 1) return null
   const type = pictures[0].type
   if (pictures.some(picture => picture.type !== type)) return null
-  return { kind: info.kind, width: info.width, pictures }
+  const { kind, width } = info
+  return kind === 'video'
+    ? { kind, width, pictures }
+    : { kind, width, pictures }
 }
 
 // The class mdast-util-to-hast puts on the code element:

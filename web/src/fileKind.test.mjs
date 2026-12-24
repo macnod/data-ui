@@ -19,8 +19,8 @@ const out = ts.transpileModule(src, {
 const mod = await import(
   'data:text/javascript;base64,'
   + Buffer.from(out).toString('base64'))
-const { fileExtension, isBrowserImage, fileBadge, firstImageIndex }
-  = mod
+const { fileExtension, isBrowserImage, isBrowserVideo, fileBadge,
+  firstImageIndex } = mod
 
 let passed = 0
 function ok(name, fn) {
@@ -84,6 +84,25 @@ ok('a non-image, a bare name, a dotfile and empty → false', () => {
   assert.equal(isBrowserImage('no-extension'), false)
   assert.equal(isBrowserImage('.bashrc'), false)
   assert.equal(isBrowserImage(''), false)
+})
+
+// ---- isBrowserVideo (item "Markdown fenced video") ----
+
+ok('an mp4 plays, each letter case aside; nothing else does', () => {
+  assert.equal(isBrowserVideo('/demos/intro.mp4'), true)
+  assert.equal(isBrowserVideo('INTRO.MP4'), true)
+  // other containers, a picture, and a document
+  for (const path of [
+    '/demos/intro.mov', '/demos/intro.webm', '/demos/shot.png',
+    '/demos/report', '.mp4', '/demos/.mp4', 'intro.mp4x', ''
+  ]) {
+    assert.equal(isBrowserVideo(path), false, path)
+  }
+})
+
+ok('a non-string → false', () => {
+  assert.equal(isBrowserVideo(null), false)
+  assert.equal(isBrowserVideo(42), false)
 })
 
 // ---- fileBadge ----

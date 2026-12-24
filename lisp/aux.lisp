@@ -776,11 +776,13 @@ moved off ~/.local/state/data-ui-deploy when DATA_UI_STATE was introduced."
     ("jpeg" . "image/jpeg")
     ("gif" . "image/gif")
     ("webp" . "image/webp")
+    ("mp4" . "video/mp4")
     ("pdf" . "application/pdf"))
   "The public file route's extension whitelist: the stored path's
 extension (the route does not sniff bytes) must name one of these, so
-the public route cannot become a generic download path. svg and html
-are refused: both can run script on the site's origin.")
+the public route cannot become a generic download path. mp4 is the one
+video type served; svg and html are refused: both can run script on the
+site's origin.")
 
 (defun public-file-content-type (path)
   ":private: The Content-Type the public file route sends for a
@@ -792,13 +794,21 @@ renderer share, so a page never shows a link the route answers 404."
 
 (defun public-file-kind (path)
   ":private: :image when the route serves PATH as an image, :file
-when it serves it any other way (pdf today), nil when it refuses it
+when it serves it any other way (pdf and mp4), nil when it refuses it
 (svg, html, an extension not on the whitelist)."
   (let ((type (public-file-content-type path)))
     (cond
       ((null type) nil)
       ((u:starts-with type "image/") :image)
       (t :file))))
+
+(defun public-video-p (path)
+  ":private: T when the public file route serves PATH as a video — its
+extension names a whitelist entry whose type is video/* (mp4) — else
+nil. It classifies by the same table the route does, so a page never
+draws a player for a path the route answers 404."
+  (let ((type (public-file-content-type path)))
+    (and type (u:starts-with type "video/") t)))
 
 (defun hex-byte (hi lo)
   ":private: Two hex characters to a byte value, or nil."

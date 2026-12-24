@@ -1302,7 +1302,7 @@ plain
           (pp-header (second r) "Cache-Control")))
     (is (equal "nosniff" (pp-header (second r) "X-Content-Type-Options")))
     (is (equal
-          "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+          "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
           (pp-header (second r) "Content-Security-Policy")))
     (is (null (pp-header (second r) "Access-Control-Allow-Origin"))))
   ;; files and errors carry nosniff and no CSP
@@ -1496,7 +1496,7 @@ is that it is not the public route's plain text 404."
           (pp-http-header r "Cache-Control")))
     (is (equal "nosniff" (pp-http-header r "X-Content-Type-Options")))
     (is (equal
-          "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+          "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
           (pp-http-header r "Content-Security-Policy")))
     (is (equal (render-root-index) (pp-http-text r)))))
 
@@ -1530,8 +1530,14 @@ is that it is not the public route's plain text 404."
     (is (equal "nosniff" (pp-http-header r "X-Content-Type-Options")))
     (is (equal (write-to-string (length stored))
           (pp-http-header r "Content-Length")))
-    (is (null (pp-http-header r "Accept-Ranges")))
+    ;; The route answers byte ranges since "Markdown fenced video" (a
+    ;; player seeks): one `bytes=` range on a GET is a 206 — pinned,
+    ;; with the 416 and HEAD's 200, by mdv-http-file in
+    ;; markdown-video-tests.lisp. Here: the route says so, and a request
+    ;; with no Range is the full 200.
+    (is (equal "bytes" (pp-http-header r "Accept-Ranges")))
     (is (null (pp-http-header r "Last-Modified")))
+    (is (null (pp-http-header r "Content-Range")))
     (is (equalp stored (getf r :body)))
     ;; HEAD: same selected headers, no bytes
     (let ((h (pp-http "/p/files/images/pp-cover-one.png"
@@ -1539,15 +1545,6 @@ is that it is not the public route's plain text 404."
       (is (equal 200 (getf h :code)))
       (is (equal "image/png" (pp-http-header h "Content-Type")))
       (is (zerop (length (getf h :body)))))
-    ;; Range is ignored: full 200, never 206
-    (let ((rr (pp-http "/p/files/images/pp-cover-one.png"
-                 :headers '(("Range" . "bytes=0-3")))))
-      (is (equal 200 (getf rr :code)))
-      (is (equalp stored (getf rr :body))))
-    (let ((rr (pp-http "/p/files/images/pp-cover-one.png"
-                 :headers '(("Range" . "bytes=3-0")))))
-      (is (equal 200 (getf rr :code)))
-      (is (equalp stored (getf rr :body))))
     ;; If-Modified-Since is ignored: 200, never 304
     (let ((rr (pp-http "/p/files/images/pp-cover-one.png"
                  :headers

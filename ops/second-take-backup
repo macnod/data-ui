@@ -13,14 +13,14 @@
 #
 # Schedule: ONE full backup a week, Sundays at 03:20, kept 30 days
 # -- four or five backups -- from the first day; this app never ran
-# another. SceneBook's week rests on its data being idle, and this
-# one does not: the content is entered by hand into the live app
-# (about 2,400 rows on 2026-12-21 and 2026-12-22; photos, styling
-# and settings still changing on the 22nd). Under this schedule a
-# failure can take up to a week of that work with it. While the app
-# is being worked on, `second-take-backup run daily` takes a full
-# copy at any time; an hourly shape is the alternative if the week
-# proves too long (ops/modelbank-backup has it).
+# another. Like SceneBook's, the week rests on the data being idle:
+# the content was entered by hand into the live app on 2026-12-21
+# and 2026-12-22 (about 2,400 rows) and is finished. It is a demo
+# that will not change from here, and it has a golden snapshot in
+# the pool. If it is ever taken up again, a week is a long way to
+# fall: revisit the schedule then (`second-take-backup run daily`
+# takes a full copy at any time, and an hourly shape is the
+# alternative; ops/modelbank-backup has it).
 #
 # Public verbs:
 #   start    install + enable the weekly systemd user timer; the
@@ -227,14 +227,14 @@ s3_newest_key() { # $1 = tier dir prefix, $2 = extension; newest key
 # ---------------------------------------------------------------- ping
 # Mattermost credentials live in ~/.config/second-take-backup.env (mode
 # 600, not synced): MM_TOKEN, MM_CHANNEL_ID, MM_URL -- the macnod-bot
-# user, Water Bottle channel, same triple mm-send-message uses in
-# Emacs. Missing file or credentials: the ping degrades to a stderr
-# line (never blocks a backup or a stop).
+# user; the Operations channel (Water Bottle until 2026-12-23). Missing
+# file or credentials: the ping degrades to a stderr line (never blocks
+# a backup or a stop).
 
 MM_ENV=$HOME/.config/second-take-backup.env
 
 mm_ping() { # $1 = message text
-    local msg=$1 out
+    local msg=$1 out code body
     if [[ ! -r $MM_ENV ]]; then
         echo "$UNIT: Mattermost ping skipped (no $MM_ENV)" >&2
         return 1
@@ -245,14 +245,21 @@ mm_ping() { # $1 = message text
         echo "$UNIT: Mattermost ping skipped (incomplete $MM_ENV)" >&2
         return 1
     fi
-    out=$(curl -s -m 10 -X POST \
+    # The last line of the reply is the HTTP status (-w). Only a 2xx
+    # is a sent ping: a post Mattermost refuses comes back 401/403/404
+    # with an error object that carries an "id" of its own, so the
+    # body cannot decide.
+    out=$(curl -sS -m 10 -w $'\n%{http_code}' -X POST \
              -H "Authorization: Bearer $MM_TOKEN" \
              -H "Content-Type: application/json" \
              -d "$(jq -n --arg c "$MM_CHANNEL_ID" --arg m "$msg" \
                      '{channel_id: $c, message: $m}')" \
              "$MM_URL/api/v4/posts") || true
-    if ! grep -q '"id"' <<<"$out"; then
-        echo "$UNIT: Mattermost ping failed: ${out:-no response}" >&2
+    code=${out##*$'\n'}
+    if [[ $code != 2[0-9][0-9] ]]; then
+        body=${out%$'\n'*}
+        echo "$UNIT: Mattermost ping failed (HTTP ${code:-000}): \
+${body:-no response}" >&2
         return 1
     fi
     echo "ping sent."

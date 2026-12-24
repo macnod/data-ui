@@ -1177,6 +1177,34 @@ helpers it uses live in tests/public-pages-tests.lisp, loaded first."
     (explain! results)
     (when collect results)))
 
+(defun run-markdown-video-tests (&optional collect)
+  "Markdown video blocks (item \"Markdown fenced video\"): the parse
+suite (pure, no model), then the render and route suites on the seeded
+media-figures-test fixture (pp-media-seed) — the record page, the feed,
+a private mp4, and the public file route's mp4 and byte-range answers.
+The suites live in tests/markdown-video-tests.lisp; the seed and
+helpers it uses live in tests/public-pages-tests.lisp, loaded first.
+The app's side of the same recognition matrix and link table is
+web/src/markdownImageBlock.test.mjs, which the suite cannot reach."
+  (load (u:join-paths *package-root* "tests" "public-pages-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "markdown-video-tests.lisp"))
+  (let ((results
+          (append
+            (run 'markdown-video-parse)
+            (with-model "media-figures-test" #'pp-media-seed
+              (append (run 'markdown-video-render)
+                (run 'markdown-video-route))))))
+    (explain! results)
+    (when collect results)))
+
+(defun run-mp4-transfer-tests (&optional collect)
+  "MP4 downloads on both routes while another visitor loads a page."
+  (load (u:join-paths *package-root* "tests" "mp4-transfer-tests.lisp"))
+  (let ((results (with-model "media-figures-test" nil
+                   (run 'mp4-transfer-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-markdown-icons-tests (&optional collect)
   "Markdown inline icons (item \"Fix inline icons\"): the parse suite
 (pure, no model), then the render suite on the seeded
@@ -1738,6 +1766,24 @@ the articles-test fixture seeded by th-articles-seed."
     (explain! results)
     (when collect results)))
 
+(defun run-people-registry-tests (&optional collect)
+  "Business improvements suite (the backlog item Business
+  improvements; tests/people-registry-tests.lisp): the
+  people-registry block — contact tags through :contact-tags, people
+  named on notes through :note-contacts and the bidirectional item
+  roster through :item-contacts — on the people-registry-test fixture
+  seeded by th-people-registry-seed: the roster's join lines (a
+  view's :tables order is load-bearing), chip eligibility on the wire,
+  writes and :has-all filters from both ends, a roster removal that
+  keeps the other roster and the notes, no duplicates under fan-out
+  with segmented / legacy parity, the delete cascade, and the tag
+  split and rename in miniature."
+  (let ((results
+          (with-model "people-registry-test" #'th-people-registry-seed
+            (run 'people-registry-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-check-model-tests (&optional collect)
   ":check-model action hook tests (the backlog item \"Syntax check\").
   Pure tests run bare (the registry entry, resolve-hook-form's
@@ -1759,6 +1805,22 @@ the articles-test fixture seeded by th-articles-seed."
               (run 'check-model-integration-suite))
             (with-model "test-model" nil
               (run 'check-model-plain-sync-suite)))))
+    (explain! results)
+    (when collect results)))
+
+(defun run-modelbank-notes-tests (&optional collect)
+  "Model Bank notes and the optional image model (the backlog item
+\"Model Bank improvements\"). The pure tests read models/modelbank.lisp
+and the fixture through read-model-text and compile them bare (no
+database is touched); the behavior tests run on modelbank-notes-test
+seeded by mbn-seed-fixture (both defined in
+tests/modelbank-notes-tests.lisp - load it first)."
+  (load (u:join-paths *package-root* "tests" "modelbank-notes-tests.lisp"))
+  (let ((results
+          (append
+            (run 'modelbank-notes-pure)
+            (with-model "modelbank-notes-test" #'mbn-seed-fixture
+              (run 'modelbank-notes-suite)))))
     (explain! results)
     (when collect results)))
 
@@ -1874,6 +1936,8 @@ groups."
                    ("public-code" . run-public-code-tests)
                    ("public-pages-media" . run-public-pages-media-tests)
                    ("markdown-blocks" . run-markdown-blocks-tests)
+                   ("markdown-video" . run-markdown-video-tests)
+                   ("mp4-transfer" . run-mp4-transfer-tests)
                    ("markdown-icons" . run-markdown-icons-tests)
                    ("public-metadata" . run-public-metadata-tests)
                    ("app-shell"      . run-app-shell-tests)
@@ -1900,7 +1964,9 @@ groups."
                    ("schema-evolution" . run-schema-evolution-tests)
                    ("index-heal"    . run-index-heal-tests)
                    ("articles"      . run-articles-tests)
+                   ("people-registry" . run-people-registry-tests)
                    ("check-model"   . run-check-model-tests)
+                   ("modelbank-notes" . run-modelbank-notes-tests)
                    ("time-zone"     . run-time-zone-tests)
                    ("model-fault"   . run-model-fault-tests)
                    ("settings-row"  . run-settings-row-tests)

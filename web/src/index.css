@@ -451,7 +451,30 @@ td input[type='checkbox'].row-select {
   margin: 0;
 }
 
-.markdown-body figure.md-picture figcaption {
+/* A recognised `video` fenced block (item "Markdown fenced video")
+   is one figure (MarkdownVideoBlock in ImageWidgets.tsx) holding a
+   native player and its caption. The figure's width, when the block
+   gives one, is an inline style and an upper bound — max-width 100%
+   on both is what shrinks the player on a narrow column instead of
+   blowing out the measure — and the player keeps the film's
+   proportions (height auto). With no width the player takes its own
+   width up to the column. Its link sits in the caption row, so the
+   picture block's borderless-block control rule does not reach it:
+   the anchor stays an ordinary link. */
+.markdown-body figure.md-video {
+  margin: 1rem 0;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.markdown-body figure.md-video video {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.markdown-body figure.md-picture figcaption,
+.markdown-body figure.md-video figcaption {
   color: var(--muted);
   font-size: 0.8rem;
   overflow-wrap: anywhere;

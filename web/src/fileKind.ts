@@ -30,6 +30,20 @@ export function isBrowserImage(path: string): boolean {
   return IMAGE_EXTENSIONS.has(fileExtension(path))
 }
 
+// What a browser plays in a <video>, by extension (item "Markdown
+// fenced video"). The extension is the only fact on the wire — no
+// byte is sniffed — so it decides what is tried first: an .mp4 that
+// is not H.264 with AAC is a player that will not play, and it falls
+// back to the tile on error, as the image does. mp4 alone: the item
+// names MP4, and the public pages' whitelist serves no other
+// container.
+const VIDEO_EXTENSIONS = new Set(['mp4'])
+
+// True when a browser can play PATH in a <video>, by its extension.
+export function isBrowserVideo(path: string): boolean {
+  return VIDEO_EXTENSIONS.has(fileExtension(path))
+}
+
 // The badge of a file tile: the uppercased extension ("PDF"), or
 // "FILE" for a name without one.
 export function fileBadge(path: string): string {

@@ -326,6 +326,29 @@ nvme_by_id() { # volume id -> by-id path. udev KEEPS the vol prefix and
     echo "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${v}"
 }
 
+link_backup_scripts() { # $1 = an ops/ directory, $2 = the ~/bin to link into
+    # One link per backup script the repo ships, so the set cannot
+    # drift from ops/: `rebirth --fresh-data` runs
+    # ~/bin/<app>-backup recover --check for each app and stops at the
+    # first it cannot run (Business's link was missing from 2026-12-16
+    # to 2026-12-23). A link for an app this site does not host is
+    # harmless: no timer is started here. Every candidate is checked
+    # before any link is made.
+    local script
+    local -a scripts=()
+    for script in "$1"/*-backup; do
+        [[ -e $script ]] || continue # the pattern itself, when nothing matches
+        [[ -f $script && -x $script ]] \
+            || die "${script} is not an executable backup script."
+        scripts+=("$script")
+    done
+    [[ ${#scripts[@]} -gt 0 ]] \
+        || die "no backup scripts under $1 (expected ops/*-backup)."
+    for script in "${scripts[@]}"; do
+        sudo -u "$MACNOD_USER" ln -sfn "$script" "$2/${script##*/}"
+    done
+}
+
 post_image() {
     local mode="$1" volume_id="$2"
     [[ "$(id -u)" == 0 ]] || die "post-image must run as root."
@@ -428,11 +451,7 @@ post_image() {
     local ops_src="${BOOTSTRAP_CLONE}/ops"
     [[ -d /data/data-ui/repos/production/ops ]] && ops_src=/data/data-ui/repos/production/ops
     sudo -u "$MACNOD_USER" mkdir -p "/home/${MACNOD_USER}/bin"
-    local unit
-    for unit in backlog-backup scenebook-backup blog-backup; do
-        sudo -u "$MACNOD_USER" ln -sfn "${ops_src}/${unit}" \
-            "/home/${MACNOD_USER}/bin/${unit}"
-    done
+    link_backup_scripts "$ops_src" "/home/${MACNOD_USER}/bin"
     # The env file holds ONLY the region and bucket on prod-2 — the
     # instance role carries the credentials. Not overwritten when
     # present (an adopted volume keeps its configuration).

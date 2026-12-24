@@ -21,6 +21,17 @@
 ;;   by a tag. Any models-user can create, rename and delete tags, and can
 ;;   tag a model they can edit; guest reads them.
 ;;
+;; - Notes: Attach a note to a model to record each change to it. A model's
+;;   notes are listed under the model (open a model to read them), and a
+;;   note's model is optional: a note about several models, or none, stands
+;;   on its own in the Notes tab. A note carries images through the image
+;;   syntax of its Markdown body; upload the image on the Images tab first,
+;;   with or without a model, and paste the file URL the Images list copies.
+;;
+;; - Pages: A Home page (the landing tab) and an About page, each a page
+;;   type projecting one row of :pages (Admin view), chosen by its slug.
+;;   Write the page on the Pages tab; until its row exists the tab says so.
+;;
 ;; For Deploy, you must be a member of the deployer role (granted by
 ;; admin only). Being a member of models-user does not allow deploying.
 ;;
@@ -37,7 +48,7 @@
 ;;
 '(:title "Model Bank"
    :name "modelbank"
-   :version "0.4"
+   :version "0.5"
    :domain "modelbank-p.demo.data-ui.com"
    :domain-stg "modelbank.demo.data-ui.com"
    ;; WARNING: :repl must be nil in production
@@ -50,10 +61,23 @@
    :guest-allowed t
   :guest-auto nil
    :api-roles ("logged-in" "public")
-   :landing-page :models
+   :landing-page :home
    :new-roles (:ai-user ("read") :deployer ("read"))
    :types
-   (:models
+   (;; Home strip, declaration order = tab order.
+
+     :home
+     (:page t
+       :of :pages
+       :filter ((:pages :slug :eq "home"))
+       :type-roles ("public")
+       :view-form (:fields (:title :body))
+       :fields (:title (:ui (:label "Title" :widget :heading
+                             :hide-label t))
+                :body (:ui (:widget :markdown :hide-label t))
+                :slug (:ui (:label "Slug"))))
+
+     :models
      (:table t
        :create :auto :update :auto :delete :auto :display t
        :type-roles ("models-user" "public")
@@ -131,7 +155,11 @@
        :list-form (:fields (:name :user :description :model :images :tags
                              :average-rating))
        :update-form (:fields t)
-       :view-form (:fields t)
+       :view-form (:fields t
+                   :hide-list t
+                   :children ((:type :notes
+                               :via :model
+                               :sort (:noted-at :desc))))
        :add-form (:fields (:name :description :model :images :tags :rating)))
 
      :images
@@ -169,13 +197,15 @@
            :source-all (:view :users :table :users :column :name :agg :list)
            :column t :not-null t)
          :model
+         ;; Optional since 0.5: an image may belong to no model (the Model
+         ;; Bank logo, an image a note embeds).
          (:type :text
            :force-sql-name "image_model"
            :ui (:label "Model" :widget :search-select)
            :target :models
            :source (:view :main :table :models :column :name :agg :first)
            :source-all (:view :models :table :models :column :name :agg :list)
-           :column t :not-null t))
+           :column t :not-null nil))
        :list-form (:fields t)
        :update-form (:fields t)
        :view-form (:fields t)
@@ -246,6 +276,79 @@
        (:reference (:target :models)
          :reference (:target :tags)))
 
+     :notes
+     (:table t
+       :create :auto :update :auto :delete :auto :display t
+       :type-roles ("models-user" "public")
+       :default-sort (:noted-at :desc)
+       :title-field :title
+       :views (:main (:tables (:notes :users :models :note-tags :tags))
+               :models (:tables (:models))
+               :users (:tables (:users))
+               :tags (:tables (:tags)))
+       :fields
+       (:title
+         (:type :text :sortable t :searchable t
+           :ui (:label "Title" :widget :textbox)
+           :validations (:required (:max-length :max 120))
+           :source (:view :main :column :title :agg :first)
+           :column t :not-null t)
+         :model
+         (:type :text
+           :force-sql-name "note_model"
+           :ui (:label "Model" :widget :search-select
+                :filter-with :reference)
+           :target :models
+           :on-delete :set-null
+           :sortable t
+           :source (:view :main :table :models :column :name :agg :first)
+           :source-all (:view :models :table :models :column :name :agg :list)
+           :column t :not-null nil)
+         :user
+         (:type :text
+           :autofill :user
+           :force-sql-name "note_user"
+           :ui (:label "Owner" :widget :textbox :read-only t
+                :filter-with :reference)
+           :target :users
+           :source (:view :main :table :users :column :name :agg :first)
+           :source-all (:table :users :column :name :agg :list)
+           :column t :not-null t)
+         :noted-at
+         (:type :timestamp :sortable t :default :now
+           :ui (:label "Noted" :widget :date-time)
+           :validations (:required)
+           :source (:view :main :column :noted-at :agg :first)
+           :column t :not-null t)
+         :tags
+         (:type :list
+           :ui (:label "Tags" :widget :checkbox-list)
+           :validations (:join-items-exist)
+           :source (:view :main :table :tags :column :name :agg :distinct)
+           :source-all (:view :tags :table :tags :column :name :agg :list)
+           :join-table :note-tags)
+         :summary
+         (:type :text :searchable t
+           :ui (:label "Summary" :widget :markdown)
+           :validations ((:max-length :max 6000))
+           :source (:view :main :column :summary :agg :first)
+           :column t)
+         :body
+         (:type :text
+           :ui (:label "Body" :widget :markdown)
+           :source (:view :main :column :body :agg :first)
+           :column t))
+       :list-form (:fields (:title :model :user :tags :noted-at :summary))
+       :update-form (:fields t)
+       :view-form (:fields t)
+       :add-form (:fields (:title :model :noted-at :tags :summary :body)))
+
+     :note-tags
+     (:table t :is-joiner t :internal t
+       :fields
+       (:reference (:target :notes)
+         :reference (:target :tags)))
+
      :hot-models
      (:rollup t
        :grain :models
@@ -304,6 +407,48 @@
        :list-form (:fields t)
        :update-form (:fields t)
        :view-form (:fields t)
+       :add-form (:fields t))
+
+     :about
+     (:page t
+       :of :pages
+       :filter ((:pages :slug :eq "about"))
+       :type-roles ("public")
+       :view-form (:fields (:title :body))
+       :fields (:title (:ui (:label "Title" :widget :heading
+                            :hide-label t))
+                :body (:ui (:widget :markdown :hide-label t))
+                :slug (:ui (:label "Slug"))))
+
+     ;; Admin view.
+
+     :pages
+     (:table t
+       :create :auto :update :auto :delete :auto :display t
+       :category :system
+       :type-roles ("models-user")
+       :default-sort (:slug :asc)
+       :fields
+       (:slug
+         (:type :text :identity t :sortable t :searchable t
+           :ui (:label "Slug" :widget :textbox)
+           :validations (:required)
+           :source (:view :main :column :slug :agg :first)
+           :column t :not-null t :unique t)
+         :title
+         (:type :text :sortable t
+           :ui (:label "Title" :widget :textbox)
+           :validations (:required)
+           :source (:view :main :column :title :agg :first)
+           :column t :not-null t)
+         :body
+         (:type :text
+           :ui (:label "Body" :widget :markdown)
+           :source (:view :main :column :body :agg :first)
+           :column t))
+       :list-form (:fields t)
+       :update-form (:fields t)
+       :view-form (:fields (:title :body))
        :add-form (:fields t))
 
      ;; Petting-zoo D1 overlays: guest reads the built-in account /

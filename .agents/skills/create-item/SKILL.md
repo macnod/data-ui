@@ -127,7 +127,7 @@ $B --name rose insert type=notes data="$DATA" \
 
 ### 6. Verify and report
 
-Read the rows back with the `item` verb (record `roles` ride `/api/item`, not `/api/list`):
+Read the rows back with the `item` verb. Pass no `form` argument: record `roles` ride `/api/item` in its default `update-form` alone — `view-form` and `list` carry none by design, so a `null` from either says nothing. The command:
 
 ```bash
 $B --name rose item type=items id=$ITEM_ID \

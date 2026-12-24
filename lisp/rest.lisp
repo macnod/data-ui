@@ -67,9 +67,10 @@
 ;; (todo "Interim request serialization" in the Data UI Backlog)
 ;; Run at most one dispatched request at a time per process; only the
 ;; exact /health script name bypasses the gate, so liveness probes
-;; keep answering while a real request holds the lock. Async workers,
-;; REPL activity, and other processes are not covered. Remove when
-;; the real fix ("Deadlock under concurrent requests") lands. Keep
+;; keep answering while a real request holds the lock. Both MP4 routes
+;; authorize and open under the gate; only the transfer runs after it.
+;; Async workers, REPL activity, and other processes are not covered.
+;; Remove when "Deadlock under concurrent requests" is fixed. Keep
 ;; the mutex in a defvar so a reload cannot replace a lock an
 ;; in-flight request still holds.
 ;;
@@ -103,18 +104,20 @@ serialization gate). Its only caller is the gate method below."
     (incf *request-serialization-entered-count* delta)))
 
 (defmethod h:acceptor-dispatch-request ((acceptor fs-acceptor) request)
-  (if (equal (h:script-name request) "/health")
-    (call-next-method)
-    (progn
-      (update-request-serialization-entered-count 1)
-      (unwind-protect
-          (sb-thread:with-mutex (*request-serialization-mutex*)
-            (when *request-serialization-test-hook*
-              (funcall *request-serialization-test-hook* request))
-            (call-next-method))
-        ;; Runs after the gate is released on every exit path, including
-        ;; abort-request-handler's handler-done throw.
-        (update-request-serialization-entered-count -1)))))
+  (when (equal (h:script-name request) "/health")
+    (return-from h:acceptor-dispatch-request (call-next-method)))
+  (update-request-serialization-entered-count 1)
+  (let ((response
+          (unwind-protect
+              (sb-thread:with-mutex (*request-serialization-mutex*)
+                (when *request-serialization-test-hook*
+                  (funcall *request-serialization-test-hook* request))
+                (call-next-method))
+            ;; Also runs on abort-request-handler's handler-done throw.
+            (update-request-serialization-entered-count -1))))
+    (if (mp4-transfer-p response)
+      (funcall (mp4-transfer-send response))
+      response)))
 ;;
 ;; END Interim request serialization
 ;;
@@ -1940,6 +1943,17 @@ rest-file keeps 403 vs 404."
         (values nil :forbidden))
       (t (values fs-path nil)))))
 
+(defun serve-api-mp4 (path)
+  ":private: Keep handle-static-file's conditional GET, but use the
+same range and transfer code as /p/files/ without its public cache
+headers. The caller has authorized PATH for the authenticated user."
+  (let ((time (or (file-write-date path) (get-universal-time))))
+    (setf (h:content-type*) "video/mp4"
+          (h:header-out :last-modified) (h:rfc-1123-date time)
+          (h:header-out :accept-ranges) "bytes")
+    (h:handle-if-modified-since time)
+    (serve-authorized-file path nil "video/mp4" h:+http-ok+)))
+
 (h:define-easy-handler (rest-file :uri "/api/file" :default-request-type :get)
   (type path)
   (let* ((type-key (parse-type type))
@@ -1952,6 +1966,9 @@ rest-file keeps 403 vs 404."
         ((eq reason :forbidden)
           (abort-forbidden "User lacks read permission on this file."
             :user user :type type :file path))
+        ((and (not (wild-pathname-p fs-path))
+              (equal (h:mime-type fs-path) "video/mp4"))
+          (serve-api-mp4 fs-path))
         (t (h:handle-static-file fs-path))))))
 
 (defun shell-text (path)
