@@ -2,7 +2,8 @@
 
 ;; Tests for Author, publisher, favicon (G):
 ;; - Compile-time validation for top-level :publisher and type-level
-;;   :author-field / :keywords-field (public-metadata-compile, bare)
+;;   :author-field / :keywords-field / :featured-link-field
+;;   (public-metadata-compile, bare)
 ;; - Runtime rendering, JSON-LD, RSS, /favicon.ico, /api/info, and
 ;;   /api/public-info on the seeded public-metadata-test fixture
 ;;   (public-metadata-suite; relies on pp-http helpers from
@@ -15,7 +16,7 @@
 ;;
 
 (def-suite public-metadata-compile
-  :description "Compile-time validation for :publisher, :author-field, :keywords-field")
+  :description "Compile :publisher and public record metadata")
 
 (in-suite public-metadata-compile)
 
@@ -597,6 +598,80 @@
               :fields (:reference (:target :posts)
                         :reference (:target :tags)))))))
     ":keywords-field"))
+
+(test pm-compile-featured-link-field-projection
+  (flet ((compile-link (&key (view-form '(:fields t)) (column t)
+                         (ui '(:widget :textbox :label "Open demo"))
+                         (source '(:view :main :column :demo :agg :first)))
+           (compile-model
+             (pm-minimal-types
+               :extra-post-keys '(:featured-link-field :demo)
+               :extra-post-fields
+               `(:demo (:type :text :column ,column :ui ,ui :source ,source))
+               :view-form view-form))))
+    (dolist (form '((:fields t) (:fields (:title :demo :body))))
+      (let* ((compiled (compile-link :view-form form))
+             (key (u:tree-get compiled :posts :featured-link-field)))
+        (is (eq :demo key))
+        (is (equal "Open demo"
+              (u:tree-get compiled :posts :fields key :ui :label)))))
+    (dolist (form '(nil (:fields (:title :body))))
+      (pm-assert-signals-matching
+        (lambda () (compile-link :view-form form))
+        ":view-form"))
+    ;; The URL must come from this column and the label must be visible.
+    (dolist (bad '((:column nil)
+                   (:source (:column :demo :agg :first))
+                   (:source (:view :main :column :body :agg :first))
+                   (:source (:view :main :column :demo :agg :list))
+                   (:ui nil)
+                   (:ui (:widget :code :label "Open demo"))
+                   (:ui (:widget :textbox :label "   "))
+                   (:ui (:widget :textbox :label "Open demo" :hide-label t))))
+      (pm-assert-signals-matching
+        (lambda () (apply #'compile-link bad))
+        ":featured-link-field"))))
+
+(test pm-compile-featured-link-field-invalid
+  ;; :owner is a :text :textbox but stores a foreign key.
+  (dolist (bad '(nil "byline" :no-such-field :id :created-at :roles
+                 :owner :tags :score :secret :body :hidden-note))
+    (pm-assert-signals-matching
+      (lambda ()
+        (compile-model
+          (pm-minimal-types :extra-post-keys (list :featured-link-field bad))))
+      ":featured-link-field"))
+  (dolist (flags '((:internal t) (:user-setting t) (:base t) (:built-in t)
+                   (:tree t :parent-type :directories)))
+    (pm-assert-signals-matching
+      (lambda ()
+        (compile-model
+          (pm-minimal-types
+            :extra-post-keys (list* :featured-link-field :byline flags))))
+      ":featured-link-field")))
+
+(test pm-compile-featured-link-field-forbidden-on-pages-and-rollups
+  (dolist (extra
+            '((:about
+               (:page t :of :authors :type-roles ("public")
+                :featured-link-field :name
+                :filter ((:authors :name :eq "About"))
+                :view-form (:fields (:name))
+                :fields (:name (:ui (:label "Name")))))
+              (:post-counts
+               (:rollup t :grain :authors :type-roles ("public")
+                :featured-link-field :name
+                :views (:main (:tables (:authors :posts)))
+                :fields (:name (:type :text
+                                :source (:view :main :table :authors
+                                         :column :name :agg :first))
+                         :total (:type :integer :sortable t
+                                 :source (:view :main :table :posts
+                                          :column :id :agg :count)))
+                :list-form (:fields t)))))
+    (pm-assert-signals-matching
+      (lambda () (compile-model (pm-minimal-types :extra-types extra)))
+      ":featured-link-field")))
 
 ;;
 ;; END Compile-time probes

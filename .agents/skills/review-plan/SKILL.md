@@ -173,7 +173,7 @@ $B --name rose item type=notes id=$NOTE_ID \
 
 Check: every field matches what you submitted; the note appears in the item's journal (the child region under the item's view-form, newest first).
 
-Report to Donnie: the item title and its state; the mode and round, and what triggered it (journal state or his instruction); **the findings themselves** — he reads them in the report, the note is the durable copy; the item's `public-url`; the contributors addition if any. Two writes, no transactions — the note insert stands even if the contributors update fails; say exactly what landed and what didn't.
+Report to Donnie: the item title and its state; the mode and round, and what triggered it (journal state or his instruction); **the findings themselves** — he reads them in the report, the note is the durable copy; a link to the item (its `public-url` when the row is public, otherwise the hash link `https://backlog.demo.data-ui.com/#/app?type=items&id=<uuid>`); the contributors addition if any. Two writes, no transactions — the note insert stands even if the contributors update fails; say exactly what landed and what didn't.
 
 ## Inputs
 

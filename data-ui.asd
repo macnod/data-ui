@@ -6,6 +6,7 @@
                 :3bmd-ext-code-blocks
                 :3bmd-ext-tables
                 :babel
+                :cl-base64
                 :cl-ppcre
                 :dc-ds
                 :dc-eclectic
@@ -13,6 +14,7 @@
                 :drakma
                 :fiveam
                 :hunchentoot
+                :ironclad
                 :jose
                 :local-time
                 :p-log
@@ -32,6 +34,7 @@
                                (:file "time-zone")
                                (:file "model")
                                (:file "backend")
+                               (:static-file "public-code.js")
                                (:file "public-pages")
                                (:file "rest")
                                (:file "eval-safely")

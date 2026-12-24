@@ -29,7 +29,7 @@ $B --name rose list type=items filters="$F" limit=1 \
   | jq '.result.records[0] | {id, title, status, "public-url"}'
 ```
 
-Take `title` (the display name the note's `item` reference submits — the uuid is not needed) and `public-url` (for the report).
+Take `title` (the display name the note's `item` reference submits) plus `id` and `public-url` for the report's link: the `public-url` when the item is public, otherwise the hash link `https://backlog.demo.data-ui.com/#/app?type=items&id=<uuid>` built from `id`.
 
 ### 3. Resolve the kind
 
@@ -84,7 +84,7 @@ $B --name rose item type=notes id=$NOTE_ID \
 
 Check: every field matches what you submitted. The note appears in the item's journal automatically (notes embed under the item's view-form, newest first).
 
-Report to Donnie: the item title, the note title, the summary, and the item's `public-url`. A single insert — if it failed for any other reason, nothing landed; report the error verbatim, no blind retries. The identity 500 is the one failure handled in-flow (step 5).
+Report to Donnie: the item title, the note title, the summary, and a link to the item (its `public-url` when the row is public, otherwise the hash link `https://backlog.demo.data-ui.com/#/app?type=items&id=<uuid>`). A single insert — if it failed for any other reason, nothing landed; report the error verbatim, no blind retries. The identity 500 is the one failure handled in-flow (step 5).
 
 ## Inputs
 

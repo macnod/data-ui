@@ -5285,9 +5285,8 @@ silently fail to project. Signals report-e otherwise."
         ~declaration-key ~field-key ~type-key))))
 
 (defun valid-public-metadata-type (type-key type-def declaration-key)
-  ":private: Reject public-metadata declarations (:author-field,
-:keywords-field) on :internal, :is-joiner, :tree, or :user-setting types.
-Signals report-e."
+  ":private: Reject public-metadata declarations on :internal, :is-joiner,
+:tree, or :user-setting types. Signals report-e."
   (dolist (flag '(:internal :is-joiner :tree :user-setting))
     (when (getf type-def flag)
       (report-e "valid-public-metadata-type"
@@ -5390,6 +5389,50 @@ included in :view-form. Signals report-e."
                (:join-table or :type :list) or a :type :text field."
               ~field-key ~type-key))))
       (valid-view-form-includes-field type-key type-def :keywords-field
+        field-key))))
+
+(defun valid-featured-link-field (type-key type-def)
+  ":private: A public record's featured link takes its URL from one stored
+text column in :view-form and its link text from the visible field label.
+Check the compiled :source too: a column can display another field's value."
+  (when (member :featured-link-field (u:plist-keys type-def))
+    (valid-public-metadata-type type-key type-def :featured-link-field)
+    (when (or (getf type-def :base) (getf type-def :built-in))
+      (report-e "valid-featured-link-field"
+        ":featured-link-field is not allowed on base or built-in type ~s."
+        ~type-key))
+    (let* ((field-key (getf type-def :featured-link-field))
+           (field-def (and (keywordp field-key)
+                        (u:tree-get type-def :fields field-key)))
+           (source (getf field-def :source))
+           (ui (getf field-def :ui))
+           (label (getf ui :label)))
+      (unless (and field-def (not (eq field-key :roles))
+                (not (getf field-def :base-field))
+                (eq (getf field-def :type) :text)
+                (eq (getf field-def :column) t)
+                (not (getf field-def :target))
+                (not (getf field-def :join-table)))
+        (report-e "valid-featured-link-field"
+          ":featured-link-field on type ~s must name a stored :type :text ~
+           field with :column t and no :target or :join-table, got ~s."
+          ~type-key ~field-key))
+      (unless (and (getf source :view)
+                (eq (or (getf source :table) type-key) type-key)
+                (eq (getf source :column) field-key)
+                (eq (getf source :agg) :first))
+        (report-e "valid-featured-link-field"
+          ":featured-link-field ~s on type ~s must read its own column ~
+           from a :view with :agg :first."
+          ~field-key ~type-key))
+      (unless (and (eq (getf ui :widget) :textbox)
+                (not (getf ui :hide-label))
+                (stringp label) (plusp (length (u:trim label))))
+        (report-e "valid-featured-link-field"
+          ":featured-link-field ~s on type ~s requires :widget :textbox ~
+           and a visible, non-blank :label."
+          ~field-key ~type-key))
+      (valid-view-form-includes-field type-key type-def :featured-link-field
         field-key))))
 
 (defun valid-page-description (type-key type-def)
@@ -5627,7 +5670,7 @@ the first violation."
       ":title-field is not allowed on rollup type ~s; usage ~
        events never target a rollup."
       ~type-key))
-  (dolist (key '(:author-field :keywords-field))
+  (dolist (key '(:author-field :keywords-field :featured-link-field))
     (when (u:has (u:plist-keys type-def) key)
       (report-e "valid-rollup-matrix"
         "~s is not allowed on rollup type ~s; rollups have no ~
@@ -6432,6 +6475,7 @@ matrix's own rejection is the check that names pages."
     ;; -- incompatible keys, rejected by key membership --
     (dolist (key '(:table :type :grain :views :children :via
                    :write-to :title-field :author-field :keywords-field
+                   :featured-link-field
                    :default-sort :page-description :page-description-open
                    :list-form :add-form :update-form))
       (when (member key keys)
@@ -7068,6 +7112,7 @@ legal. Signals report-e."
       (valid-title-field type-key final-def)
       (valid-author-field type-key final-def)
       (valid-keywords-field type-key final-def)
+      (valid-featured-link-field type-key final-def)
       (valid-path-field-widget type-key final-def)
       ;; Belt-only on today's rollup matrix (:target is forbidden on
       ;; rollup fields, so has-reference finds nothing); kept so a

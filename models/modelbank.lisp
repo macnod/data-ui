@@ -12,6 +12,9 @@
 ;;   without deploying it. The verdict appears beside the button; nothing is
 ;;   saved.
 ;;
+;; - Try the application: Enter the public demo URL to link to the running
+;;   app from the model's public page. Leave it blank for a private app.
+;;
 ;; - Deploy: Press the Deploy button to compile your model and put it into
 ;;   production.
 ;;
@@ -48,7 +51,7 @@
 ;;
 '(:title "Model Bank"
    :name "modelbank"
-   :version "0.5"
+   :version "0.6"
    :domain "modelbank-p.demo.data-ui.com"
    :domain-stg "modelbank.demo.data-ui.com"
    ;; WARNING: :repl must be nil in production
@@ -82,6 +85,7 @@
        :create :auto :update :auto :delete :auto :display t
        :type-roles ("models-user" "public")
        :default-sort (:name :asc)
+       :featured-link-field :app-url
        :views (:main (:tables (:models :images :ratings :users
                                :model-tags :tags))
                :tags (:tables (:tags)))
@@ -108,6 +112,12 @@
            :ui (:label "Model Description" :widget :markdown)
            :source (:view :main :column :description :agg :first)
            :column t :not-null nil :unique nil)
+         :app-url
+         (:type :text
+           :ui (:label "Try the application" :widget :textbox
+                :help "Full public demo URL. Leave blank for private apps.")
+           :source (:view :main :column :app-url :agg :first)
+           :column t :not-null nil)
          :model
          (:type :text :searchable t
            :ui (:label "Model Code" :widget :code)
@@ -160,7 +170,8 @@
                    :children ((:type :notes
                                :via :model
                                :sort (:noted-at :desc))))
-       :add-form (:fields (:name :description :model :images :tags :rating)))
+       :add-form (:fields (:name :description :app-url :model :images :tags
+                            :rating)))
 
      :images
      (:table t

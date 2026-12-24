@@ -546,11 +546,24 @@ while (( i < ${#a[@]} )); do
         rollout) mode=rollout ;;
         scale) mode=scale ;;
         exec) mode=exec ;;
+        logs) mode=logs ;;
     esac
     i=$((i+1))
 done
 last="${a[$(( ${#a[@]} - 1 ))]}"
 case "$mode" in
+    logs)
+        # The logs verb's knobs, logs alone: $STUB/kubectl-logs holds
+        # the log lines a `kubectl logs` call prints, and
+        # $STUB/kubectl-logs-exit the status it returns (a reader that
+        # failed on the site) — the twin of kubectl-exec-exit, which is
+        # exec's. A call with neither prints nothing and exits 0.
+        [[ -f "$STUB/kubectl-logs" ]] && cat "$STUB/kubectl-logs"
+        if [[ -f "$STUB/kubectl-logs-exit" ]]; then
+            read -r st < "$STUB/kubectl-logs-exit"
+            [[ "$st" =~ ^[0-9]+$ ]] && exit "$st"
+        fi
+        exit 0 ;;
     get)
         case "$*" in
             *"get ns -o name"*|*"get namespaces -o name"*)
@@ -1243,18 +1256,23 @@ EOF
 #!/bin/bash
 # journalctl fake over $STUB/journal/<unit> (one line per entry; the
 # cursor is the line count). A unit without a suffix means .service,
-# matching the systemctl stub's state files.
+# matching the systemctl stub's state files. Every call's argv is
+# recorded on $STUB/journalctl.log, as kubectl.log and psql.log record
+# theirs (the logs verb's tests read the reader's argv there). --user
+# and -M <user>@ are accepted and ignored: the fake holds one journal.
+# A plain read prints the unit's entries — the last N under -n N — and
+# -f changes nothing (nothing appends to the fake while it runs).
+echo "journalctl $*" >> "$STUB/journalctl.log"
 unit=""; after=""; showcursor=""; lines=""
 prev=""
 for a in "$@"; do
     case "$prev" in
         -u) unit="$a" ;;
         --after-cursor) after="${a#*:}" ;;
+        -n) lines="$a" ;;
     esac
     case "$a" in
         --show-cursor) showcursor=1 ;;
-        -n) : ;;
-        0) : ;;
     esac
     prev="$a"
 done
@@ -1268,7 +1286,13 @@ if [[ -n "$showcursor" ]]; then
 fi
 if [[ -n "$after" ]]; then
     tail -n +"$((after + 1))" "$f" 2>/dev/null
+    exit 0
 fi
+if [[ -n "$lines" ]]; then
+    tail -n "$lines" "$f" 2>/dev/null
+    exit 0
+fi
+cat "$f" 2>/dev/null
 exit 0
 EOF
 
@@ -3581,6 +3605,374 @@ test_psql_prd_relay_two_sites() {
     assert_eq "$(cat "$STUB/ssh.log")" "" "nothing goes through ssh"
     assert_contains "$(cat "$STUB/kubectl.log")" "kubectl exec -i -n dataui-backlog deploy/dataui-backlog-postgres" \
         "and the exec is local"
+}
+
+# ---------------------------------------------------------------------------
+# The logs verb: an app's log, read where it is written, under psql's
+# target grammar. No logs path asks anything, so these tests need
+# neither NO_TTY nor pty_run: NO_TTY is opt-in per invocation
+# (subject_exec), not a suite mode, and it guards the one thing a
+# confirmation needs — a controlling terminal to refuse on — which
+# this verb never asks for. The reader's argv is read from the stubs'
+# logs (journalctl.log, kubectl.log, ssh.log), and its entries come
+# through the journalctl stub's print path ($STUB/journal/<unit>,
+# seeded with sd_journal_append) and the kubectl stub's logs mode
+# ($STUB/kubectl-logs, $STUB/kubectl-logs-exit).
+# ---------------------------------------------------------------------------
+
+test_logs_target_grammar() {
+    # The target is required; dev: is refused in the verb's own words,
+    # before the parser; every other malformed shape is the parser's
+    # refusal, word for word; and every refusal is local.
+    : > "$STUB/journalctl.log"; : > "$STUB/kubectl.log"; : > "$STUB/ssh.log"
+    local out st
+    out=$(run_cli logs 2>&1); st=$?
+    (( st != 0 )) || fail "bare logs is a usage error"
+    assert_contains "$out" "Usage: data-ui logs <target> [reader flags...]"
+    expect_die "Unknown target qualifier 'a' in 'a:b'. Known qualifiers: stg, itm, prd." \
+        run_cli logs a:b -n 5
+    expect_die "a site qualifies a prd: address only" run_cli logs prod-2:stg:books
+    expect_die "the site comes first" run_cli logs prd:prod-2:backlog
+    expect_die "empty instance name after 'prod-2:prd:'" run_cli logs prod-2:prd:
+    expect_die "empty instance name after 'prd:'" run_cli logs prd:
+    expect_die "empty site before the colon" run_cli logs :x
+    expect_die "empty address after the site 'x:'" run_cli logs x:
+    expect_die "Invalid site 'Prod-2' in 'Prod-2:prd:x'" run_cli logs Prod-2:prd:x
+    expect_die "Invalid instance name '-x' in psql target 'prd:-x'" run_cli logs prd:-x
+    expect_die "Invalid instance name '-x' in psql target 'prod-2:prd:-x'" run_cli logs prod-2:prd:-x
+    # dev: — the verb's refusal, never the parser's
+    expect_die "'logs' serves no dev: target" run_cli logs dev:todos
+    assert_not_contains "$LAST_DIE_OUTPUT" "A psql target never names development" "not the parser's words"
+    # ... in an item's clone too, where the parser's dev arm has a refusal of its own
+    item_fixture
+    expect_die "'logs' serves no dev: target" run_item_cli "$ITEM_NAME" logs dev:todos
+    assert_not_contains "$LAST_DIE_OUTPUT" "A psql target never names development" "not the parser's words, in a clone"
+    assert_not_contains "$LAST_DIE_OUTPUT" "dev: address names the development database" "and not the item clone's dev refusal"
+    assert_eq "$(cat "$STUB/journalctl.log" "$STUB/kubectl.log" "$STUB/ssh.log")" "" \
+        "every refusal is local: no journalctl, no kubectl, no ssh"
+}
+
+test_logs_bare_name_chain() {
+    # A bare name resolves on this host: a host profile, then a
+    # production app on this site, then an item. The arm that answers
+    # says so on standard error; standard output is the reader's alone.
+    exec </dev/null
+    local out st err="$H/work/logs-stderr"
+    : > "$STUB/journalctl.log"; : > "$STUB/kubectl.log"; : > "$STUB/ssh.log"
+    # (1) a host profile
+    make_profile modelbank
+    sd_journal_append dataui@modelbank.service "modelbank line one" "modelbank line two"
+    out=$(run_cli logs modelbank -n 5 2>"$err"); st=$?
+    (( st == 0 )) || fail "logs modelbank reads the profile's log (exit ${st}): $(cat "$err")"
+    assert_eq "$out" "$(printf 'modelbank line one\nmodelbank line two')" "standard output is the journal's alone"
+    assert_contains "$(cat "$err")" \
+        "Reading the log of modelbank — a host profile on this host: journalctl -u dataui@modelbank" \
+        "the announcement names the arm, on standard error"
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl -u dataui@modelbank -n 5" "the system unit, with the flags"
+    assert_eq "$(cat "$STUB/kubectl.log")" "" "a profile answers before the cluster is asked"
+    # (2) a production app on this site
+    make_ns_fixture todos
+    printf 'todos line one\ntodos line two\n' > "$STUB/kubectl-logs"
+    out=$(run_cli logs todos --tail=5 2>"$err"); st=$?
+    (( st == 0 )) || fail "logs todos reads the app's log (exit ${st}): $(cat "$err")"
+    assert_eq "$out" "$(printf 'todos line one\ntodos line two')" "standard output is the container log's alone"
+    assert_contains "$(cat "$err")" \
+        "Reading the log of todos — production app on this site ($REAL_HOST): kubectl -n dataui-todos logs --container data-ui deploy/dataui-todos" \
+        "the announcement names the arm"
+    assert_contains "$(cat "$STUB/kubectl.log")" "get ns dataui-todos" "the cluster is asked"
+    assert_contains "$(cat "$STUB/kubectl.log")" \
+        "kubectl -n dataui-todos logs --container data-ui deploy/dataui-todos --tail=5" \
+        "the app's deployment, its app container, the flags"
+    # The order holds when two could answer: a profile of the name wins
+    # and the cluster is not asked.
+    : > "$STUB/kubectl.log"; : > "$STUB/journalctl.log"
+    make_profile todos 8150
+    expect_ok run_cli logs todos
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl -u dataui@todos" "a profile of the name answers before a production app"
+    assert_eq "$(cat "$STUB/kubectl.log")" "" "and the cluster is not asked"
+    # (3) an item: its name is profile-shaped and no profile, and the
+    # cluster answers NotFound for it
+    : > "$STUB/kubectl.log"; : > "$STUB/journalctl.log"
+    item_fixture
+    sd_journal_append "${ITEM_UNIT}.service" "item line one" "item line two"
+    out=$(run_cli logs "$ITEM_NAME" -n 20 2>"$err"); st=$?
+    (( st == 0 )) || fail "logs $ITEM_NAME reads the item's log (exit ${st}): $(cat "$err")"
+    assert_eq "$out" "$(printf 'item line one\nitem line two')" "standard output is the journal's alone"
+    assert_contains "$(cat "$err")" \
+        "Reading the log of ${ITEM_NAME} — item '${ITEM_NAME}': journalctl --user -u ${ITEM_UNIT}" \
+        "the announcement names the arm"
+    assert_contains "$(cat "$STUB/kubectl.log")" "get ns dataui-${ITEM_NAME}" "the cluster was asked first"
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl --user -u ${ITEM_UNIT} -n 20" "the item's unit, in the owner's user journal"
+    # Nothing matches — the stub's NotFound shape: the site-qualified
+    # hint, in resolve_prd_namespace's own two sentences
+    expect_die "No deployed instance 'nope' on this site (namespace dataui-nope not found in the cluster)." \
+        run_cli logs nope
+    assert_contains "$LAST_DIE_OUTPUT" "An app on another site is named with it: prod-2:prd:nope." "the hint"
+    # A bare name that is no profile, no local app and no item — one
+    # without the underscore — dies the same death, not the item
+    # resolver's.
+    expect_die "No deployed instance 'scenebook' on this site" run_cli logs scenebook
+    assert_contains "$LAST_DIE_OUTPUT" "An app on another site is named with it: prod-2:prd:scenebook."
+    assert_not_contains "$LAST_DIE_OUTPUT" "Invalid item" "the chain reaches \"nothing matches\", never resolve_item_folder's death"
+    # kubectl cannot ask: the production step is inconclusive. The death
+    # names the reason and still gives the hint, tempered — a cluster
+    # that cannot be asked is not an instance that is not deployed ...
+    touch "$STUB/kubectl-unreachable"
+    expect_die "kubectl could not ask the cluster about namespace dataui-nope (The connection to the server 127.0.0.1:6443 was refused" \
+        run_cli logs nope
+    assert_contains "$LAST_DIE_OUTPUT" "prod-2:prd:nope" "the hint stands"
+    assert_not_contains "$LAST_DIE_OUTPUT" "No deployed instance" "and is not read as not deployed"
+    # ... and an item still answers behind it
+    : > "$STUB/journalctl.log"
+    expect_ok run_cli logs "$ITEM_NAME"
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl --user -u ${ITEM_UNIT}" "the item arm answers behind an inconclusive production step"
+    rm "$STUB/kubectl-unreachable"
+    # The local-site skip: the marker and the deploy host at odds, and
+    # the namespace there to be found — the cluster is not asked, and
+    # the chain goes on to the item.
+    make_ns_fixture "$ITEM_NAME"
+    write_site_marker evo-x2
+    : > "$STUB/kubectl.log"; : > "$STUB/journalctl.log"
+    expect_ok env CLI_DEPLOY_HOST=prod-2 run_cli logs "$ITEM_NAME"
+    assert_eq "$(cat "$STUB/kubectl.log")" "" "off the deploy host the cluster is never asked, whatever its kubeconfig would answer"
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl --user -u ${ITEM_UNIT}" "the chain still answers through the item arm"
+    # With nothing else to answer, the skip is a could-not-ask, its reason named
+    expect_die "this host is evo-x2 and its deploy host is prod-2, so the cluster was not asked" \
+        env CLI_DEPLOY_HOST=prod-2 run_cli logs scenebook
+    assert_contains "$LAST_DIE_OUTPUT" "prod-2:prd:scenebook" "the hint stands, tempered"
+    assert_eq "$(cat "$STUB/kubectl.log")" "" "and still the cluster was not asked"
+}
+
+test_logs_prd_local_argv() {
+    # A prd: target is one kubectl logs call on the app's deployment and
+    # its app container, the caller's flags after it; the announcement
+    # is on standard error alone; the status is kubectl's. The
+    # resolver's three answers, and the deploy-host guard.
+    exec </dev/null
+    make_ns_fixture todos
+    local out st err="$H/work/logs-stderr" log
+    : > "$STUB/kubectl.log"; : > "$STUB/ssh.log"
+    printf 'todos line one\ntodos line two\n' > "$STUB/kubectl-logs"
+    out=$(run_cli logs prd:todos --tail=5 --previous 2>"$err"); st=$?
+    (( st == 0 )) || fail "logs prd:todos reads the app's log (exit ${st}): $(cat "$err")"
+    assert_eq "$out" "$(printf 'todos line one\ntodos line two')" "standard output is the container log's alone"
+    assert_contains "$(cat "$err")" \
+        "Reading the log of prd:todos — production app on this site ($REAL_HOST): kubectl -n dataui-todos logs --container data-ui deploy/dataui-todos" \
+        "the announcement, on standard error"
+    log=$(cat "$STUB/kubectl.log")
+    assert_contains "$log" "kubectl -n dataui-todos logs --container data-ui deploy/dataui-todos --tail=5 --previous" \
+        "the app's deployment, its app container named, the caller's flags"
+    assert_not_contains "$log" "dataui-todos-postgres" "the app's deployment, never the postgres one"
+    assert_eq "$(grep -c ' logs ' "$STUB/kubectl.log")" "1" "exactly one logs call"
+    assert_eq "$(cat "$STUB/ssh.log")" "" "no ssh"
+    # The status is kubectl's
+    echo 3 > "$STUB/kubectl-logs-exit"
+    run_cli logs prd:todos >/dev/null 2>&1; st=$?
+    assert_eq "$st" "3" "kubectl-logs-exit 3 comes back as the verb's status"
+    rm "$STUB/kubectl-logs-exit"
+    # --- the resolver's three answers
+    expect_die "No deployed instance 'nope' on this site (namespace dataui-nope not found in the cluster). An app on another site is named with it: prod-2:prd:nope." \
+        run_cli logs prd:nope
+    touch "$STUB/kubectl-unreachable"
+    expect_die "kubectl could not ask the cluster about namespace dataui-todos: The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?" \
+        run_cli logs prd:todos
+    assert_not_contains "$LAST_DIE_OUTPUT" "No deployed instance" "a cluster that cannot be asked is not an instance that is not deployed"
+    rm "$STUB/kubectl-unreachable"
+    # The deploy-host guard, before the cluster is asked — in the verb's
+    # own words
+    write_site_marker evo-x2
+    : > "$STUB/kubectl.log"
+    expect_die "logs with a prd: target must run on prod-2 (this is evo-x2)" \
+        env CLI_DEPLOY_HOST=prod-2 run_cli logs prd:todos
+    assert_eq "$(cat "$STUB/kubectl.log")" "" "the host guard refuses before kubectl is asked"
+    # A prefix naming this site is the local arm, with no ssh
+    : > "$STUB/ssh.log"
+    expect_ok env CLI_DEPLOY_HOST=evo-x2 run_cli logs evo-x2:prd:todos --tail=5
+    assert_contains "$LAST_OK_OUTPUT" "Reading the log of evo-x2:prd:todos — production app on this site (evo-x2)"
+    assert_eq "$(cat "$STUB/ssh.log")" "" "a prefix naming this site makes no ssh call"
+}
+
+test_logs_reader_argv() {
+    # The journalctl arms: a host profile by address, and an item — one
+    # reader call each, the caller's flags appended and no -f of the
+    # verb's; the profile arm never runs load_profile; and the entries
+    # come through.
+    exec </dev/null
+    make_staging_clone
+    local out st err="$H/work/logs-stderr"
+    : > "$STUB/journalctl.log"; : > "$STUB/kubectl.log"; : > "$STUB/systemctl.log"
+    make_profile modelbank
+    sd_journal_append dataui@modelbank.service "modelbank line one" "modelbank line two"
+    out=$(run_cli logs stg:modelbank -n 50 2>"$err"); st=$?
+    (( st == 0 )) || fail "logs stg:modelbank reads the profile's log (exit ${st}): $(cat "$err")"
+    assert_eq "$out" "$(printf 'modelbank line one\nmodelbank line two')" "the entries come through"
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl -u dataui@modelbank -n 50" "the system unit, with the flags"
+    assert_contains "$(cat "$err")" \
+        "Reading the log of stg:modelbank — host profile 'modelbank': journalctl -u dataui@modelbank"
+    assert_not_contains "$(cat "$err")" "Routing to the staging checkout" "logs never routes, with a staging clone there to route to"
+    # The arm's read-only property, pinned: load_profile never ran in
+    # the invoking checkout. It bites because the arm runs from the
+    # canonical root — DB_INIT_SQL is the relative tests/init.sql, and
+    # the seed leaves that file out — where load_profile's last line
+    # would have written it.
+    assert_no_file "$H/devclone/tests/init.sql" "load_profile never ran in the invoking checkout"
+    # The item arm: the owner's form and the member's
+    item_fixture
+    : > "$STUB/journalctl.log"
+    sd_journal_append "${ITEM_UNIT}.service" "item line one" "item line two"
+    out=$(run_item_cli "$ITEM_NAME" logs "itm:$ITEM_NAME" -n 20 2>"$err"); st=$?
+    (( st == 0 )) || fail "logs itm:$ITEM_NAME reads the item's log (exit ${st}): $(cat "$err")"
+    assert_eq "$out" "$(printf 'item line one\nitem line two')" "the entries come through"
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl --user -u ${ITEM_UNIT} -n 20" "the owner's own manager, the flags appended"
+    echo "997 997 loopuser" > "$STUB/item-owner"
+    expect_ok run_cli logs "itm:$ITEM_NAME" -n 20
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl --user -M loopuser@ -u ${ITEM_UNIT} -n 20" "a member reads the owner's manager, by name"
+    echo "4242 4242 UNKNOWN" > "$STUB/item-owner"
+    expect_ok run_cli logs "itm:$ITEM_NAME"
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl --user -M 4242@ -u ${ITEM_UNIT}" "an owner without a name is called by its uid"
+    rm "$STUB/item-owner"
+    assert_not_contains "$(cat "$STUB/journalctl.log")" " -f" "no follow unless one was typed: a headless read returns"
+    expect_ok run_cli logs "itm:$ITEM_NAME" -f -n 50
+    assert_eq "$(tail -1 "$STUB/journalctl.log")" "journalctl --user -u ${ITEM_UNIT} -f -n 50" "a typed -f is the caller's"
+    # The arms' deaths keep psql's shapes
+    expect_die "Unknown profile 'nosuch'. Available: " run_cli logs stg:nosuch
+    expect_die "Invalid profile name '-x'" run_cli logs stg:-x
+    expect_die "Unknown item 'nope_x' for a logs target itm:nope_x" run_cli logs itm:nope_x
+    expect_die "Invalid item 'scenebook': an item's short name is <agent-config>_<item-slug>." run_cli logs itm:scenebook
+    assert_eq "$(cat "$STUB/systemctl.log")" "" "no unit is asked of anyone's manager"
+    assert_eq "$(cat "$STUB/kubectl.log")" "" "and no cluster"
+}
+
+test_logs_prd_relay_two_sites() {
+    # <site>:prd:<instance> naming this site is the local arm with no
+    # ssh. Naming another site, it is relayed to that site's production
+    # clone — the identity check first, then one relay — and nothing is
+    # asked on the way: no FORCE, no terminal, no confirmation. The
+    # site's answer and its status come back.
+    exec </dev/null
+    site_copy_fixture
+    make_ns_fixture todos
+    make_ns_fixture backlog
+    printf 'backlog line one\nbacklog line two\n' > "$STUB/kubectl-logs"
+    local out st log err="$H/work/logs-stderr"
+    # --- the site naming this host: local, no ssh
+    : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"
+    expect_ok env CLI_DEPLOY_HOST=evo-x2 run_cli logs evo-x2:prd:todos --tail=5
+    assert_eq "$(cat "$STUB/ssh.log")" "" "a prefix naming this site makes no ssh call"
+    assert_contains "$(cat "$STUB/kubectl.log")" "kubectl -n dataui-todos logs --container data-ui deploy/dataui-todos --tail=5" \
+        "and reads dataui-todos here"
+    # --- another site
+    : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"
+    out=$(run_cli logs prod-2:prd:backlog --tail=5 2>"$err"); st=$?
+    (( st == 0 )) || fail "the relay reads the site's log (exit ${st}): $(cat "$err")"
+    assert_eq "$out" "$(printf 'backlog line one\nbacklog line two')" "through a pipe, standard output is the reader's alone"
+    assert_contains "$(cat "$err")" \
+        "Reading the log of prod-2:prd:backlog — production app on site prod-2, relayed over ssh (namespace dataui-backlog, deployment dataui-backlog)" \
+        "the announcement, on standard error"
+    log=$(cat "$STUB/ssh.log")
+    assert_eq "$(wc -l <<< "$log")" "2" "one identity check and one relay"
+    assert_contains "$log" 'snapshot\ site\ id' "the site is checked first"
+    assert_contains "$log" 'logs\ prod-2:prd:backlog\ --tail=5' "then the verb runs there: the site-qualified target, the flags"
+    local id_at relay_at
+    id_at=$(grep -n 'snapshot\\ site\\ id' "$STUB/ssh.log" | head -1 | cut -d: -f1)
+    relay_at=$(grep -n 'logs\\ prod-2:prd:backlog' "$STUB/ssh.log" | head -1 | cut -d: -f1)
+    if [[ -z "$id_at" || -z "$relay_at" ]] || (( id_at >= relay_at )); then
+        fail "the identity check must precede the relay (ssh.log lines ${id_at:-?} and ${relay_at:-?})"
+    fi
+    assert_not_contains "$(sed -n "${relay_at}p" "$STUB/ssh.log")" '-t\ prod-2' \
+        "no -t: standard input is not a terminal"
+    assert_contains "$(cat "$STUB/kubectl.log")" "kubectl -n dataui-backlog logs --container data-ui deploy/dataui-backlog --tail=5" \
+        "the reader is the site's own, on dataui-backlog"
+    assert_not_contains "$(cat "$STUB/kubectl.log")" "dataui-todos" "and none on a local namespace"
+    # A non-zero remote exit: the caveat line, and the site's status
+    echo 3 > "$STUB/kubectl-logs-exit"
+    out=$(run_cli logs prod-2:prd:backlog --tail=5 2>"$err"); st=$?
+    assert_eq "$st" "3" "the site's reader status is the verb's"
+    assert_contains "$(cat "$err")" \
+        "logs on 'prod-2' exited 3 — the site's own answer is above. A site whose production clone predates the logs verb refuses it until its next deploy updates that clone." \
+        "the caveat, on standard error"
+    rm "$STUB/kubectl-logs-exit"
+    # --- what this side can see: an unreachable site, a stale alias
+    touch "$STUB/ssh-unreachable"
+    expect_die "Cannot reach 'prod-2' via ssh" run_cli logs prod-2:prd:backlog
+    rm "$STUB/ssh-unreachable"
+    printf 'prod-9\n' > "$H/sites/prod-2/site"
+    expect_die "Site 'prod-2' is 'prod-9' (its own marker)" run_cli logs prod-2:prd:backlog
+    printf 'prod-2\n' > "$H/sites/prod-2/site"
+    # --- what it cannot: an instance the site does not hold is the far
+    # side's answer — relayed once, refused there with the plain
+    # refusal (the target already names its site), the hint line after
+    : > "$STUB/ssh.log"
+    out=$(run_cli logs prod-2:prd:nope 2>"$H/residual.err"); st=$?
+    (( st != 0 )) || fail "an instance the site does not hold must fail"
+    assert_eq "$out" "" "and standard output stays empty"
+    out=$(cat "$H/residual.err")
+    assert_eq "$(wc -l < "$STUB/ssh.log")" "2" "the identity check, then relayed once"
+    assert_contains "$out" "No deployed instance 'nope' on this site (namespace dataui-nope not found in the cluster)." \
+        "the far side's refusal comes back, on standard error"
+    assert_not_contains "$out" "An app on another site is named with it" "a prefixed target gets the plain refusal"
+    assert_contains "$out" "logs on 'prod-2' exited" "and the hint line follows"
+    # --- on prod-2 itself: the boundary passes, nothing goes through
+    # ssh, and the reader is local
+    write_site_marker prod-2
+    : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"
+    expect_ok run_prod2 logs prod-2:prd:backlog --tail=5
+    assert_not_contains "$LAST_OK_OUTPUT" "production-only" "the boundary passes a prd: target"
+    assert_eq "$(cat "$STUB/ssh.log")" "" "nothing goes through ssh"
+    assert_contains "$(cat "$STUB/kubectl.log")" "kubectl -n dataui-backlog logs --container data-ui deploy/dataui-backlog --tail=5" \
+        "and the reader is local"
+}
+
+test_logs_boundary_prod2() {
+    # On a production-only site the boundary takes logs as it takes
+    # psql: production work is the site's own, everything else is an
+    # evo-x2 verb. A bare profile name, stg:, itm: and dev: die at the
+    # boundary; evo-x2:prd:<instance> dies with the site rule, in the
+    # verb's own words; prd:* and another production site's *:prd:*
+    # pass. A bare `logs` is not among them: the empty operand passes
+    # to the usage error, as psql's does.
+    make_staging_clone
+    write_site_marker prod-2
+    make_ns_fixture todos
+    printf 'todos line one\n' > "$STUB/kubectl-logs"
+    local out st shape
+    for shape in "logs books" "logs stg:books" "logs itm:x" "logs dev:books"; do
+        : > "$STUB/kubectl.log"; : > "$STUB/ssh.log"; : > "$STUB/journalctl.log"
+        out=$(run_prod2 $shape 2>&1); st=$?
+        (( st != 0 )) || fail "production-only must refuse: ${shape}"
+        assert_contains "$out" "is an evo-x2 verb" "refusal message for: ${shape}"
+        assert_eq "$(cat "$STUB/kubectl.log" "$STUB/ssh.log" "$STUB/journalctl.log" | wc -l)" "0" \
+            "no reader and no ssh for: ${shape}"
+    done
+    : > "$STUB/ssh.log"
+    out=$(run_prod2 logs evo-x2:prd:scenebook 2>&1); st=$?
+    (( st != 0 )) || fail "a logs target naming evo-x2 must be refused here"
+    assert_contains "$out" "never with evo-x2" "the site rule's message"
+    assert_contains "$out" "logs on 'evo-x2:prd:<instance>' is refused here" "in the verb's own words"
+    assert_eq "$(cat "$STUB/ssh.log" | wc -l)" "0" "no ssh"
+    out=$(run_prod2 logs 2>&1); st=$?
+    (( st != 0 )) || fail "bare logs is a usage error here too"
+    assert_not_contains "$out" "production-only" "the boundary lets an empty operand through"
+    assert_contains "$out" "Usage: data-ui logs <target> [reader flags...]" "to the usage error"
+    # prd:* passes — the site's own work — and reads locally
+    : > "$STUB/ssh.log"; : > "$STUB/kubectl.log"
+    for shape in "prd:todos" "prod-2:prd:todos"; do
+        out=$(run_prod2 logs "$shape" --tail=5 2>"$H/work/prod2-stderr"); st=$?
+        (( st == 0 )) || fail "logs $shape runs on prod-2 (exit ${st}): $(cat "$H/work/prod2-stderr")"
+        assert_not_contains "$(cat "$H/work/prod2-stderr")" "production-only" "a logs $shape target passes the boundary"
+        assert_eq "$out" "todos line one" "and reads the site's own app"
+        assert_contains "$(cat "$H/work/prod2-stderr")" "production app on this site (prod-2)"
+    done
+    assert_eq "$(cat "$STUB/ssh.log")" "" "a prefix naming this site makes no ssh call"
+    assert_contains "$(cat "$STUB/kubectl.log")" "kubectl -n dataui-todos logs --container data-ui deploy/dataui-todos --tail=5"
+    # Another production site passes too, and dies inside the verb (no
+    # such site here) — never on the boundary.
+    export STUB_NO_SSH_EXEC=1
+    out=$(run_prod2 logs prod-3:prd:todos 2>&1); st=$?
+    (( st != 0 )) || fail "a site that does not answer must fail"
+    assert_not_contains "$out" "production-only" "another production site is not refused at the boundary"
+    assert_contains "$out" "did not answer the site protocol" "it dies inside the verb (no such site here)"
+    unset STUB_NO_SSH_EXEC
 }
 
 # ---------------------------------------------------------------------------
@@ -8232,6 +8624,12 @@ main() {
     t psql_addresses_never_route
     t psql_prd_session_runs_in_the_pod
     t psql_prd_relay_two_sites
+    t logs_target_grammar
+    t logs_bare_name_chain
+    t logs_prd_local_argv
+    t logs_reader_argv
+    t logs_prd_relay_two_sites
+    t logs_boundary_prod2
 
     t item_ports_profile_create_skips_item_ports
     t item_create_allocates_and_writes_once

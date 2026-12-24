@@ -175,7 +175,7 @@ $B --name rose item type=notes id=$EVENT_ID \
 
 Check: item `status` is the new state; `updated-at` bumped; contributors include you when the 40+ rule fired; the event's title/author/date are right; when step 5b ran, the tally note names the parent.
 
-Report to Donnie: the item title, **old → new** status, the contributors addition (if any), the event referenced by title (on a re-entry, the pass stamped — `→ <state> (pass N)`); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the note already stood — and how many Land notes the parent holds); and the item's `public-url`. No transactions — if the event insert failed, the status change stands; if step 5b's parent lookup or note insert failed, the status change and the event stand; say exactly what landed and what didn't.
+Report to Donnie: the item title, **old → new** status, the contributors addition (if any), the event referenced by title (on a re-entry, the pass stamped — `→ <state> (pass N)`); when the item is a child, the parent's tally (`Land: <item>` on the parent — an earlier stamp's date when the note already stood — and how many Land notes the parent holds); and a link to the item (its `public-url` when the row is public, otherwise the hash link `https://backlog.demo.data-ui.com/#/app?type=items&id=<uuid>`). No transactions — if the event insert failed, the status change stands; if step 5b's parent lookup or note insert failed, the status change and the event stand; say exactly what landed and what didn't.
 
 ## Inputs
 

@@ -135,9 +135,9 @@ $B --name rose item type=items id=$ITEM_ID \
       contributors, roles, "public-url"}'
 ```
 
-Check: `public-url` present; `roles` contains backlog-agents and contributors but **not** public (new items are private by default — admin and your own exclusive role are hidden from your view, which is expected); slot/status/tags/contributors match what you submitted. Verify the event the same way (`type=notes`): title, kind, author, and date match what you submitted. When the overflow path ran, verify the Details note the same way: every field matches what you submitted (title Details, kind Note, your summary, the full body).
+Check: `public-url` is null (the app attaches the key only to rows a guest can read, so a value means the item is public — report it); `roles` contains backlog-agents and contributors but **not** public (new items are private by default — admin and your own exclusive role are hidden from your view, which is expected); slot/status/tags/contributors match what you submitted. Verify the event the same way (`type=notes`): title, kind, author, and date match what you submitted. When the overflow path ran, verify the Details note the same way: every field matches what you submitted (title Details, kind Note, your summary, the full body).
 
-Report to Donnie: the title, the slot with its neighbors (the items before and after), the public-url, and confirmation of the Created event. When the overflow path ran, also report that the description was filed as a summary with the full details in the Details note — give the body's word count. If anything failed mid-way, say exactly what landed and what didn't (no transactions — the item insert stands even if the event or Details-note insert fails).
+Report to Donnie: the title, the slot with its neighbors (the items before and after), a hash link to the item (`https://backlog.demo.data-ui.com/#/app?type=items&id=<uuid>` — a new item is private and has no `public-url`), and confirmation of the Created event. When the overflow path ran, also report that the description was filed as a summary with the full details in the Details note — give the body's word count. If anything failed mid-way, say exactly what landed and what didn't (no transactions — the item insert stands even if the event or Details-note insert fails).
 
 ## Inputs
 

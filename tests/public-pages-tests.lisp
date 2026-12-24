@@ -2288,6 +2288,37 @@ plist of inserted ids."
   (is (null (guest-page-record :script)))
   (is (null (guest-page-record :posts))))
 
+(defun pp-assert-code-module (response)
+  "The one executable script must match the sole CSP script source,
+  computed from the actual bytes between the delivered tags."
+  (let* ((html (third response))
+         (csp (pp-header (second response) "Content-Security-Policy"))
+         (tag "<script type=\"module\">")
+         (pos (search tag html))
+         (end (and pos (search "</script>" html :start2 pos))))
+    (is (= 1 (pp-media-count tag html)))
+    (is (= 2 (pp-media-count "<script" html)))
+    (is-true (pp-media-json-ld html))
+    (is-true end)
+    (when end
+      (let* ((js (subseq html (+ pos (length tag)) end))
+             (hash (ironclad:digest-sequence :sha256
+                     (b:string-to-octets js :encoding :utf-8))))
+        (is (equal (format nil "script-src 'sha256-~a'"
+                     (cl-base64:usb8-array-to-base64-string hash))
+              (find-if (lambda (s) (u:starts-with s "script-src"))
+                (re:split "; " csp))))))))
+
+(test pp-page-code-policy
+  (pp-assert-code-module (pp-route :get "/p/colophon/"))
+  (let ((*top-level-settings*
+          (list* :landing-page :colophon *top-level-settings*)))
+    (pp-assert-code-module (pp-route :get "/p/")))
+  (let ((root (pp-route :get "/p/")))
+    (is (= 1 (pp-media-count "<script" (third root))))
+    (is (null (search "script-src"
+                (pp-header (second root) "Content-Security-Policy"))))))
+
 (test pp-page-body
   (let ((home (render-root-document :origin *pp-origin*)))
     (is (search "<h1>Welcome to the test site</h1>" home))
@@ -2303,8 +2334,9 @@ plist of inserted ids."
     (is (search "<dt>Rating</dt><dd>4</dd>" col))
     (is (search (format nil "<dt>Notes</dt><dd class=\"prewrap\">line one~%line two</dd>")
           col))
-    (is (search "<dt></dt><dd><pre><code>(defun f () 1)</code></pre></dd>"
-          col))
+    (is (search "<pre><code>(defun f () 1)</code></pre>" col))
+    (is (search "Copy Code</button>" col))
+    (is (null (search ">Snippet<" col)))
     (is (search "<dt>Level</dt><dd>advanced</dd>" col))
     (is (search "<dt>Published</dt><dd>Yes</dd>" col))
     (is-true (and dl1 md dl2 (< dl1 md dl2))))
@@ -2558,22 +2590,26 @@ directly rather than followed by drakma."
 (defparameter *pp-code-notes* (format nil "line one~%line two"))
 
 (defun pp-code-seed ()
-  "Seed the public-code-test fixture: two public snippets. Returns
-an id plist (:lisp :markup)."
+  "Seed two public listings and one record with Markdown code only."
   (flet ((snippet (name &rest data)
             (be-insert :snippets (list* :name name data)
               "admin" :roles '("public"))))
     (list
       :lisp (snippet "Lisp snippet"
               :body "A *small* function."
+              :demo-url "https://demo.example/test?a=1&b=2"
               :model *pp-code-source*
               :patch "(defvar *n* 1)"
               :notes *pp-code-notes*
               :level "advanced")
       :markup (snippet "Markup snippet"
                 :body "Angles and quotes."
-                :model "<b> & \"q\" it's"
-                :level "basic"))))
+                :model (format nil "<b> & \"q\" it's~c~%</code><script>"
+                         #\Return)
+                :level "basic")
+      :plain (snippet "Markdown only"
+               :body (format nil "```lisp~%(+ 1 2)~%```")
+               :model "   "))))
 
 (def-suite public-code-suite
   :description
@@ -2591,23 +2627,23 @@ an id plist (:lisp :markup)."
   (let* ((article (pp-code-article :lisp))
          (dl (search "<dl class=\"fields\">" article))
          (md (search "<p>A <em>small</em> function.</p>" article))
-         (model (search "<dt>Model Code</dt>" article))
-         (patch (search "<dt></dt><dd><pre><code>" article))
+         (model (search ">Model Code<" article))
+         (patch (search "<pre><code>(defvar *n* 1)" article))
          (notes (search "<dt>Notes</dt>" article))
          (level (search "<dt>Level</dt>" article)))
-    ;; :code — escaped text in <pre><code>, the page document's markup
+    ;; The full source is present without executing the module. Each
+    ;; listing gets a button, even when its field label is hidden.
     (is (search
-          (format nil "<dt>Model Code</dt><dd><pre><code>~a</code></pre></dd>"
-            *pp-code-source*)
+          (format nil "<pre><code>~a</code></pre>" *pp-code-source*)
           article))
+    (is (= 2 (pp-media-count "hidden>Copy Code</button>" article)))
+    (is (= 2 (pp-media-count "<dd class=\"listing\">" article)))
     ;; :textarea — the page document's prewrap cell
     (is (search
           (format nil "<dt>Notes</dt><dd class=\"prewrap\">~a</dd>"
             *pp-code-notes*)
           article))
-    ;; :hide-label t keeps an empty <dt></dt> cell (the shared printer)
-    (is (search "<dt></dt><dd><pre><code>(defvar *n* 1)</code></pre></dd>"
-          article))
+    (is (null (search "Patch" article)))
     ;; every other widget: the plain row it had before
     (is (search "<dt>Level</dt><dd>advanced</dd>" article))
     ;; one <dl>, after the markdown body, rows in View-form order
@@ -2623,14 +2659,14 @@ an id plist (:lisp :markup)."
     ;; the value is text, never markup
     (is (search
           (concatenate 'string
-            "<dt>Model Code</dt><dd><pre><code>&lt;b&gt; &amp; "
-            "&quot;q&quot; it&#39;s</code></pre></dd>")
+            "<pre><code>&lt;b&gt; &amp; &quot;q&quot; it&#39;s&#13;"
+            (string #\Newline) "&lt;/code&gt;&lt;script&gt;</code></pre>")
           article))
-    ;; the JSON-LD block stays the page's only <script>
-    (is (= 1 (length (re:all-matches-as-strings "<script" html))))
+    (is (null (search "<script" article)))
+    (is (= 2 (pp-media-count "<script" html)))
     ;; NULL :patch / :notes contribute no row
     (is (= 1 (pp-media-count "<pre><code>" article)))
-    (is (null (search "<dt></dt>" article)))
+    (is (= 1 (pp-media-count "Copy Code</button>" article)))
     (is (null (search "<dt>Notes</dt>" article)))))
 
 (test pp-code-scalar-field-row-p
@@ -2654,12 +2690,13 @@ an id plist (:lisp :markup)."
                   :notes *pp-code-notes* :level "advanced"))
         (def (lambda (key)
                (u:tree-get *compiled-model* :snippets :fields key))))
-    (is (equal
-          (format nil "<dt>Model Code</dt><dd><pre><code>~a</code></pre></dd>"
-            *pp-code-source*)
-          (render-field-row :snippets :model (funcall def :model) fields)))
-    (is (equal "<dt></dt><dd><pre><code>x</code></pre></dd>"
-          (render-field-row :snippets :patch (funcall def :patch) fields)))
+    (let ((model (render-field-row :snippets :model (funcall def :model)
+                   fields))
+          (patch (render-field-row :snippets :patch (funcall def :patch)
+                   fields)))
+      (is (search ">Model Code<" model))
+      (is (search "<pre><code>x</code></pre>" patch))
+      (is (null (search "Patch" patch))))
     (is (equal
           (format nil "<dt>Notes</dt><dd class=\"prewrap\">~a</dd>"
             *pp-code-notes*)
@@ -2674,13 +2711,38 @@ an id plist (:lisp :markup)."
           ;; clear-to-NULL: no row, no label, no box
           (be-update :snippets id (list :model nil) "admin")
           (let ((article (pp-code-article :lisp)))
-            (is (null (search "<dt>Model Code</dt>" article)))
+            (is (null (search "Model Code" article)))
             (is (= 1 (pp-media-count "<pre><code>" article)))))
       (be-update :snippets id (list :model *pp-code-source*) "admin"))))
 
 (test pp-code-route
-  (let ((r (pp-route :get
-              (format nil "/p/snippets/~a" (getf *fixture* :lisp)))))
+  (let* ((path (format nil "/p/snippets/~a" (getf *fixture* :lisp)))
+         (r (pp-route :get path)))
     (is (equal 200 (first r)))
     (is (equal :html (fourth r)))
-    (is (search "<dt>Model Code</dt><dd><pre><code>" (third r)))))
+    (pp-assert-code-module r)
+    (is (equal (second r) (second (pp-route :head path)))))
+  ;; Neither a Markdown fence nor an empty :code field opts a page in.
+  (let* ((path (format nil "/p/snippets/~a" (getf *fixture* :plain)))
+         (r (pp-route :get path)))
+    (is (search "<code class=\"language-lisp\">" (third r)))
+    (is (= 1 (pp-media-count "<script" (third r))))
+    (is (null (search "Copy Code" (third r))))
+    (is (null (search "script-src"
+                (pp-header (second r) "Content-Security-Policy"))))))
+
+(test pp-featured-link
+  (let* ((article (pp-code-article :lisp))
+         (link (search "href=\"https://demo.example/test?a=1&amp;b=2\""
+                 article)))
+    (is-true (and link (< link (search "A <em>small" article))))
+    (is (= 1 (pp-media-count "demo.example" article)))
+    (is (= 1 (pp-media-count "Try &amp; explore" article)))
+    (is (search "target=\"_blank\" rel=\"noopener noreferrer\"" article)))
+  (dolist (url '(nil :null " " "//example.org/" "javascript:alert(1)"
+                 "https://user@example.org" "https:///missing-host"
+                 "https://example.org/x y" "/p/not-an-external-link"))
+    (let ((article (render-record-body :snippets
+                     (list :record (list :name "No link" :demo-url url)))))
+      (is (null (search "<a " article)))
+      (is (null (search "Try &amp; explore" article))))))

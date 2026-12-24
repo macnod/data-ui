@@ -176,6 +176,48 @@ psql [target] [psql options...]
     target with a colon) never routes to the staging checkout; a bare
     profile name still does.
 
+logs <target> [reader flags...]
+    Reads an app's log where it is written, under psql's target
+    grammar, and asks nothing: the verb only reads, so there is no
+    confirmation, no FORCE and no terminal to have — scripts and
+    agents run it as it stands. One line on standard error names the
+    arm that answered and the reader it runs; standard output is the
+    reader's alone. A target is one of:
+        modelbank                  a host profile: journalctl -u dataui@modelbank
+        stg:modelbank              the same profile, by address
+        itm:simple-plan-sg_fix-eq  any item's app: its owner's user journal
+        prd:scenebook              a production app on this site: kubectl logs
+        prod-2:prd:backlog         a production app on another site, relayed over ssh
+    A bare name resolves on this host, in order: a host profile, a
+    production app on this site (the cluster is asked — skipped where
+    this host is not its deploy host), an item. When nothing matches,
+    the refusal names the other-site spelling: on evo-x2, 'logs
+    backlog' says to try 'logs prod-2:prd:backlog'. The script holds
+    no list of sites, so it never guesses one.
+    What follows the target is the reader's own, passed through as
+    typed: kubectl logs flags on the prd arms (-f, --tail=N,
+    --since=1h, --previous), journalctl flags on the profile and item
+    arms (-f, -n; the unit is the verb's). Nothing is defaulted — no
+    -f, no tail window — so a bare 'logs prd:<name>' streams the whole
+    container log, and that log is a rotating tail: a busy instance
+    keeps about four minutes of it at debug severity (docs/deployment.md,
+    Reading the app logs). The verb exits with the reader's status.
+    dev: is refused. The development REPL's structured log is not its
+    terminal but a file — LOG_FILE, by default tests/repl.log in the
+    checkout the REPL was started from — and no target names a
+    checkout's REPL: read the file where it stands.
+    Each arm needs what its reader needs of the invoking account:
+    cluster access for a prd: app on this site (kubectl reaches the
+    API server: typed on the deploy host), the site's ssh Host alias
+    for one on another site, read access to the profile's profile.env
+    for a profile, journal read access for an item (the owner's user
+    journal: the owner, or an account systemd-journal admits).
+    Through a pipe the relay keeps standard output the reader's alone.
+    Typed at a terminal it does not: the relay's ssh is given a pty
+    (standard input is a terminal), which merges the site's standard
+    error into its standard output and ends every line CRLF — capture
+    through a pipe or a file, or expect the site's note lines in it.
+
 e-demo start <profile> [--from <snapshot>]
 e-demo stop <profile>
 e-demo reset [profile...]
@@ -2196,40 +2238,76 @@ function confirm_terminal {
     [[ "$reply" == "$to_type" ]] || die "Confirmation did not match; aborting."
 }
 
+function prd_app_here {
+    # prd_app_here NAME — is the production app NAME deployed on this
+    # site? The cluster's own answer about namespace dataui-<name>,
+    # read for its REASON and never for its status alone, as a status
+    # this shell can branch on: 0 found; 1 not here (the API's reason
+    # word NotFound); 2 could not ask — no cluster access, a dead API
+    # server: the common case in an item's clone — with kubectl's text
+    # in PRD_PROBE_REASON. The standing call (resolve_prd_address)
+    # discards kubectl's text and answers every failure alike; a verb
+    # that reports to a person must tell NOT DEPLOYED HERE from
+    # KUBECTL COULD NOT ASK. Off the deploy host the cluster is not
+    # asked at all (2, and that for the reason): a kubeconfig on some
+    # other host would answer about some other cluster. One function,
+    # so that discrimination is written once — the prd: arms die on
+    # it, the bare-name chain of `logs` falls through on it. Call it
+    # in the shell that reads PRD_PROBE_REASON, never in $( ).
+    PRD_PROBE_REASON=""
+    local name="$1" out
+    if [[ "$(local_site)" != "$DEPLOY_HOST" ]]; then
+        PRD_PROBE_REASON="this host is $(local_site) and its deploy host is ${DEPLOY_HOST}, so the cluster was not asked"
+        return 2
+    fi
+    out=$(kubectl get ns "dataui-${name}" 2>&1) && return 0
+    PRD_PROBE_REASON="$out"
+    [[ "$out" == *NotFound* ]] && return 1
+    return 2
+}
+
+function resolve_prd_namespace {
+    # resolve_prd_namespace NAME [SITE] WHAT — what a verb needs of a
+    # prd:<name> before it touches the app on this site: PRD_NAMESPACE.
+    # resolve_prd_psql_target's first half, extracted for `logs` (both
+    # call it; psql's adds PRD_PG_DEPLOY). In this order: the instance
+    # grammar, before the name reaches a kubectl argument; haproxy_env,
+    # then the deploy-host guard under the caller's WHAT (DEPLOY_HOST is
+    # exported by scripts/lib/checkout.sh, and haproxy_env keeps a
+    # pre-set value: the guard compares the two as they will stand);
+    # then the cluster's own answer (prd_app_here), read for its reason:
+    # NOT DEPLOYED HERE — the API's reason word NotFound — from KUBECTL
+    # COULD NOT ASK. A bare prd:<name> that is not deployed here gets
+    # the pointer to the site-qualified spelling; a prefixed target
+    # (SITE non-empty) names its site already, and relayed it runs as
+    # one, so it gets the plain refusal.
+    local name="$1" site="${2:-}" what="$3" st=0
+    psql_valid_instance "$name" "$PSQL_TARGET"
+    haproxy_env
+    require_haproxy_host "$what"
+    prd_app_here "$name" || st=$?
+    if (( st == 1 )); then
+        local hint=""
+        [[ -n "$site" ]] || hint=" An app on another site is named with it: prod-2:prd:${name}."
+        die "No deployed instance '${name}' on this site (namespace dataui-${name} not found in the cluster).${hint}"
+    fi
+    (( st == 0 )) \
+        || die "kubectl could not ask the cluster about namespace dataui-${name}: ${PRD_PROBE_REASON}"
+    PRD_NAMESPACE="dataui-${name}"
+}
+
 function resolve_prd_psql_target {
     # resolve_prd_psql_target NAME [SITE] — what a psql session needs of
     # prd:<name>: PRD_NAMESPACE and PRD_PG_DEPLOY, the two names
     # resolve_prd_address pins. None of the rest of that resolver: no
     # NodePort, no password read (the pod carries its own), no files PV,
-    # no cd. In this order: the instance grammar, before the name reaches
-    # a kubectl argument; haproxy_env, then the deploy-host guard
-    # (DEPLOY_HOST is exported only inside haproxy_env — a guard called
-    # before it dies on an unset DEPLOY_HOST on the correct machine);
-    # then the cluster's own answer, which is read for its REASON and
-    # never for its status alone. The standing call
-    # (resolve_prd_address) discards kubectl's text and answers every
-    # failure alike; a session must tell NOT DEPLOYED HERE — the API's
-    # reason word NotFound — from KUBECTL COULD NOT ASK (no cluster
-    # access, a dead API server: the common case in an item's clone). A
-    # bare prd:<name> that is not deployed here gets the pointer to the
-    # site-qualified spelling; a prefixed target (SITE non-empty) names
-    # its site already, and relayed it runs as one.
-    local name="$1" site="${2:-}" out st=0
-    psql_valid_instance "$name" "$PSQL_TARGET"
-    haproxy_env
-    require_haproxy_host "psql with a prd: target"
-    out=$(kubectl get ns "dataui-${name}" 2>&1) || st=$?
-    if (( st == 0 )); then
-        :
-    elif [[ "$out" == *NotFound* ]]; then
-        local hint=""
-        [[ -n "$site" ]] || hint=" An app on another site is named with it: prod-2:prd:${name}."
-        die "No deployed instance '${name}' on this site (namespace dataui-${name} not found in the cluster).${hint}"
-    else
-        die "kubectl could not ask the cluster about namespace dataui-${name}: ${out}"
-    fi
-    PRD_NAMESPACE="dataui-${name}"
-    PRD_PG_DEPLOY="dataui-${name}-postgres"
+    # no cd. The namespace is resolve_prd_namespace's — the grammar,
+    # the deploy-host guard, then the cluster's own answer, read for its
+    # reason (a session must tell NOT DEPLOYED HERE from KUBECTL COULD
+    # NOT ASK: no cluster access, a dead API server — the common case in
+    # an item's clone); this adds the postgres deployment's name.
+    resolve_prd_namespace "$1" "${2:-}" "psql with a prd: target"
+    PRD_PG_DEPLOY="dataui-${1}-postgres"
 }
 
 function prd_psql_session {
@@ -2347,6 +2425,228 @@ function psql_target {
                 fi
             else
                 prd_psql_session "$PSQL_TARGET" "$@"
+            fi
+            ;;
+    esac
+}
+
+#
+# Logs: an app's log, read where it is written
+#
+# One read-only verb over the four log environments a target can name:
+# a host profile's and an item's in journald, a production app's in its
+# container (kubectl), on this site or relayed to another. The target
+# grammar is psql's (psql_parse_target, as it stands — its parse errors
+# say "psql target", the price of one parser), and so is the machinery
+# underneath: resolve_prd_namespace for a prd: app, snapshot_site_check
+# and psql_site_relay for another site's, the LOG= computation item
+# status prints for an item's. What it does not take from psql is the
+# confirmation: psql asks because its session is read/write. This verb
+# reads, so it asks nothing, needs no terminal and reads no FORCE — the
+# place it is most needed is a headless run (an item's clone, an
+# agent's) that has none.
+#
+
+function profile_known {
+    # profile_known NAME — true when a host profile of that name has its
+    # settings file (profile_env_path). Existence alone: no grammar
+    # check and no death, so the bare-name chain can fall through.
+    [[ -f "$(profile_env_path "$1")" ]]
+}
+
+function require_profile {
+    # require_profile NAME — the host profile exists: its name's
+    # grammar, and its settings file, with load_profile's "Unknown
+    # profile" death. load_profile's first lines and nothing more: a
+    # reader of the profile's log wants no profile secret in its
+    # environment and no tests/init.sql rendered into the invoking
+    # checkout (load_profile sources the file and ends in
+    # render_init_sql — a write, in a verb that only reads).
+    local name="$1" available
+    valid_profile_name "$name"
+    profile_known "$name" && return 0
+    available=$(list_profiles | tr '\n' ' ')
+    die "Unknown profile '${name}'. Available: ${available:-"(none)"}"
+}
+
+function item_named_here {
+    # item_named_here NAME — true when NAME is an item's short name
+    # (<agent-config>_<item-slug>, both halves legal by the driver's
+    # rules — the split resolve_item_folder makes) and that item has its
+    # settings file. No death: resolve_item_folder's, on a name without
+    # the underscore, would end a bare name's chain before "nothing
+    # matches" could be said.
+    local name="$1"
+    [[ "$name" == *_* ]] || return 1
+    valid_item_config "${name%%_*}" && valid_item_slug "${name#*_}" || return 1
+    [[ -f "${DATA_UI_DRIVER_ROOT%/}/${name%%_*}/${name#*_}/run/profile.env" ]]
+}
+
+function logs_profile {
+    # logs_profile NAME [reader flags...] — a host profile's log: the
+    # system unit e-demo start prints, in journald, with the caller's
+    # journalctl flags. --previous is kubectl's; journald keeps the
+    # whole journal, so a profile's last crash is the unit's history.
+    # The announcement names the arm as the target was typed: stg:<name>
+    # is a profile by address, a bare name (PSQL_KIND profile) is one
+    # the chain resolved to on this host.
+    local name="$1" what
+    shift
+    what="host profile '${name}'"
+    [[ "$PSQL_KIND" == "profile" ]] && what="a host profile on this host"
+    echo "Reading the log of ${PSQL_TARGET} — ${what}: journalctl -u dataui@${name}" >&2
+    journalctl -u "dataui@${name}" "$@"
+}
+
+function logs_item {
+    # logs_item FOLDER [reader flags...] — an item's log: the argv
+    # item_log_argv builds (the owner's user journal, named for the
+    # owner when the caller is someone else — item status's LOG= line
+    # without its -f), with the caller's journalctl flags.
+    local folder="$1"
+    shift
+    item_log_argv "$folder"
+    echo "Reading the log of ${PSQL_TARGET} — item '${PSQL_NAME}': ${ITEM_LOG_ARGV[*]}" >&2
+    "${ITEM_LOG_ARGV[@]}" "$@"
+}
+
+function logs_prd_reader {
+    # logs_prd_reader NAME [reader flags...] — a production app's log on
+    # this site, PRD_NAMESPACE resolved: the app's deployment (never the
+    # postgres one), its app container named — the pod carries an init
+    # container too (init-db), and a container left unnamed makes
+    # kubectl print its "Defaulted container" note on standard error.
+    # The container name is the deploy template's for every app
+    # (deploy/templates/40-data-ui.yaml.tpl). kubectl logs flags are
+    # the caller's, passed through; the function's status is kubectl's.
+    local name="$1"
+    shift
+    echo "Reading the log of ${PSQL_TARGET} — production app on this site ($(local_site)): kubectl -n ${PRD_NAMESPACE} logs --container data-ui deploy/dataui-${name}" >&2
+    kubectl -n "$PRD_NAMESPACE" logs --container data-ui "deploy/dataui-${name}" "$@"
+}
+
+function logs_prd_local {
+    # logs_prd_local NAME SITE [reader flags...] — the prd: arm for an
+    # app on this site: what the verb can see of the target first
+    # (resolve_prd_namespace: the grammar, the deploy host, the
+    # cluster's answer), then the reader.
+    local name="$1" site="$2"
+    shift 2
+    resolve_prd_namespace "$name" "$site" "logs with a prd: target"
+    logs_prd_reader "$name" "$@"
+}
+
+function logs_bare_name {
+    # logs_bare_name NAME [reader flags...] — a bare name is resolved on
+    # this host, never guessed at elsewhere: (1) a host profile, (2) a
+    # production app on this site, (3) an item. The profile's grammar
+    # is checked first, as psql's profile arm checks it — the class of
+    # instance names too, so a malformed name is nobody's. The
+    # production step is prd_app_here's three answers: found answers
+    # here; not-here falls through; could-not-ask (no cluster access,
+    # or a host that is not the deploy host) falls through with the
+    # reason kept — an item may still answer, and when nothing does the
+    # refusal says the cluster could not be asked and tempers the hint:
+    # the app may well be on this site. When nothing matches, the death
+    # is resolve_prd_namespace's for a prd: name not held here — the
+    # site-qualified spelling, one keystroke away. There is no list of
+    # sites to search: sites are ssh Host aliases and the deploy
+    # manifest is site-local.
+    local name="$1" st=0
+    shift
+    valid_profile_name "$name"
+    if profile_known "$name"; then
+        logs_profile "$name" "$@"
+        return
+    fi
+    prd_app_here "$name" || st=$?
+    if (( st == 0 )); then
+        PRD_NAMESPACE="dataui-${name}"
+        logs_prd_reader "$name" "$@"
+        return
+    fi
+    if item_named_here "$name"; then
+        logs_item "${DATA_UI_DRIVER_ROOT%/}/${name%%_*}/${name#*_}" "$@"
+        return
+    fi
+    if (( st == 1 )); then
+        die "No deployed instance '${name}' on this site (namespace dataui-${name} not found in the cluster). No host profile and no item of that name answers here either. An app on another site is named with it: prod-2:prd:${name}."
+    fi
+    die "Cannot say whether '${name}' is deployed on this site: kubectl could not ask the cluster about namespace dataui-${name} (${PRD_PROBE_REASON}), and no host profile and no item of that name answers here. Run 'logs ${name}' where kubectl reaches this site's cluster (its deploy host); if the app is not on this site, an app on another site is named with it: prod-2:prd:${name}."
+}
+
+function logs_verb {
+    # logs_verb [TARGET [reader flags...]] — the arm, in this order:
+    # the target is required (bare `logs` is a usage error — the verb
+    # serves no development target, so bare cannot mean what psql's
+    # bare does); dev: is refused in this verb's own words, BEFORE the
+    # parser (whose dev arm refuses a database in psql's); then the
+    # parser, then the arm. Each arm's one line goes to standard error
+    # before its reader runs, so standard output is the reader's alone
+    # and `logs prd:x --tail=5 > file` captures log lines and nothing
+    # else. What follows the target is the reader's own, passed through
+    # as typed: no -f and no tail window is added. The verb's status is
+    # the reader's; on a relay it is the site's.
+    local target="${1:-}"
+    if [[ -z "$target" ]]; then
+        echo "Usage: $SCRIPT_NAME logs <target> [reader flags...]" >&2
+        echo "A target is one of: ${PSQL_TARGETS}" >&2
+        exit 1
+    fi
+    shift
+    if [[ "$target" == dev:* ]]; then
+        # The development REPL's structured log is not the REPL's
+        # terminal: the image writes it to LOG_FILE (export_repl_environment
+        # sets and exports it, tests/repl.log by default, in the checkout
+        # the REPL was started from; the profile and item units unset it
+        # so their logs reach journald instead). A file of whichever
+        # checkout started that REPL is nothing a target can name, so
+        # the verb does not serve it — the path is named instead.
+        die "'logs' serves no dev: target: the development REPL's structured log is a file, LOG_FILE — by default tests/repl.log in the checkout the REPL was started from — which no target names. Read it where it stands (tail -f tests/repl.log). Targets: ${PSQL_TARGETS}."
+    fi
+    psql_parse_target "$target"
+    local st=0
+    case "$PSQL_KIND" in
+        profile)
+            # A bare name: no arm of its own, resolved on this host.
+            logs_bare_name "$PSQL_NAME" "$@"
+            ;;
+        stg)
+            require_profile "$PSQL_NAME"
+            logs_profile "$PSQL_NAME" "$@"
+            ;;
+        itm)
+            # Folder resolution and the death are psql's itm arm's. No
+            # load_item_env: the reader needs the folder and its owner,
+            # not the item's secrets.
+            local folder
+            folder="$(resolve_item_folder "$PSQL_NAME")"
+            if [[ ! -f "${folder}/run/profile.env" ]]; then
+                die "Unknown item '${PSQL_NAME}' for a logs target ${PSQL_TARGET} (no settings file at ${folder}/run/profile.env; '$SCRIPT_NAME item start ${PSQL_NAME}' makes one)."
+            fi
+            logs_item "$folder" "$@"
+            ;;
+        prd)
+            if [[ -n "$PSQL_SITE" ]] && ! snapshot_site_is_local "$PSQL_SITE"; then
+                # Another site: the marker read-back first, so a stale
+                # alias cannot read the wrong site's app; then the relay
+                # psql uses, as it stands. It hands -t to ssh exactly
+                # when standard input is a terminal (a pty then merges
+                # the site's standard error into standard output and
+                # ends lines CRLF — the one shape where stdout is not
+                # the reader's alone); through a pipe the bytes pass
+                # through untouched. Its FORCE=1 crosses and is read by
+                # nothing here.
+                snapshot_site_check "$PSQL_SITE"
+                echo "Reading the log of ${PSQL_TARGET} — production app on site ${PSQL_SITE}, relayed over ssh (namespace dataui-${PSQL_NAME}, deployment dataui-${PSQL_NAME}): logs ${PSQL_TARGET}" >&2
+                psql_site_relay "$PSQL_SITE" logs "$PSQL_TARGET" "$@"
+                st=$?
+                if (( st != 0 )); then
+                    echo "logs on '${PSQL_SITE}' exited ${st} — the site's own answer is above. A site whose production clone predates the logs verb refuses it until its next deploy updates that clone." >&2
+                    exit "$st"
+                fi
+            else
+                logs_prd_local "$PSQL_NAME" "$PSQL_SITE" "$@"
             fi
             ;;
     esac
@@ -7893,6 +8193,25 @@ function item_is_owner {
     [[ "$(id -u)" == "$uid" ]]
 }
 
+function item_log_argv {
+    # item_log_argv FOLDER — the argv that reads an item's log, in the
+    # global array ITEM_LOG_ARGV: journalctl against the owner's user
+    # manager — the caller's own when the caller is the owner, else the
+    # owner's by name (-M) — for the unit dataui-item@<name>. The
+    # reader's argv and nothing more: no -f (item status appends the
+    # follow its LOG= line prints; `logs itm:` appends the caller's
+    # flags — a helper that ended in -f would make a headless read
+    # follow forever), and an array, never a display line the logs arm
+    # would have to word-split to run.
+    ITEM_LOG_ARGV=(journalctl --user)
+    if ! item_is_owner "$1"; then
+        local uid _ owner
+        read -r uid _ owner <<<"$(item_owner "$1" 2>/dev/null)"
+        ITEM_LOG_ARGV+=(-M "$(item_owner_name "$uid" "$owner")@")
+    fi
+    ITEM_LOG_ARGV+=(-u "dataui-item@$(item_name "$1")")
+}
+
 function item_require_owner {
     # item_require_owner FOLDER WORDS... — the item's app, its
     # databases and its suite are the owner's to run. A caller who is
@@ -8230,7 +8549,7 @@ function item_status {
     # `systemctl --user` would reach that caller's own manager: STATE is
     # running when the port listens and down otherwise, and LOG names
     # the owner's manager.
-    local folder name unit state log owner uid
+    local folder name unit state log
     folder="$(resolve_item_folder "${1:-}")"
     name="$(item_name "$folder")"
     unit="dataui-item@${name}"
@@ -8242,16 +8561,18 @@ function item_status {
         elif [[ "$state" == active || "$state" == activating || "$state" == reloading ]]; then
             state=starting
         fi
-        log="journalctl --user -u ${unit} -f"
     else
-        read -r uid _ owner <<<"$(item_owner "$folder" 2>/dev/null)"
         if verb_app_port_listening; then
             state=running
         else
             state=down
         fi
-        log="journalctl --user -M $(item_owner_name "$uid" "$owner")@ -u ${unit} -f"
     fi
+    # LOG is the reader's argv (item_log_argv: the owner's manager, by
+    # name when the caller is someone else) with the follow appended —
+    # the -f is this line's own, so `logs itm:` runs the argv without it.
+    item_log_argv "$folder"
+    log="${ITEM_LOG_ARGV[*]} -f"
     echo "UNIT=${unit}"
     echo "STATE=${state}"
     echo "HTTP_PORT=${HTTP_PORT}"
@@ -10009,6 +10330,21 @@ function production_only_refuses {
             fi
             return 0
             ;;
+        logs)
+            # As psql's, for the same reason: a log is read where the
+            # app is, and a prd: app on this site is this site's own
+            # work. No operand (the usage error, inside the verb), prd:*
+            # and *:prd:* naming another production site pass; a bare
+            # profile name, stg:, itm: and dev: are evo-x2 verbs, since
+            # profiles, staging and items live there. Only the operand
+            # ($2) is examined, never the reader's flags.
+            local operand="${2:-}"
+            [[ -z "$operand" || "$operand" == prd:* ]] && return 1
+            if [[ "$operand" == *:prd:* ]] && ! snapshot_argv_names_site evo-x2 "$operand"; then
+                return 1
+            fi
+            return 0
+            ;;
         staging)
             return 0
             ;;
@@ -10199,7 +10535,11 @@ if [[ -n "${SITE_PRODUCTION_ONLY:-}" ]] && production_only_refuses "$@"; then
     if [[ "$ACTION" == "snapshot" ]] && snapshot_argv_names_site evo-x2 "${@:3}"; then
         die "This site is production-only: it exchanges snapshot pools only with other production-only sites, never with evo-x2. Run the copy from evo-x2 (both directions work there); evo-x2 → prod-2 data moves on the S3 recover path (docs/deployment.md → Production Backups)."
     fi
-    if [[ "$ACTION" == "psql" && "${2:-}" == *:prd:* ]] && snapshot_argv_names_site evo-x2 "${2:-}"; then
+    if [[ ( "$ACTION" == "psql" || "$ACTION" == "logs" ) && "${2:-}" == *:prd:* ]] \
+            && snapshot_argv_names_site evo-x2 "${2:-}"; then
+        if [[ "$ACTION" == "logs" ]]; then
+            die "logs on 'evo-x2:prd:<instance>' is refused here: this site is production-only — never with evo-x2. Run it from evo-x2 ('scripts/data-ui logs prod-2:prd:<instance>' there reaches an app on this site)."
+        fi
         die "psql on 'evo-x2:prd:<instance>' is refused here: this site is production-only — never with evo-x2. Run it from evo-x2 ('scripts/data-ui psql prod-2:prd:<instance>' there reaches an app on this site)."
     fi
     die "This site is production-only; '${ACTION}' is an evo-x2 verb (staging, demos, Model Bank, and profiles live there). Run it on evo-x2."
@@ -10247,6 +10587,15 @@ case "$ACTION" in
             render_init_sql
             start_psql
         fi
+        ;;
+    logs)
+        # An app's log, read where it is written (logs_verb): the arm
+        # runs from the invoking script's canonical root, as psql's and
+        # item's do — every checkout-relative path of the arms resolves
+        # there, never in the caller's directory. Read-only: it never
+        # routes, asks nothing, and needs no FORCE.
+        cd "$(canonical_checkout_root)" 2>/dev/null || true
+        logs_verb "${@:2}"
         ;;
     e-demo)
         demo_verb e-demo "${@:2}"

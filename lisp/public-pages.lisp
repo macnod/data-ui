@@ -538,6 +538,13 @@ header.site nav{margin-left:auto}
 main{max-width:44rem;margin:1.5rem auto;padding:0 1rem}
 .meta{color:#888;font-size:.9rem;margin:.25rem 0 1rem}
 a{color:#06c}
+.record-intro{display:flex;flex-wrap:wrap;align-items:center;
+  justify-content:space-between;gap:.75rem 1rem;margin:1.5rem 0}
+.record-intro h1{margin:0;line-height:1.25}
+.record-intro .meta{margin:.4rem 0 0;color:#586576}
+.record-intro>a{color:white;background:#06c;border-radius:6px;
+  padding:.55rem .9rem;font-size:.95rem;font-weight:600;text-decoration:none}
+.record-intro>a:hover{background:#004d99}
 img{max-width:100%;height:auto}
 img.md-icon{width:1.5em;height:1.5em;object-fit:contain;vertical-align:middle}
 video{display:block;max-width:100%;height:auto}
@@ -575,6 +582,38 @@ the SPA's custom properties in web/src/index.css (--bg, --fg, --link,
 --muted, --border-light, --header-bg, the system-ui font) so the pages
 read as the same product. Copied values, not a build artifact; no SPA
 parity, no dark theme in v1.")
+
+(defparameter +public-code-style+
+  "dl.fields dt.code-label,dl.fields dd.listing{grid-column:1/-1;min-width:0}
+dl.fields dt.code-label{display:flex;flex-wrap:wrap;align-items:center;
+  gap:.25rem .75rem;font-size:1rem;font-weight:600;color:#23364d}
+.code-label [role=status]{margin-left:auto;font-size:.85rem;font-weight:400}
+.code-label button{background:white;color:#0055aa;border:1px solid #b5c5da;
+  border-radius:5px;padding:.4rem .75rem;cursor:pointer;
+  font:inherit;font-size:.875rem}
+.code-label button:hover{background:#eef5ff}
+dl.fields dd.listing pre{white-space:pre-wrap;overflow-wrap:anywhere;
+  tab-size:4;font-size:.875rem;line-height:1.55;color:#192b40;
+  background:#f6f8fb;border:1px solid #d8e0eb;border-radius:6px;
+  margin-bottom:.75rem}
+.listing .comment{color:#586a7c;font-style:italic}
+.listing .keyword{color:#134da9}
+.listing .string{color:#09634d}
+.listing .literal{color:#943a14}
+@media print{.code-label button,.code-label [role=status]{display:none}}"
+  "Only documents with a rendered :code field need these rules.")
+
+(defparameter +public-code-script+
+  (remove #\Return
+    (u:slurp (u:join-paths *package-root* "lisp" "public-code.js")))
+  "Fixed inline module for code fields. Normalize line endings before
+both hashing and emitting: HTML parsers normalize CRLF to LF.")
+
+(defparameter +public-code-hash+
+  (cl-base64:usb8-array-to-base64-string
+    (ironclad:digest-sequence :sha256
+      (b:string-to-octets +public-code-script+ :encoding :utf-8)))
+  "The CSP approves exactly the module shipped with the renderer.")
 
 ;;
 ;; END HTML helpers
@@ -1812,11 +1851,11 @@ the ~{~} that follows.)"
 (defun render-head (spec)
   ":private: The <head> contents from a plist (:title :description
 :canonical :favicon :og-type :image :image-alt :published :modified
-:author-url :tags :site-name :feed :feed-title :json-ld). Every attribute
+:author-url :tags :site-name :feed :feed-title :json-ld :code-p). Every attribute
 goes through html-attribute / html-escape; a tag whose value is absent is
 omitted; <meta name=\"keywords\"> is never emitted; the JSON-LD block
 (already \\u003c-escaped by json-ld-string) is inserted verbatim inside
-the one script element and nowhere else."
+its own data element. The optional code module is entirely static."
   (with-output-to-string (s)
     (write-string
       "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
@@ -1887,7 +1926,10 @@ the one script element and nowhere else."
         (format
           s "<link rel=\"alternate\" type=\"application/rss+xml\"~@[ title=\"~a\"~] href=\"~a\">"
           feed-title feed)))
-    (format s "<style>~a</style>" +public-style+)
+    (format s "<style>~a~@[~%~a~]</style>" +public-style+
+      (when (getf spec :code-p) +public-code-style+))
+    (when (getf spec :code-p)
+      (format s "<script type=\"module\">~a</script>" +public-code-script+))
     (let ((json-ld (getf spec :json-ld)))
       (when json-ld
         (format s "<script type=\"application/ld+json\">~a</script>"
@@ -1924,6 +1966,34 @@ element. Do not HTML-escape the block."
 (defun field-label (type-key field-key)
   (or (u:tree-get *compiled-model* type-key :fields field-key :ui :label)
     (format nil "~:(~a~)" field-key)))
+
+(defun featured-link-url (value)
+  ":private: Only an explicitly entered absolute web URL. Require a host
+and reject rather than repair embedded whitespace or control characters."
+  (when (nonblank-string-p value)
+    (let ((url (u:trim value)))
+      (when (and (re:scan
+                   "^(?i)https?://[a-z0-9][a-z0-9.-]*(:[0-9]+)?([/?#]|$)"
+                   url)
+              (not (find #\\ url))
+              (equal url (public-url-policy url)))
+        url))))
+
+(defun render-record-intro (type-key rec meta)
+  ":private: Title and byline, with the optional featured link alongside.
+Only the guest projection supplies the URL, never the record's source code."
+  (let* ((intro (format nil "<h1>~a</h1>~a"
+                  (html-escape (public-title type-key rec)) (or meta "")))
+         (key (u:tree-get *compiled-model* type-key :featured-link-field))
+         (url (and key (featured-link-url (u:tree-get rec :record key)))))
+    (if url
+      (format nil "<div class=\"record-intro\"><div>~a</div>~a</div>"
+        intro
+        (html-anchor url
+          (format nil "~a <span aria-hidden=\"true\">↗</span>"
+            (html-escape (field-label type-key key)))
+          :external t))
+      intro)))
 
 (defun author-field-key (type-key)
   ":private: The field key supplying TYPE-KEY's author: the declared
@@ -2303,23 +2373,23 @@ ISO string with Z; everything else escaped text."
   ":private: The compact <dl> of remaining scalar fields, View-form
 order, one row each through render-field-row — the row printer the
 page document shares, so :textarea, :code, and :hide-label read the
-same on a record as on a page. The identity field, a declared
-:author-field, and the fields already shown (title, markdown, images)
-are not repeated: markdown and image fields never reach
-scalar-field-row-p, and the title's identity field appears only if it
-is itself a scalar that was not shown as the h1 — the h1 always shows
-it, so it is excluded by identity-keys membership."
-  (let ((identity (identity-keys type-key))
-        (author-field (u:tree-get *compiled-model* type-key :author-field)))
-    (let ((rows (loop for key in (public-view-field-keys type-key)
-                  for def = (u:tree-get *compiled-model* type-key
-                               :fields key)
-                  unless (or (member key identity)
-                           (eq key author-field))
-                  when (scalar-field-row-p type-key key fields)
-                  collect (render-field-row type-key key def fields))))
-      (when rows
-        (format nil "<dl class=\"fields\">~{~a~}</dl>" rows)))))
+same on a record as on a page. Skip the intro's fields. The second
+value says whether the projection actually printed any code."
+  (let* ((type (getf *compiled-model* type-key))
+         (skip (list* (getf type :author-field)
+                 (getf type :featured-link-field) (identity-keys type-key)))
+         (code-p nil)
+         (rows
+           (loop for key in (public-view-field-keys type-key)
+             for def = (u:tree-get type :fields key)
+             when (and (not (member key skip))
+                    (scalar-field-row-p type-key key fields))
+             collect (progn
+                       (when (eq :code (u:tree-get def :ui :widget))
+                         (setf code-p t))
+                       (render-field-row type-key key def fields)))))
+    (values (when rows (format nil "<dl class=\"fields\">~{~a~}</dl>" rows))
+      code-p)))
 
 (defun public-fk-links (type-key rec)
   ":private: The projected singular-target fields (View-form order)
@@ -2432,22 +2502,23 @@ not the parent's."
       (render-markdown-fields child-type fields))))
 
 (defun render-record-body (type-key rec &optional (author nil author-p))
-  ":private: The <article> per the body-order decision: h1 title,
-meta line, markdown fields, the figure block (images and file
-cards), the scalar <dl>, the relations <dl>, then the child region."
+  ":private: The <article> and whether it contains a :code listing.
+Intro, markdown, figures, scalar rows, relations, then the child region."
   (let* ((fields (getf rec :record))
-         (id (getf fields :id)))
-    (format nil "<article><h1>~a</h1>~a~a~a~a~a~a</article>"
-      (html-escape (public-title type-key rec))
-      (or (if author-p
-            (render-meta-line type-key rec author)
-            (render-meta-line type-key rec))
-        "")
-      (render-markdown-fields type-key fields)
-      (render-figures (media-entries type-key fields))
-      (or (render-scalar-dl type-key fields) "")
-      (or (render-relations-dl type-key rec) "")
-      (or (render-child-region type-key id) ""))))
+         (id (getf fields :id))
+         (meta (if author-p
+                 (render-meta-line type-key rec author)
+                 (render-meta-line type-key rec))))
+    (multiple-value-bind (rows code-p) (render-scalar-dl type-key fields)
+      (values
+        (format nil "<article>~a~a~a~a~a~a</article>"
+          (render-record-intro type-key rec meta)
+          (render-markdown-fields type-key fields)
+          (render-figures (media-entries type-key fields))
+          (or rows "")
+          (or (render-relations-dl type-key rec) "")
+          (or (render-child-region type-key id) ""))
+        code-p))))
 
 ;;
 ;; END Record document body
@@ -2497,12 +2568,22 @@ a :code widget's row."
     (or (not (stringp value))
       (plusp (length (u:trim value))))))
 
+(defun render-code-row (label value)
+  ":private: Full-width label and listing. LABEL is already escaped.
+Encode CR so HTML newline normalization cannot change the copied text.
+Only the fixed module can reveal the button or decorate the source."
+  (format nil
+    "<dt class=\"code-label\">~a<span role=\"status\"></span>~
+     <button type=\"button\" hidden>Copy Code</button></dt>~
+     <dd class=\"listing\"><pre><code>~a</code></pre></dd>"
+    label (re:regex-replace-all "\\r" (html-escape value) "&#13;")))
+
 (defun render-field-row (type-key key def fields)
   ":private: One <dt>/<dd> row for a non-heading, non-markdown field
 — the one row printer of both document bodies, called by
 render-scalar-dl for a record and render-page-body for a page.
-:hide-label t keeps an empty <dt></dt> cell; :textarea uses
-class=\"prewrap\"; :code wraps escaped text in <pre><code>; every
+:hide-label t omits the label text; :textarea uses class=\"prewrap\";
+:code gets a listing with its own copy control; every
 other widget goes through scalar-value-html."
   (let* ((widget (u:tree-get def :ui :widget))
          (label (if (u:tree-get def :ui :hide-label)
@@ -2513,9 +2594,7 @@ other widget goes through scalar-value-html."
       (:textarea
         (format nil "<dt>~a</dt><dd class=\"prewrap\">~a</dd>"
           label (html-escape value)))
-      (:code
-        (format nil "<dt>~a</dt><dd><pre><code>~a</code></pre></dd>"
-          label (html-escape value)))
+      (:code (render-code-row label value))
       (otherwise
         (format nil "<dt>~a</dt><dd>~a</dd>"
           label (scalar-value-html type-key key value))))))
@@ -2527,11 +2606,12 @@ declared on the view form, the article opens with <h1> of the type
 label (carrying any heading styling slot); otherwise the :heading
 field renders as <h1> at its position. Consecutive non-heading,
 non-markdown fields share one <dl class=\"fields\">; empty fields
-render nothing."
+render nothing. The second value says whether a :code field rendered."
   (let* ((fields (getf rec :record))
          (heading-key (page-heading-field-key type-key))
          (heading-style (page-heading-style))
          (parts nil)
+         (code-p nil)
          (rows nil))
     (flet ((flush-rows ()
              (when rows
@@ -2557,10 +2637,12 @@ render nothing."
                 (flush-rows)
                 (push (markdown-html value) parts)))
             ((value-present-p value)
+              (when (eq widget :code) (setf code-p t))
               (push (render-field-row type-key key def fields)
                 rows)))))
       (flush-rows))
-    (format nil "<article>~{~a~}</article>" (nreverse parts))))
+    (values (format nil "<article>~{~a~}</article>" (nreverse parts))
+      code-p)))
 
 ;;
 ;; END Page document body
@@ -2618,6 +2700,18 @@ result verbatim."
             pub))))
     (json-ld-string obj)))
 
+(defun render-article-document (chrome open-app spec article code-p)
+  ":private: Both article renderers return the HTML and a flag. Use the
+same flag to include the fixed module and to authorize it in the CSP."
+  (values
+    (html-document
+      (render-head (list* :code-p code-p spec))
+      (format nil "~a<main>~a</main>~a"
+        (render-site-header chrome open-app)
+        article
+        (render-site-footer chrome open-app (public-index-keys))))
+    code-p))
+
 (defun render-record-document (type-key id &key (origin *public-origin*))
   ":public: The record page at /p/<type>/<uuid> as a full HTML
 string, or nil when guest-record finds no row (02 turns nil into
@@ -2625,7 +2719,8 @@ string, or nil when guest-record finds no row (02 turns nil into
 viewport, <title>, meta description, canonical, optional favicon,
 og:article, og:image (+ og:image:alt), article: times/author/tags,
 twitter:card, the feed autodiscovery link, the JSON-LD BlogPosting block,
-the inline style — no executable script anywhere on the page."
+the inline style and, only for a rendered :code field, the code module.
+The second value tells public-document whether to allow that module."
   (let* ((origin (valid-public-origin origin))
          (rec (guest-record type-key id)))
     (when rec
@@ -2650,27 +2745,23 @@ the inline style — no executable script anywhere on the page."
                          (url-encode-segment
                            (string-downcase (string type-key)))
                          id)))
-        (html-document
-          (render-head
-            (list :title (format nil "~a ~a ~a" title "–" site-title)
-              :description (public-description type-key rec)
-              :canonical canonical
-              :favicon (getf chrome :publisher-logo)
-              :og-type "article"
-              :image image-absolute
-              :image-alt (getf preview :alt)
-              :published (iso-utc (getf rec :created-at))
-              :modified (iso-utc (getf rec :updated-at))
-              :author-url author-url
-              :tags keywords
-              :site-name site-title
-              :feed feed
-              :feed-title (format nil "~a feed" (type-label type-key))
-              :json-ld json-ld))
-          (format nil "~a<main>~a</main>~a"
-            (render-site-header chrome open-app)
-            (render-record-body type-key rec author)
-            (render-site-footer chrome open-app (public-index-keys))))))))
+        (multiple-value-call #'render-article-document chrome open-app
+          (list :title (format nil "~a ~a ~a" title "–" site-title)
+            :description (public-description type-key rec)
+            :canonical canonical
+            :favicon (getf chrome :publisher-logo)
+            :og-type "article"
+            :image image-absolute
+            :image-alt (getf preview :alt)
+            :published (iso-utc (getf rec :created-at))
+            :modified (iso-utc (getf rec :updated-at))
+            :author-url author-url
+            :tags keywords
+            :site-name site-title
+            :feed feed
+            :feed-title (format nil "~a feed" (type-label type-key))
+            :json-ld json-ld)
+          (render-record-body type-key rec author))))))
 
 (defun page-json-ld (canonical heading description)
   ":private: The WebPage JSON-LD object for a public page document:
@@ -2692,7 +2783,8 @@ the page is ineligible or has no matching content row. Signals from
 valid-public-origin on a bad PUBLIC_ORIGIN. Head: viewport, <title>,
 meta description, canonical, optional favicon, og:type website,
 og:site_name, twitter:card, and a WebPage JSON-LD block — no article:
-tags, no author, no feed link, no image."
+tags, no author, no feed link, no image. The second value tells
+public-document whether to allow the code module."
   (let* ((origin (valid-public-origin origin))
          (rec (guest-page-record type-key)))
     (when rec
@@ -2706,26 +2798,25 @@ tags, no author, no feed link, no image."
              (open-app (format nil "/#/app?type=~a"
                          (url-encode-segment
                            (string-downcase (string type-key))))))
-        (html-document
-          (render-head
-            (list :title (format nil "~a ~a ~a" heading "–" site-title)
-              :description description
-              :canonical canonical
-              :favicon (getf chrome :publisher-logo)
-              :og-type "website"
-              :site-name site-title
-              :json-ld json-ld))
-          (format nil "~a<main>~a</main>~a"
-            (render-site-header chrome open-app)
-            (render-page-body type-key rec)
-            (render-site-footer chrome open-app (public-index-keys))))))))
+        (multiple-value-call #'render-article-document chrome open-app
+          (list :title (format nil "~a ~a ~a" heading "–" site-title)
+            :description description
+            :canonical canonical
+            :favicon (getf chrome :publisher-logo)
+            :og-type "website"
+            :site-name site-title
+            :json-ld json-ld)
+          (render-page-body type-key rec))))))
 
 (defun render-root-document (&key (origin *public-origin*))
   ":public: The document served at /p/: the configured landing page
 when it is a public page type with a content row, else
-render-root-index."
-  (let ((home (public-home-page)))
-    (or (and home (render-page-document home :origin origin))
+render-root-index. Forward the landing page's code flag as well."
+  (multiple-value-bind (document code-p)
+      (let ((home (public-home-page)))
+        (when home (render-page-document home :origin origin)))
+    (if document
+      (values document code-p)
       (render-root-index :origin origin))))
 
 (defun render-type-index (type-key &key (origin *public-origin*))
@@ -3168,15 +3259,14 @@ cut at the first ? with an absolute-form host prefix stripped."
   (let ((uri (h:request-uri*)))
     (when uri (public-cut-query uri))))
 
-(defun public-headers-for (status kind)
+(defun public-headers-for (status kind &key code-p)
   ":private: The headers every public response carries: caching by
 status and artifact (200 documents and robots max-age 60, files
 max-age 3600, 301s max-age 3600, every error no-store — a cached
 miss must not delay a row or image published a second later),
-nosniff always, and the document CSP (no script-src: the pages carry
-no executable script; the JSON-LD block is inert data — and
-media-src 'self': a page's native <video> player loads a same-origin
-mp4 from /p/files/). No Access-Control-Allow-Origin anywhere."
+nosniff always, and the document CSP. Only a rendered code field gets
+a script-src, with the fixed module's hash as its sole source. JSON-LD
+is inert data. No Access-Control-Allow-Origin anywhere."
   (let ((cache
           (case status
             (200 (case kind
@@ -3187,7 +3277,11 @@ mp4 from /p/files/). No Access-Control-Allow-Origin anywhere."
         (csp
           (when (and (= status 200)
                   (member kind '(:root :type :record :page)))
-            "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")))
+            (format nil
+              "default-src 'none'; img-src 'self'; media-src 'self'; ~
+               style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'~
+               ~@[; script-src 'sha256-~a'~]"
+              (when code-p +public-code-hash+)))))
     (append
       (list (cons "Cache-Control" cache)
         (cons "X-Content-Type-Options" "nosniff"))
@@ -3241,7 +3335,7 @@ permanent canonical spellings) with a one-line text body."
     (format nil "~a" location)
     :text))
 
-(defun public-document (kind document)
+(defun public-document (kind document &optional code-p)
   ":private: A 200 document, or the plain 404 when the render
 returned nil (no such public page: guest off, ineligible type,
 missing or unreadable row). KIND names the artifact for the header
@@ -3250,7 +3344,7 @@ function (:root / :type / :record / :page get the document CSP; :feed /
 the Content-Type."
   (if document
     (values 200
-      (public-headers-for 200 kind)
+      (public-headers-for 200 kind :code-p code-p)
       document
       (case kind
         ((:root :type :record :page) :html)
@@ -3369,7 +3463,8 @@ an accepted few seconds of 500s (the adapter's boundary). 301, not
         ((string= raw-path "/p")
           (public-redirect "/p/"))
         ((string= raw-path "/p/")
-          (public-document :root (render-root-document :origin origin)))
+          (multiple-value-call #'public-document :root
+            (render-root-document :origin origin)))
         (g-type
           ;; only a known public type or page gets the slash redirect;
           ;; an unknown segment (/p/manifest.json) is the plain 404
@@ -3396,7 +3491,7 @@ an accepted few seconds of 500s (the adapter's boundary). 301, not
               (row-type (public-document :type
                           (render-type-index row-type :origin origin)))
               ((and path (string= path "/p/")) (public-redirect path))
-              (page (public-document :page
+              (page (multiple-value-call #'public-document :page
                       (render-page-document page :origin origin)))
               (t (public-not-found)))))
         (g-slash
@@ -3413,7 +3508,7 @@ an accepted few seconds of 500s (the adapter's boundary). 301, not
               ((null key) (public-not-found))
               ((not (re:scan *uuid-regex* id-raw)) (public-not-found))
               (t
-                (public-document :record
+                (multiple-value-call #'public-document :record
                   (render-record-document key id-raw :origin origin))))))
         (g-file
           (public-file-route (aref g-file 0) (aref g-file 1)))

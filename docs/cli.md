@@ -82,6 +82,43 @@ A target that is an address (one with a colon) never routes to the staging check
     scripts/data-ui psql prod-2:prd:backlog < fix.sql           # typed on evo-x2, relayed to prod-2
     FORCE=1 scripts/data-ui psql prd:backlog -v ON_ERROR_STOP=1 -c '…'
 
+#### `logs`
+
+Reads an app's log where it is written — a host profile's or a staging app's in journald, any backlog item's app in its owner's user journal, a production app's container log on this site or on another site — under `psql`'s target grammar, and asks nothing.
+
+    scripts/data-ui logs <target> [reader flags...]
+
+A target is one of:
+
+- `modelbank` — a host profile by name: `journalctl -u dataui@modelbank`, the line `e-demo start` prints
+- `stg:modelbank` — the same profile by address
+- `itm:simple-plan-sg_fix-eq` — any item's app, from any checkout: the `LOG=` line `item status` prints for whoever runs it — the owner's own user manager, or the owner's by name (`-M`) for anyone else
+- `prd:scenebook` — a production app on this site: `kubectl -n dataui-scenebook logs --container data-ui deploy/dataui-scenebook`, typed on its deploy host
+- `prod-2:prd:backlog` — a production app on another site (the site is its ssh Host alias), relayed over ssh to that site's own production clone, which runs the same verb there
+
+The target is required. A bare name is resolved on this host, in order: a host profile, a production app on this site (the cluster is asked — and not asked at all where this host is not its deploy host), an item. When nothing matches, the refusal names the other-site spelling — `logs backlog` on evo-x2 says to try `prod-2:prd:backlog` — because nothing in the repository lists which site holds an app: the deploy manifest is site-local and sites are ssh Host aliases, so the verb never guesses. When the cluster cannot be asked (no cluster access — the common case in an item's clone — or a host that is not the deploy host), the refusal says so with kubectl's reason and still gives the spelling, tempered: the app may well be on this site.
+
+The verb never routes to the staging checkout, where a `psql` naming a bare profile still does: a bare name is resolved on the invoking host, and an address runs on the invoking script — from the development checkout or an item's clone, alike.
+
+**The verb only reads, so it asks nothing.** There is no confirmation, no `FORCE` and no terminal to have — where a named `psql` target refuses without a `FORCE=1`, `logs` simply answers, which is what makes it the log path for scripts and for agents in a headless run. One line on standard error names the arm that answered and the reader it runs; standard output is the reader's alone, so `scripts/data-ui logs prd:backlog --tail=5 > crash.log` captures log lines and nothing else. Everything after the target is the reader's own, passed through as typed: `kubectl logs` flags on the `prd:` arms (`-f`, `--tail=N`, `--since=1h`, `--previous`), `journalctl` flags on the profile and item arms (`-f`, `-n 50`; the unit is the verb's). Nothing is defaulted — no `-f`, no tail window — so a bare `logs prd:<name>` streams the whole container log, and that log is a rotating tail: a busy instance keeps about four minutes of it at debug severity ([Reading the app logs](deployment.md#reading-the-app-logs)). `--previous` is kubectl's alone; journald keeps the whole journal, so a profile's or an item's last crash is the unit's history, not a separate flag.
+
+The verb's exit status is the reader's; on a relay it is the site's, and a non-zero one adds one line after the site's own answer, as `psql`'s relay does. The relay likewise needs that site's production clone to carry this change (its next deploy does that), and until then it stops at the old script's refusal.
+
+`dev:` is refused. The development REPL's structured log is not the REPL's terminal but a file — `LOG_FILE`, by default `tests/repl.log` in the checkout the REPL was started from ([Log severity](#log-severity)) — and no target names a checkout's REPL, so the verb does not serve it: read the file where it stands. The profile and item units unset `LOG_FILE`, which is why their logs reach journald instead.
+
+Each arm needs what its reader needs of the invoking account: cluster access for a `prd:` app on this site (kubectl must reach the API server — typed on the deploy host), the site's ssh Host alias for an app on another site, read access to the profile's `profile.env` for a profile, and journal read access for an item — the owner's user journal, so the owner's own account, or one `systemd-journal` admits. An account with none of these gets the verb's refusals, each naming what it lacked.
+
+One exception to "standard output is the reader's alone": typed at a terminal, the relay's `ssh` is given a pty (standard input is a terminal), which merges the site's standard error into its standard output and ends every line `\r\n` — so `logs prod-2:prd:backlog --tail=5 > file` typed at a terminal, standard input still the terminal, captures the site's announcement line too. Through a pipe the bytes pass through untouched.
+
+**Examples:**
+
+    scripts/data-ui logs modelbank                               # a host profile on this host
+    scripts/data-ui logs stg:modelbank -n 200
+    scripts/data-ui logs itm:simple-plan-sg_fix-eq -f            # any item's app, from any checkout
+    scripts/data-ui logs prd:scenebook --previous                # typed on evo-x2, its deploy host: the last crash
+    scripts/data-ui logs prod-2:prd:backlog --tail=200           # typed on evo-x2, relayed to prod-2
+    scripts/data-ui logs backlog                                 # on evo-x2: refused, with the other-site spelling
+
 #### `profile`
 
 Manages host profiles — named local instances (see [Host profiles](#host-profiles)). `create` makes one for a model, `delete` destroys one, `list` shows the existing ones, `expose` / `unexpose` toggle its reachability through the HAProxy TLS front door, and `install-model` delivers a local-only model into the staging clone.
@@ -201,7 +238,7 @@ Behavior:
 
 The item folder belongs to the **loop user** — the system user the planning driver runs as, which owns `/data/driver` ([Item environments](#item-environments)) — and its app, its databases and its suite are that user's alone. `create`, `start`, `stop`, `restart`, `model` and `serve`, and inside the clone `tests`, `debug` and `stop`, refuse a caller who is not that user, root included, before anything is read or started: `systemctl --user` reaches the *caller's* manager, and an app started there would run with the caller's powers over the clone's code; the suite wipes a directory and drives the owner's Podman socket. The refusal is exit 1 and names the one command to run by hand, in the item's clone — `sudo loop scripts/data-ui item start <item>`, and so for each verb (`loop` is the driver repository's door into the loop user's environment). `status` and `psql` answer a member of the loop user's group where they stand: they read the 640 settings file, connect by TCP, and touch no unit and no container.
 
-The app answers at `http://127.0.0.1:<HTTP_PORT>` — loopback only: no HAProxy, no hostname, no TLS — with the frontend at `/`. Its log is journald's: as the loop user, `journalctl --user -u dataui-item@<name> -f`; `item status` prints the line for whoever runs it. Swank listens on the item's `SWANK_PORT`, so a Slime client attaches to the app as a passenger, as it does to a profile's. The app logs at the item's `LOG_SEVERITY` (`INFO` as `item create` writes it), and a changed value takes effect at the next `item restart` ([Log severity](#log-severity)).
+The app answers at `http://127.0.0.1:<HTTP_PORT>` — loopback only: no HAProxy, no hostname, no TLS — with the frontend at `/`. Its log is journald's: as the loop user, `journalctl --user -u dataui-item@<name> -f`; `item status` prints the line for whoever runs it, and `scripts/data-ui logs itm:<name> -f` runs that line's command for whoever runs it ([`logs`](#logs)). Swank listens on the item's `SWANK_PORT`, so a Slime client attaches to the app as a passenger, as it does to a profile's. The app logs at the item's `LOG_SEVERITY` (`INFO` as `item create` writes it), and a changed value takes effect at the next `item restart` ([Log severity](#log-severity)).
 
 **Examples:**
 
