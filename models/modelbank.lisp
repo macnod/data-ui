@@ -12,8 +12,8 @@
 ;;   without deploying it. The verdict appears beside the button; nothing is
 ;;   saved.
 ;;
-;; - Try the application: Enter the public demo URL to link to the running
-;;   app from the model's public page. Leave it blank for a private app.
+;; - Application: Enter the public demo URL for the Try the application
+;;   link in View and on the public page. Leave it blank for a private app.
 ;;
 ;; - Deploy: Press the Deploy button to compile your model and put it into
 ;;   production.
@@ -51,7 +51,7 @@
 ;;
 '(:title "Model Bank"
    :name "modelbank"
-   :version "0.6"
+   :version "0.7"
    :domain "modelbank-p.demo.data-ui.com"
    :domain-stg "modelbank.demo.data-ui.com"
    ;; WARNING: :repl must be nil in production
@@ -114,7 +114,8 @@
            :column t :not-null nil :unique nil)
          :app-url
          (:type :text
-           :ui (:label "Try the application" :widget :textbox
+           :ui (:label "Application" :widget :link
+                :open-label "Try the application"
                 :help "Full public demo URL. Leave blank for private apps.")
            :source (:view :main :column :app-url :agg :first)
            :column t :not-null nil)

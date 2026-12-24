@@ -294,8 +294,8 @@ compile-model: no database is touched)."
          (compiled (compile-model (getf model :types)))
          (check (u:tree-get compiled :models :fields :check))
          (status (u:tree-get compiled :models :fields :check-status)))
-    (is (equal (getf model :version) "0.5")
-        "the version is bumped for the notes type")
+    (is (equal (getf model :version) "0.7")
+        "the version is bumped for the application link widget")
     (is (equal (getf check :type) :button))
     (is (equal (getf check :action) '(:check-model :field :model)))
     (is (equal (u:tree-get check :ui :label) "Check"))
@@ -305,6 +305,21 @@ compile-model: no database is touched)."
     (is (equal (getf status :name-sql) "model_check_status"))
     (is (equal (u:tree-get status :ui :label) "Check Status"))
     (is-true (u:tree-get status :ui :read-only))))
+
+(test modelbank-demo-link-is-independent-of-generation
+  "A model can be published without a running application. Adding its
+URL later must not require editing the prompt or the generated source."
+  (let* ((model (th-cm-read-model "models/modelbank.lisp"))
+         (models (getf (compile-model (getf model :types)) :models))
+         (generate (u:tree-get models :fields :generate :action)))
+    (is (eq :app-url (getf models :featured-link-field)))
+    (is-false (u:tree-get models :fields :app-url :not-null))
+    (is (eq :link (u:tree-get models :fields :app-url :ui :widget)))
+    (is (equal "Try the application"
+          (u:tree-get models :fields :app-url :ui :open-label)))
+    (is-true (member :app-url (u:tree-get models :add-form :fields)))
+    (is (eq :description (getf (rest generate) :description-field)))
+    (is (eq :model (getf (rest generate) :model-field)))))
 
 (test modelbank-test-fixture-mirrors-modelbank
   "The three Model Bank buttons are defined identically in the demo

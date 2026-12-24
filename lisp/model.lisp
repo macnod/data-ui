@@ -2059,8 +2059,8 @@ rejecting them; their value shape and placement rules are enforced where the
 compiled type-def is in hand.")
 
 (defparameter *widgets*
-  '(:textbox :textarea :code :markdown :stars :checkbox :checkbox-list :select
-     :search-select :file :file-path :password-new :password-read
+  '(:textbox :link :textarea :code :markdown :stars :checkbox :checkbox-list
+     :select :search-select :file :file-path :password-new :password-read
      :button :hidden :image :image-list :heading :date-time)
   "Allowed values for the :widget key on a field :ui plist. The
 master gate is membership only — :heading is page-only in v1 and
@@ -2068,8 +2068,9 @@ master gate is membership only — :heading is page-only in v1 and
 (page fields never reach it; see *page-widgets*).")
 
 (defparameter *ui-keys*
-  '(:label :widget :read-only :hide-label :help :precision :options :table
-     :filter-with :enabled-when :directory-type :caption :hidden-by-default)
+  '(:label :open-label :widget :read-only :hide-label :help :precision
+     :options :table :filter-with :enabled-when :directory-type :caption
+     :hidden-by-default)
   "Closed set of legal keys on a field :ui plist. An author key not in this list
 is a compile error.")
 
@@ -3294,6 +3295,19 @@ non-string."
         ":label must be a string, got ~s."
         ~label))))
 
+(defun valid-open-label-value (field-key ui)
+  "Only :link takes an :open-label. A present nil is not an omission."
+  (when (member :open-label (u:plist-keys ui))
+    (let ((label (getf ui :open-label)))
+      (unless (and (stringp label) (plusp (length (u:trim label))))
+        (report-ve "valid-open-label-value"
+          ":open-label on field ~s must be a non-blank string."
+          ~field-key label)))
+    (unless (eq (getf ui :widget) :link)
+      (report-e "valid-open-label-value"
+        ":open-label on field ~s is only valid with :widget :link."
+        ~field-key))))
+
 (defun valid-precision-value (ui)
   "Check that :precision, if present, is a number (no type gate; it is a display
 hint consumed by toFixed). Signals via report-ve otherwise."
@@ -3500,6 +3514,7 @@ report-e on an unknown field."
 injects safe defaults:
   - :widget defaults to :textbox when missing
   - :label defaults to humanized field-key when missing
+  - :open-label defaults to \"Open\" on :link only
   - :read-only defaults to t on :image-list and non-path :image when missing
 
 Rejects:
@@ -3522,6 +3537,7 @@ Rejects:
   (valid-options-value ui)
   ;; Validate per-key values for the remaining checked keys
   (valid-label-value ui)
+  (valid-open-label-value field-key ui)
   (valid-precision-value ui)
   (valid-table-value ui)
   (valid-directory-type-value ui :image-upload-path-p image-upload-path-p)
@@ -3590,6 +3606,8 @@ Rejects:
                  :read-only nil is not allowed."
                 ~final-widget))
             (t with-label))))
+      ((and (eq final-widget :link) (null (getf with-label :open-label)))
+        (add-to-plist with-label '(:open-label "Open")))
       (t with-label))))
 
 (defun valid-join-table-agg (type-key field-key join-table source)
@@ -3643,6 +3661,23 @@ type, the supplying type and the bad key."
         ":caption ~s on field ~s of type ~s names the image field ~
          itself; it must name a text column of ~s."
         ~caption-key ~field-key ~type-key ~supplying-type))))
+
+(defun link-column-p (field-def)
+  ":private: A single stored URL, on the field itself or the content
+column behind a page overlay. Rollups have no stored columns."
+  (and (eq (getf field-def :type) :text)
+    (eq (getf field-def :column) t)
+    (not (getf field-def :target))
+    (not (getf field-def :join-table))
+    (not (getf field-def :path))))
+
+(defun own-column-source-p (type-key field-key source)
+  ":private: A stored field can still display a joined or aggregated
+value. A link must read the URL stored in its own column."
+  (and (getf source :view)
+    (eq (or (getf source :table) type-key) type-key)
+    (eq (getf source :column) field-key)
+    (eq (getf source :agg) :first)))
 
 (defun compile-field (model type-key old-field-key new-field-key field-def)
   (loop
@@ -3892,6 +3927,17 @@ type, the supplying type and the bad key."
             (report-e "compile-field"
               ":widget :markdown is not valid on :target (FK) ~
                fields; field ~s of type ~s."
+              ~new-field-key ~type-key)))
+        (when (eq widget :link)
+          (unless (link-column-p field-def)
+            (report-e "compile-field"
+              ":widget :link on field ~s of type ~s requires :type :text, ~
+               :column t and no :target, :join-table or :path."
+              ~new-field-key ~type-key))
+          (unless (own-column-source-p type-key new-field-key source)
+            (report-e "compile-field"
+              ":widget :link on field ~s of type ~s must read its own ~
+               column from a :view with :agg :first."
               ~new-field-key ~type-key)))
         ;; :widget :date-time edits the shape a :type :timestamp column
         ;; stores, and nothing else has that shape (the :markdown rule's
@@ -5409,28 +5455,22 @@ Check the compiled :source too: a column can display another field's value."
            (label (getf ui :label)))
       (unless (and field-def (not (eq field-key :roles))
                 (not (getf field-def :base-field))
-                (eq (getf field-def :type) :text)
-                (eq (getf field-def :column) t)
-                (not (getf field-def :target))
-                (not (getf field-def :join-table)))
+                (link-column-p field-def))
         (report-e "valid-featured-link-field"
           ":featured-link-field on type ~s must name a stored :type :text ~
-           field with :column t and no :target or :join-table, got ~s."
+           field with :column t and no :target, :join-table or :path, got ~s."
           ~type-key ~field-key))
-      (unless (and (getf source :view)
-                (eq (or (getf source :table) type-key) type-key)
-                (eq (getf source :column) field-key)
-                (eq (getf source :agg) :first))
+      (unless (own-column-source-p type-key field-key source)
         (report-e "valid-featured-link-field"
           ":featured-link-field ~s on type ~s must read its own column ~
            from a :view with :agg :first."
           ~field-key ~type-key))
-      (unless (and (eq (getf ui :widget) :textbox)
+      (unless (and (member (getf ui :widget) '(:textbox :link))
                 (not (getf ui :hide-label))
                 (stringp label) (plusp (length (u:trim label))))
         (report-e "valid-featured-link-field"
           ":featured-link-field ~s on type ~s requires :widget :textbox ~
-           and a visible, non-blank :label."
+           or :link and a visible, non-blank :label."
           ~field-key ~type-key))
       (valid-view-form-includes-field type-key type-def :featured-link-field
         field-key))))
@@ -6360,7 +6400,7 @@ project. Declared type is not storage: a :target field declares
 :file storage lives elsewhere. None of them is a page column.")
 
 (defparameter *page-widgets*
-  '(:textbox :textarea :code :markdown :stars :checkbox :select :heading)
+  '(:textbox :link :textarea :code :markdown :stars :checkbox :select :heading)
   ":private: Positive allowlist of widgets a page field may declare.
 Every entry has a read-only render in the frontend's
 renderReadOnlyField; everything else in *widgets* requires machinery
@@ -6619,8 +6659,8 @@ plist: the field def is :ui only (any other key is silently ignored
 junk on a hand-built compiled field), the key names a projectable
 column (valid-page-column), :ui runs finalize-ui, and the finalized
 widget must be in the positive page allowlist with its content-type
-rules (:markdown / :textarea / :code / :heading need :type :text, :checkbox
-needs :boolean, :stars needs a number, :select needs static
+rules (:link / :markdown / :textarea / :code / :heading need :type :text,
+:checkbox needs :boolean, :stars needs a number, :select needs static
 :options — finalize-ui checks shape only, and compile-field, which
 owns the options requirement everywhere else, never runs on a page
 field). Signals report-e."
@@ -6640,6 +6680,12 @@ field). Signals report-e."
          allowlist ~s."
         ~widget ~field-key ~type-key ~*page-widgets*))
     (case widget
+      (:link
+        (unless (link-column-p def)
+          (report-e "valid-page-fields"
+            ":widget :link on page field ~s of ~s requires a stored ~
+             :type :text content column without :path."
+            ~field-key ~type-key)))
       (:markdown
         (unless (eq col-type :text)
           (report-e "valid-page-fields"

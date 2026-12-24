@@ -19,6 +19,7 @@ import FilePath from './FilePath'
 import SearchSelect from './SearchSelect'
 import DateTimePicker from './DateTimePicker'
 import LinkIcon from './LinkIcon'
+import { CopyUrlButton, LinkWidget } from './LinkWidget'
 import { parseHash, parseQueryString, canonicalize,
          buildUrlState, urlStatesEqual, writeUrl,
          serializeUrlState, hashFor, viewQueryOf, parseScope,
@@ -92,6 +93,7 @@ async function errorMessage(res: Response, fallback: string): Promise<string> {
 interface Field {
   label: string
   'widget': string
+  'open-label'?: string
   path?: boolean
   table?: string
   precision?: number
@@ -1064,7 +1066,8 @@ function Region({ spec, parentId, onShowAll }: {
                   return (
                     <td
                       key={f}
-                      style={url !== null ? undefined : clampStyle}
+                      style={url !== null || field.widget === 'link'
+                        ? { overflow: 'visible' } : clampStyle}
                       title={text || undefined}
                     >
                       {url !== null
@@ -1746,6 +1749,10 @@ function renderCellValue(
   const widget = field['widget'] || ''
   const text = cellText(val, field)
 
+  if (widget === 'link') {
+    return <LinkWidget value={val} openLabel={field['open-label']} empty="" />
+  }
+
   if (widget === 'code') {
     return (
       <pre style={{
@@ -1868,74 +1875,6 @@ function CellChip({ value, active, nav, onFilter, onOpen,
   )
 }
 
-// The copy control on a file row's list cell (item "Copy file URL
-// (H)"): the guest-facing /p/files/<type>/<path> URL, ready to
-// paste into Markdown — the only image source the public walker
-// renders inline. A self-contained <button> (inside
-// INTERACTIVE_SELECTOR, like CellChip) following the copyBestLink
-// discipline: the availability guard, the try / catch, a token ref
-// fencing the pending writeText, and the 'copied' | 'failed'
-// confirmation clearing on its 2000 ms timer. One addition the
-// App-level pattern does not cover: the main list's rows key by
-// idx, so sorting, paging, filtering, searching, or switching tabs
-// reuses this instance without unmounting it — the reset effect
-// keyed on the target URL (clear timer, bump token, reset state)
-// plus the unmount cleanup keep row A's confirmation from bleeding
-// onto row B. The cell gates on publicFileUrl !== null, so the url
-// prop is a string and writeText typechecks.
-function CopyFileUrlButton({ url }: { url: string }) {
-  const [state, setState] =
-    useState<'copied' | 'failed' | null>(null)
-  const timer = useRef<ReturnType<
-    typeof setTimeout> | null>(null)
-  const token = useRef(0)
-  useEffect(() => {
-    return () => {
-      if (timer.current) clearTimeout(timer.current)
-      token.current++
-      setState(null)
-    }
-  }, [url])
-  const label = state === 'copied' ? 'Copied'
-    : state === 'failed' ? 'Copy failed' : 'Copy URL'
-  const onClick = () => {
-    const mine = ++token.current
-    if (timer.current) clearTimeout(timer.current)
-    const finish = (s: 'copied' | 'failed') => {
-      if (token.current !== mine) return
-      setState(s)
-      if (timer.current) clearTimeout(timer.current)
-      timer.current = setTimeout(() => {
-        if (token.current === mine) setState(null)
-      }, 2000)
-    }
-    try {
-      if (navigator.clipboard == null
-          || typeof navigator.clipboard.writeText
-            !== 'function') {
-        finish('failed')
-        return
-      }
-      navigator.clipboard.writeText(url)
-        .then(() => finish('copied'))
-        .catch(() => finish('failed'))
-    } catch {
-      finish('failed')
-    }
-  }
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title="Copy file URL — paste into Markdown"
-      aria-label="Copy file URL — paste into Markdown"
-      style={{ flexShrink: 0 }}>
-      <LinkIcon />
-      {label}
-    </button>
-  )
-}
-
 // The file-path cell's content: the clamped text and the copy
 // button side by side in a flex wrapper. The wrapper carries the
 // maxWidth because the tables use the default table-layout: auto
@@ -1963,7 +1902,7 @@ function PathCellContent({ url, children }: {
       }}>
         {children}
       </span>
-      <CopyFileUrlButton url={url} />
+      <CopyUrlButton url={url} markdown />
     </span>
   )
 }
@@ -1975,7 +1914,7 @@ function PathCellContent({ url, children }: {
 // of silently rendering a text input. '' stays a text input
 // (the compiler's own default rule for a missing :widget).
 const WIDGET_VOCABULARY = new Set([
-  'textbox', 'textarea', 'code', 'markdown', 'stars', 'checkbox',
+  'textbox', 'textarea', 'code', 'markdown', 'link', 'stars', 'checkbox',
   'checkbox-list', 'select', 'search-select', 'file', 'file-path',
   'password-new', 'password-read', 'button', 'hidden', 'image',
   'image-list', 'heading', 'date-time'
@@ -2101,10 +2040,11 @@ function renderFormField(
     )
   }
 
-  if (widget === 'textbox' || widget === '') {
+  if (widget === 'textbox' || widget === 'link' || widget === '') {
     return (
       <input
-        type="text"
+        type={widget === 'link' ? 'url' : 'text'}
+        aria-label={widget === 'link' ? field.label : undefined}
         value={value || ''}
         onChange={e => onChange(e.target.value)}
         style={{ width: '80ch', maxWidth: '100%' }}
@@ -2204,6 +2144,10 @@ function renderReadOnlyField(
   ctx?: ReadOnlyCtx
 ): React.ReactNode {
   const widget = field['widget'] || ''
+
+  if (widget === 'link') {
+    return <LinkWidget value={value} openLabel={field['open-label']} />
+  }
 
   if (widget === 'image-list') {
     const paths: string[] = Array.isArray(value) ? value : []
@@ -7538,8 +7482,8 @@ function App() {
                 const field = data.result['list-form']![f]
                 // Global one-line rule: text cells clamp to one
                 // line with an ellipsis; the full value rides
-                // along as the hover tooltip. Media cells and
-                // chip cells (M2M arrays, reference scalars)
+                // along as the hover tooltip. Media, link actions
+                // and chip cells (M2M arrays, reference scalars)
                 // keep their own layout (chips wrap).
                 const widget = field['widget'] || ''
                 const isMedia =
@@ -7600,7 +7544,7 @@ function App() {
                 const chipRendered =
                   (meta && meta.m2m
                     && Array.isArray(rec[f])) || refVal !== null
-                const clamp = !(isMedia || chipRendered)
+                const clamp = !(isMedia || chipRendered || widget === 'link')
                 const cellStyle: React.CSSProperties | undefined =
                   clamp ? {
                     maxWidth: '22rem',

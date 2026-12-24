@@ -48,3 +48,14 @@ export function bestLinkUrl(
 export function linkLabel(publicUrl: unknown): 'Public Link' | 'Link' {
   return hasPublicUrl(publicUrl) ? 'Public Link' : 'Link'
 }
+
+// Unlike record permalinks, a :link is author-entered text. Match the
+// public renderer's featured-link-url. Keep the spelling (including
+// escapes, query and fragment) identical for opening and copying.
+export function linkFieldUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const url = value.trim()
+  if (/[\x00-\x20\x7f\\]/.test(url)) return null
+  return /^https?:\/\/[a-z0-9][a-z0-9.-]*(?::\d+)?(?:[/?#]|$)/i.test(url)
+    ? url : null
+}

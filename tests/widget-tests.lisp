@@ -27,6 +27,12 @@ are FIELD-PLISTS. Each entry is (field-key . field-def-plist)."
 the compiled :wt type definition."
   (getf (compile-model (apply #'widget-test-model field-plists)) :wt))
 
+(defun widget-site-field (&key (ui '(:widget :link)) (type :text)
+                           (column t) extra
+                           (source '(:view :main :column :site :agg :first)))
+  "A stored URL field for widget-compile, with one rule varied at a time."
+  `(:site :type ,type :column ,column :ui ,ui :source ,source ,@extra))
+
 (defun compiled-field-ui (type-key field-key)
   "Extract the :ui plist from a compiled field in *compiled-model*."
   (let* ((fields (u:tree-get *compiled-model* type-key :fields))
@@ -95,6 +101,69 @@ the compiled :wt type definition."
          (fields (getf compiled :fields))
          (label (getf (getf (getf fields :average-rating) :ui) :label)))
     (is (equal "Average Rating" label))))
+
+(test widget-link-default-open-label
+  "Only :link gets an action label; the field label is independent."
+  (let* ((compiled (widget-compile
+                     (widget-site-field)
+                     '(:note :type :text :column t :ui (:widget :textbox)
+                       :source (:view :main :column :note :agg :first))))
+         (site (u:tree-get compiled :fields :site :ui))
+         (note (u:tree-get compiled :fields :note :ui)))
+    (is (eq :link (getf site :widget)))
+    (is (equal "Site" (getf site :label)))
+    (is (equal "Open" (getf site :open-label)))
+    (is-false (member :open-label (u:plist-keys note)))))
+
+(test widget-link-featured-field
+  "A featured :link still needs a visible field label even with :open-label."
+  (flet ((featured (ui)
+           (let ((wt (getf (widget-test-model (widget-site-field :ui ui))
+                       :wt)))
+             (compile-model
+               (list :wt (append wt '(:view-form (:fields t)
+                                      :featured-link-field :site)))))))
+    (let* ((model (featured '(:widget :link :label "Website"
+                              :open-label "Visit site")))
+           (ui (u:tree-get model :wt :fields :site :ui)))
+      (is (eq :site (u:tree-get model :wt :featured-link-field)))
+      (is (equal "Website" (getf ui :label)))
+      (is (equal "Visit site" (getf ui :open-label))))
+    (signals error
+      (featured '(:widget :link :hide-label t :open-label "Visit site")))))
+
+(test widget-link-invalid-open-label
+  "Explicit nil, non-strings and blanks are errors, as is another widget."
+  (dolist (label (list nil :missing 42 "" "   " (format nil "~c~%" #\Tab)))
+    (signals validation-error
+      (widget-compile
+        (widget-site-field :ui (list :widget :link :open-label label)))))
+  (dolist (ui '((:open-label "Open") (:widget :textbox :open-label "Open")))
+    (signals error (widget-compile (widget-site-field :ui ui)))))
+
+(test widget-link-requires-stored-scalar-text
+  "A text display type alone doesn't guarantee one stored URL."
+  (dolist (args '((:type :integer)
+                  (:type :list)
+                  (:type :file)
+                  (:column nil)
+                  (:extra (:target :users))
+                  (:extra (:join-table :role-users)
+                   :source (:view :main :table :roles :column :name
+                            :agg :distinct))
+                  (:source (:view :main :column :site :agg :list))
+                  (:source (:view :main :column :site :agg :distinct))
+                  (:source (:view :main :column :id :agg :first))))
+    (signals error (widget-compile (apply #'widget-site-field args)))))
+
+(test widget-link-rejects-file-path-and-rollup
+  "Neither a file path nor a rollup's text pass-through is a URL column."
+  (let ((types (fp-file-types :name-ui '(:widget :link))))
+    (signals error (compile-model types)))
+  (let* ((board (ru-leaderboard))
+         (name (second (assoc :name (getf board :fields)))))
+    (setf (getf name :ui) '(:widget :link))
+    (signals error (ru-compile board))))
 
 (test widget-reject-unknown-widget
   "Unknown :widget value fails compile."

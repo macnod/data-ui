@@ -4,10 +4,11 @@
 ;; markdown body — :model (:widget :code), :patch (:widget :code
 ;; with :hide-label t), :notes (:widget :textarea), and :level
 ;; (:widget :textbox) — so the record document's scalar <dl> can be
-;; pinned row by row. The optional featured URL is not a scalar row.
+;; pinned row by row. Only the manual link is a scalar row: the demo
+;; URL appears beside the title.
 '(:title "Public Code Test"
   :name "public-code-test"
-  :version "0.2"
+  :version "0.3"
   :domain "pp-code-test.demo.data-ui.com"
   :repl nil
   :guest-allowed t
@@ -34,8 +35,13 @@
           :column t)
        :demo-url
         (:type :text
-          :ui (:label "Try & explore" :widget :textbox)
+          :ui (:label "Application" :widget :link :open-label "Try & explore")
           :source (:view :main :column :demo-url :agg :first)
+          :column t)
+       :manual
+        (:type :text
+          :ui (:label "Manual" :widget :link)
+          :source (:view :main :column :manual :agg :first)
           :column t)
        :model
         (:type :text
@@ -57,7 +63,8 @@
           :ui (:label "Level" :widget :textbox)
           :source (:view :main :column :level :agg :first)
           :column t))
-      :list-form (:fields (:name))
-      :view-form (:fields (:name :body :demo-url :model :patch :notes :level))
+      :list-form (:fields (:name :demo-url))
+      :view-form (:fields (:name :body :demo-url :manual :model :patch
+                           :notes :level))
       :update-form (:fields t)
       :add-form (:fields t))))

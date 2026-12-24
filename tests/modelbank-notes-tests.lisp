@@ -21,7 +21,7 @@
 
 (def-suite modelbank-notes-pure
   :description
-  "Model Bank 0.5 read off models/modelbank.lisp and its fixture (no
+  "Model Bank 0.7 read off models/modelbank.lisp and its fixture (no
 model loaded, no database)")
 
 (def-suite modelbank-notes-suite
@@ -49,7 +49,7 @@ t, in declaration order."
     collect key))
 
 (test modelbank-carries-the-notes-region
-  "models/modelbank.lisp is at 0.5 and compiles (a pure compile-model:
+  "models/modelbank.lisp is at 0.7 and compiles (a pure compile-model:
   no database is touched). A model's view form hides the gallery and
   carries the notes region, newest first. An image's model and a note's
   model are both nullable, and a note outlives its model. Search reads
@@ -57,7 +57,7 @@ t, in declaration order."
   may recur."
   (let* ((model (mbn-read-model "models/modelbank.lisp"))
          (compiled (compile-model (getf model :types))))
-    (is (equal "0.5" (getf model :version)))
+    (is (equal "0.7" (getf model :version)))
     (is (equal '(:fields t
                  :hide-list t
                  :children ((:type :notes

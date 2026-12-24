@@ -604,6 +604,14 @@ error."
                                          (:ui (:widget :markdown)))
                               :view-form '(:fields (:published)))))))
 
+(test pt-link-non-text-signals
+  "A page cannot present a boolean content column as a link."
+  (signals error
+    (compile-model (pt-model
+                     :about (pt-page-def
+                              :fields '(:published (:ui (:widget :link)))
+                              :view-form '(:fields (:published)))))))
+
 (test pt-image-widget-signals
   ":widget :image is not in the page allowlist (not a projectable
 scalar)."
@@ -760,6 +768,18 @@ carries the widget and :hide-label t verbatim."
          (ui (u:tree-get m :about :fields :title :ui)))
     (is (eq :heading (getf ui :widget)))
     (is (eq t (getf ui :hide-label)))))
+
+(test pt-link-compiles
+  "Link overlays get the same default and authored action labels as fields."
+  (let* ((page (pt-page-def
+                 :fields '(:title (:ui (:widget :link))
+                           :body (:ui (:widget :link :open-label "Read")))))
+         (model (compile-model (pt-model :about page)))
+         (fields (u:tree-get model :about :fields)))
+    (is (eq :link (u:tree-get fields :title :ui :widget)))
+    (is (equal "Open" (u:tree-get fields :title :ui :open-label)))
+    (is (equal "Read" (u:tree-get fields :body :ui :open-label)))
+    (is (eq :textbox (u:tree-get model :pages :fields :title :ui :widget)))))
 
 (test pt-compile-success-where-bind
   ":page-where for the text-slug clause is a bind placeholder, not

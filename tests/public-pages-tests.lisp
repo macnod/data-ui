@@ -2609,6 +2609,7 @@ directly rather than followed by drakma."
                 :level "basic")
       :plain (snippet "Markdown only"
                :body (format nil "```lisp~%(+ 1 2)~%```")
+               :manual "https://example.org/reference#start"
                :model "   "))))
 
 (def-suite public-code-suite
@@ -2738,11 +2739,32 @@ directly rather than followed by drakma."
     (is-true (and link (< link (search "A <em>small" article))))
     (is (= 1 (pp-media-count "demo.example" article)))
     (is (= 1 (pp-media-count "Try &amp; explore" article)))
+    (is (null (search "<dt>Application</dt>" article)))
     (is (search "target=\"_blank\" rel=\"noopener noreferrer\"" article)))
   (dolist (url '(nil :null " " "//example.org/" "javascript:alert(1)"
                  "https://user@example.org" "https:///missing-host"
-                 "https://example.org/x y" "/p/not-an-external-link"))
+                 "https://example.org/x y" "/p/not-an-external-link"
+                 "https://example.org\\other"))
     (let ((article (render-record-body :snippets
-                     (list :record (list :name "No link" :demo-url url)))))
+                     (list :record (list :name "No link" :demo-url url
+                                     :manual url)))))
       (is (null (search "<a " article)))
+      (is (null (search "<dl" article)))
       (is (null (search "Try &amp; explore" article))))))
+
+(test pp-link-widget
+  ;; The same caption reaches the app; no special Model Bank field names.
+  (let ((forms (fe-fields :snippets "guest")))
+    (dolist (form '(:list-form :view-form :add-form :update-form))
+      (is (eq :link (u:tree-get forms form :demo-url :widget)))
+      (is (equal "Try & explore" (u:tree-get forms form :demo-url :open-label))))
+    (is (equal "Open" (u:tree-get forms :view-form :manual :open-label))))
+  (let ((article (pp-code-article :plain)))
+    (is (search "<dt>Manual</dt>" article))
+    (is (search "href=\"https://example.org/reference#start\"" article))
+    (is (search ">Open <span" article))
+    (is (null (search "<button" article))))
+  ;; A pre-:link featured textbox still uses its own field label.
+  (is (search ">Visit &amp; read <span"
+        (render-web-link '(:ui (:widget :textbox :label "Visit & read"))
+          "https://example.org/"))))

@@ -21,7 +21,7 @@ const out = ts.transpileModule(src, {
 const mod = await import(
   'data:text/javascript;base64,'
   + Buffer.from(out).toString('base64'))
-const { hashPermalink, bestLinkUrl, hasPublicUrl, linkLabel } = mod
+const { hashPermalink, bestLinkUrl, hasPublicUrl, linkLabel, linkFieldUrl } = mod
 
 let passed = 0
 function ok(name, fn) {
@@ -31,6 +31,22 @@ function ok(name, fn) {
 }
 
 const UUID = 'c0ffee00-1234-5678-9abc-def012345678'
+
+ok('link field preserves the full address used for Open and Copy', () => {
+  for (const value of [
+    'https://second-take.demo.data-ui.com/p/',
+    'HTTP://localhost:8081/#/app?type=items&id=2',
+    'https://demo.example/files/a%20b?a=1&b=2#part'
+  ]) assert.equal(linkFieldUrl(`  ${value}  `), value)
+})
+ok('link field rejects non-web, credentialed and ambiguous targets', () => {
+  for (const value of [
+    null, undefined, 1, [], '', '   ', '/p/files/images/a.png',
+    '//example.org/', 'mailto:me@example.org', 'javascript:alert(1)',
+    'https://user@example.org', 'https:///missing-host',
+    'https://example.org/a b', 'http://a\n.com', 'https://a\\b/'
+  ]) assert.equal(linkFieldUrl(value), null)
+})
 
 // ---- hashPermalink ----
 ok('hashPermalink: reproduces the exact old string', () => {

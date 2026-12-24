@@ -542,9 +542,10 @@ a{color:#06c}
   justify-content:space-between;gap:.75rem 1rem;margin:1.5rem 0}
 .record-intro h1{margin:0;line-height:1.25}
 .record-intro .meta{margin:.4rem 0 0;color:#586576}
-.record-intro>a{color:white;background:#06c;border-radius:6px;
+.record-intro>a,dd.web-link>a{display:inline-block;color:white;
+  background:#06c;border-radius:6px;
   padding:.55rem .9rem;font-size:.95rem;font-weight:600;text-decoration:none}
-.record-intro>a:hover{background:#004d99}
+.record-intro>a:hover,dd.web-link>a:hover{background:#004d99}
 img{max-width:100%;height:auto}
 img.md-icon{width:1.5em;height:1.5em;object-fit:contain;vertical-align:middle}
 video{display:block;max-width:100%;height:auto}
@@ -1968,8 +1969,9 @@ element. Do not HTML-escape the block."
     (format nil "~:(~a~)" field-key)))
 
 (defun featured-link-url (value)
-  ":private: Only an explicitly entered absolute web URL. Require a host
-and reject rather than repair embedded whitespace or control characters."
+  ":private: Absolute web URLs for featured links and :link fields.
+Require a host and reject embedded whitespace or controls. The app's
+linkFieldUrl applies the same rule before enabling Open and Copy."
   (when (nonblank-string-p value)
     (let ((url (u:trim value)))
       (when (and (re:scan
@@ -1979,20 +1981,33 @@ and reject rather than repair embedded whitespace or control characters."
               (equal url (public-url-policy url)))
         url))))
 
+(defun render-web-link (def value)
+  ":private: The public Open control, or NIL for an unusable URL.
+Featured textboxes predate :link and use the field label as their caption."
+  (let* ((url (featured-link-url value))
+         (ui (getf def :ui))
+         (caption (if (eq (getf ui :widget) :link)
+                    (getf ui :open-label)
+                    (getf ui :label))))
+    (when url
+      (html-anchor url
+        (format nil "~a <span aria-hidden=\"true\">↗</span>"
+          (html-escape caption))
+        :external t))))
+
 (defun render-record-intro (type-key rec meta)
   ":private: Title and byline, with the optional featured link alongside.
 Only the guest projection supplies the URL, never the record's source code."
   (let* ((intro (format nil "<h1>~a</h1>~a"
                   (html-escape (public-title type-key rec)) (or meta "")))
          (key (u:tree-get *compiled-model* type-key :featured-link-field))
-         (url (and key (featured-link-url (u:tree-get rec :record key)))))
-    (if url
+         (link (when key
+                 (render-web-link
+                   (u:tree-get *compiled-model* type-key :fields key)
+                   (u:tree-get rec :record key)))))
+    (if link
       (format nil "<div class=\"record-intro\"><div>~a</div>~a</div>"
-        intro
-        (html-anchor url
-          (format nil "~a <span aria-hidden=\"true\">↗</span>"
-            (html-escape (field-label type-key key)))
-          :external t))
+        intro link)
       intro)))
 
 (defun author-field-key (type-key)
@@ -2382,12 +2397,12 @@ value says whether the projection actually printed any code."
          (rows
            (loop for key in (public-view-field-keys type-key)
              for def = (u:tree-get type :fields key)
-             when (and (not (member key skip))
-                    (scalar-field-row-p type-key key fields))
-             collect (progn
-                       (when (eq :code (u:tree-get def :ui :widget))
-                         (setf code-p t))
-                       (render-field-row type-key key def fields)))))
+             for row = (and (not (member key skip))
+                         (scalar-field-row-p type-key key fields)
+                         (render-field-row type-key key def fields))
+             when (and row (eq :code (u:tree-get def :ui :widget)))
+             do (setf code-p t)
+             when row collect row)))
     (values (when rows (format nil "<dl class=\"fields\">~{~a~}</dl>" rows))
       code-p)))
 
@@ -2583,8 +2598,8 @@ Only the fixed module can reveal the button or decorate the source."
 — the one row printer of both document bodies, called by
 render-scalar-dl for a record and render-page-body for a page.
 :hide-label t omits the label text; :textarea uses class=\"prewrap\";
-:code gets a listing with its own copy control; every
-other widget goes through scalar-value-html."
+:code gets a listing with its own copy control; :link opens the URL
+or omits the row. Other widgets go through scalar-value-html."
   (let* ((widget (u:tree-get def :ui :widget))
          (label (if (u:tree-get def :ui :hide-label)
                   ""
@@ -2595,6 +2610,11 @@ other widget goes through scalar-value-html."
         (format nil "<dt>~a</dt><dd class=\"prewrap\">~a</dd>"
           label (html-escape value)))
       (:code (render-code-row label value))
+      (:link
+        (let ((link (render-web-link def value)))
+          (when link
+            (format nil "<dt>~a</dt><dd class=\"web-link\">~a</dd>"
+              label link))))
       (otherwise
         (format nil "<dt>~a</dt><dd>~a</dd>"
           label (scalar-value-html type-key key value))))))
@@ -2637,9 +2657,9 @@ render nothing. The second value says whether a :code field rendered."
                 (flush-rows)
                 (push (markdown-html value) parts)))
             ((value-present-p value)
-              (when (eq widget :code) (setf code-p t))
-              (push (render-field-row type-key key def fields)
-                rows)))))
+              (let ((row (render-field-row type-key key def fields)))
+                (when (eq widget :code) (setf code-p t))
+                (when row (push row rows)))))))
       (flush-rows))
     (values (format nil "<article>~{~a~}</article>" (nreverse parts))
       code-p)))
