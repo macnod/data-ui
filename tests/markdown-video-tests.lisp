@@ -350,9 +350,9 @@ width on SOURCE: its aria-label is LABEL, and CAPTION-ROW is the
   ;; an uncaptioned block contributes nothing
   (is (equal ""
          (plain-markdown-text (mdv-fence "video" '("/p/files/images/a.mp4")))))
-  ;; in a body the node joins its neighbours with nothing between, as
-  ;; every block node does
-  (is (equal "Para.Data UI in 30 secondsMore."
+  ;; in a body the node is one space from its neighbours, as every
+  ;; block node is
+  (is (equal "Para. Data UI in 30 seconds More."
          (plain-markdown-text
            (format nil "Para.~%~%~a~%More." *mdv-fence*))))
   ;; a block that is not one keeps its lines, as any code block does —
@@ -426,7 +426,7 @@ the page drew, as a browser would read it."
             "the figure is not between the paragraphs: ~a" html)
           (is (= 1 (pp-media-count "<video" html)))
           ;; the description is the captions, never the path
-          (is (search "<meta name=\"description\" content=\"Before the film.Data UI in 30 secondsAfter the film.\">"
+          (is (search "<meta name=\"description\" content=\"Before the film. Data UI in 30 seconds After the film.\">"
                 html)
             "description: ~a" html)
           ;; the head names neither the block's file nor an image from it

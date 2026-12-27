@@ -5551,6 +5551,61 @@ false — the distinction is the check)."
            got ~s."
           ~type-key ~open-key)))))
 
+(defun valid-visible-only-to (type-key type-def)
+  ":private: Validate :visible-only-to on the raw author TYPE-DEF of
+TYPE-KEY. The key is optional; present, its value is a non-empty list
+of non-empty, unique role-name strings (the :api-roles shape), and
+every role must be in the type's effective :type-roles — its role
+names in both declaration shapes, plus admin, which every type
+resource carries. That membership is the only compile-time catch for a
+misspelled role, which would otherwise hide the tab from everyone but
+admin: roles are created after validation, so existence cannot be
+checked here. Rejected where there is no tab to narrow: :internal t,
+:display nil, and a table type omitting :display (the
+valid-page-description rule — a rollup omitting :display defaults to
+t, and a page is always t). Signals report-e; returns nil."
+  (when (member :visible-only-to type-def)
+    (let ((only (getf type-def :visible-only-to))
+          (declared
+            (cons "admin"
+              (mapcar #'declared-role-name
+                (getf type-def :type-roles)))))
+      (unless (and (listp only) only (every #'stringp only))
+        (report-e "valid-visible-only-to"
+          ":visible-only-to on type ~s must be a non-empty list of ~
+           role-name strings; got ~a."
+          ~type-key ~only))
+      (when (find "" only :test #'equal)
+        (report-e "valid-visible-only-to"
+          ":visible-only-to role names on type ~s must be non-empty ~
+           strings."
+          ~type-key))
+      (unless (= (length (u:distinct-values only)) (length only))
+        (report-e "valid-visible-only-to"
+          ":visible-only-to on type ~s has repeated role names."
+          ~type-key))
+      (dolist (role only)
+        (unless (member role declared :test #'equal)
+          (report-e "valid-visible-only-to"
+            "Role ~a in :visible-only-to on type ~s is not in that ~
+             type's :type-roles; declare it there or drop it here."
+            ~role ~type-key)))
+      (when (getf type-def :internal)
+        (report-e "valid-visible-only-to"
+          ":visible-only-to on internal type ~s never reaches a tab ~
+           (be-types collects non-internal types only); drop :internal ~
+           t or the key."
+          ~type-key))
+      (unless (or (getf type-def :display)
+                (getf type-def :page)
+                (and (getf type-def :rollup)
+                     (not (member :display type-def))))
+        (report-e "valid-visible-only-to"
+          ":visible-only-to on type ~s without :display t never ~
+           reaches a tab (be-types collects display types only); ~
+           declare :display t or drop the key."
+          ~type-key)))))
+
 (defun expand-compose-hooks (type-key type-def)
   "Scan TYPE-DEF's fields for :compose and synthesize :compose-string lifecycle
 hook forms. Returns a plist of :pre-create / :pre-update hook lists to append
@@ -6925,6 +6980,7 @@ exist even as a string. DDL / DML skips key off :phase-a-shape :measure (stage-2
 
 (defun compile-type-def (model type-key)
   (let ((type-def (getf model type-key)))
+    (valid-visible-only-to type-key type-def)
     (cond
       ;; :page t is the sole declaration (the :rollup t precedent):
       ;; a present key with any other value is a compile error, not
@@ -7292,7 +7348,7 @@ key has no value."
             (or (keywordp sdef) (listp sdef)))
            t)
          ((and
-            (equal key :type-roles)
+            (member key '(:type-roles :visible-only-to))
             (listp sdef)
             t))
          ((and
@@ -7637,6 +7693,8 @@ models/test/ are test fixtures and are excluded."
       ;; create-tables' report — (:added … :drift …): the columns the
       ;; pass added to existing tables, and the schema it left for hand
       ;; SQL. The second return value; the summary stays the first.
+      ;; add-type-roles appends (:removed …) — the roles it detached
+      ;; from type resources — and only when it detached any.
       with report = nil
       for type-key in (u:plist-keys compiled-model)
       for type-def in (u:plist-values compiled-model)
@@ -7647,7 +7705,9 @@ models/test/ are test fixtures and are excluded."
       (setf report (create-tables))
       (ensure-declared-roles)
       (ensure-model-roles)
-      (add-type-roles)
+      (let ((removed (add-type-roles)))
+        (when removed
+          (setf report (append report (list :removed removed)))))
       (add-system-user-settings)
       (add-root-fs-resources)
       ;; The caller-zone repository, warmed before the server listens
@@ -7681,11 +7741,13 @@ tables associated with user-defined types), then call SET-MODEL with MODEL."
 (defun heal-model ()
   ":public: Re-run SET-MODEL's idempotent tail against the currently
 compiled model: create missing tables, indexes, and triggers
-(CREATE-TABLES), ensure declared and model roles exist, add missing type
-resources, system user settings, and root fs resources. Every step probes
-before it writes, so existing tables, rows, roles, and resources are never
+(CREATE-TABLES), ensure declared and model roles exist, reconcile each
+type resource to its declared roles, and add missing system user
+settings and root fs resources. Every step probes before it writes, so
+existing tables, rows, row resources, roles, and memberships are never
 dropped or rewritten beyond two add-only steps and one built-in
-column-type conversion — safe to call at any time.
+column-type conversion — and one removal, on a type's resource and
+never on a table (ADD-TYPE-ROLES, below) — safe to call at any time.
 
 Three things change on existing tables. Two are add-only: a Data UI-managed
 table (every type but the seven rbac-owned base tables) gains the nullable
@@ -7703,7 +7765,17 @@ columns, every other column type and nullability change, leftover
 columns, unique and foreign-key shape, and an identity index that stands
 shaped differently than the model's. The database clock is not healed
 here: init-database pins it to UTC, separately, before any table work.
-Returns CREATE-TABLES' report, (:added <entries> :drift <entries>).
+Returns CREATE-TABLES' report, (:added <entries> :drift <entries>),
+carrying a third key, (:removed <entries>), when ADD-TYPE-ROLES
+detached a role.
+
+A fourth change, and the only removal, is not on a table: each type
+resource is reconciled to its type's declared :type-roles, so a role
+the model no longer declares there is detached from it (ADD-TYPE-ROLES)
+— never admin, never a row's roles, never a membership. Each detachment
+is one warning in the log and one entry under :removed in the report.
+A role link on a type is derived from the model and holds no data: it
+comes back by redeploying a model that declares it.
 
 The purpose is healing schema and RBAC drift after a snapshot restore onto a
 running image: a restore swaps the entire public schema, so tables and
@@ -7716,7 +7788,9 @@ at startup."
   (let ((report (create-tables)))
     (ensure-declared-roles)
     (ensure-model-roles)
-    (add-type-roles)
+    (let ((removed (add-type-roles)))
+      (when removed
+        (setf report (append report (list :removed removed)))))
     (add-system-user-settings)
     (add-root-fs-resources)
     report))
@@ -8515,19 +8589,36 @@ full CRUD)."
       :role role :permissions permissions)
     (a:add-role *rbac* role :permissions permissions)))
 
+(defun undeclared-type-roles (resource-name declared)
+  ":private: The roles attached to the type resource RESOURCE-NAME that
+DECLARED — the type's role names — does not list, admin excepted. What
+add-type-roles removes; nil on a converged database."
+  (remove-if
+    (lambda (role)
+      (or (string= role "admin")
+        (member role declared :test #'equal)))
+    (a:list-resource-role-names *rbac* resource-name)))
+
 (defun add-type-roles ()
-  "Attach declared :type-roles to each type's type resource. A
-missing resource is created with the declared roles (plus admin,
-the always-attached default). A pre-existing resource is healed
-add-only: each declared role it is missing is attached; nothing is
-ever removed — runtime grants through be-add-type-roles are a
-second writer whose ceiling the declaration must not revoke, and
-heal-model's never-touch promise holds. Self-converges on every
-existing database at the next set-model / heal-model / restart."
+  "Attach each type's declared :type-roles to its type resource and
+remove every role the declaration no longer names — the model is the
+only writer of a type's roles. A missing resource is created with the
+declared roles (plus admin, the always-attached default). A
+pre-existing resource is reconciled to the declaration: each declared
+role it is missing is attached, and each role it carries that the type
+neither declares nor is admin is removed. admin is never removed, and
+row resources and role memberships are never touched: a role link on a
+type is derived from the model, holds no data, and comes back by
+redeploying the model that declares it. Each removal is one warning
+under in=add-type-roles. Returns the removal entries, nil on a
+converged database. Self-converges on every existing database at the
+next set-model / heal-model / restart."
   (loop with m = *compiled-model*
+    with removed = nil
     for type-key in m by #'cddr
     for type-def in (cdr m) by #'cddr
     for roles = (add-to-list (getf type-def :type-roles) "admin")
+    for declared = (mapcar #'declared-role-name roles)
     for resource-name = (type-resource-name type-key)
     when (type-has-roles type-def)
     do
@@ -8544,7 +8635,24 @@ existing database at the next set-model / heal-model / restart."
           (dolist (role missing)
             (pl:pdebug :in "add-type-roles" :state "attaching type role"
               :type-key type-key :resource-name resource-name :role role)
-            (a:add-resource-role *rbac* resource-name role)))))))
+            (a:add-resource-role *rbac* resource-name role))
+          (dolist (role (undeclared-type-roles resource-name declared))
+            (a:remove-resource-role *rbac* resource-name role)
+            (pl:pwarn :in "add-type-roles" :state "removed type role"
+              :type-key type-key :resource-name resource-name :role role
+              :hint (format nil
+                      "Type ~s no longer declares the role ~a in ~
+                       :type-roles, so it was removed from the type ~
+                       resource. Declare it there to keep it: a role ~
+                       granted on a type by hand lasts only until the ~
+                       next start, deploy or restore."
+                      type-key role))
+            (push (list :kind :type-role
+                        :type-key type-key
+                        :resource-name resource-name
+                        :role role)
+              removed)))))
+    finally (return (nreverse removed))))
 
 (defun model-for (type-key)
   (getf *compiled-model* type-key))

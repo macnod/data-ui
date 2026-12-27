@@ -241,3 +241,17 @@ export function regionHopViewMode(
   return category === 'system' ? 'admin'
     : category === 'settings' ? 'settings' : 'app'
 }
+
+// Whether the two hops out of a child region may be offered: the
+// footer "All N <child> »" link and each expanded row's "Open »"
+// permalink. Both land on the child type's own surface — its tab and
+// its record page — so both need the child in the viewer's
+// /api/types list (lowercased names, the chipNav.ts rule). A child
+// the viewer cannot reach keeps its rows and loses both links: a
+// :visible-only-to type, or one whose type resource the viewer
+// cannot read.
+export function regionHopsAllowed(
+  childType: string, visibleTypes: string[]
+): boolean {
+  return visibleTypes.includes(childType.toLowerCase())
+}

@@ -363,6 +363,7 @@ For a detailed comparison of Data UI's approach against existing tools, see [Com
 - `:suppress-roles t` (type-level) to suppress the injected `roles` field in forms
 - `:category` (type-level) to place a type in the selector: `:user`, `:settings` (Settings tab), or `:system`. Author key, not reserved to built-ins
 - `:type-roles` to declare which roles may create a row of a type (also overrides defaults on built-in types). Not the same thing as the roles a row carries; see [Type Roles and Row Roles](docs/roles.md)
+- `:visible-only-to` (type-level) to offer the type's tab only to the listed roles, or to holders of the admin role, leaving the declaration, who may create, the rows and public-page eligibility as they are; see [Narrowing the tab](docs/model-reference.md#narrowing-the-tab-visible-only-to)
 - `:sortable t` / `:searchable t` on a field to enable list sorting (clickable headers) and free-text search (ILIKE)
 - `:default-sort` (type-level) to declare the sort used when a request sends none
 - `:rollup t` + `:grain` for read-only analytical types (SQL `GROUP BY` aggregates, no physical table)

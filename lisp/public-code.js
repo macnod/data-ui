@@ -1,5 +1,5 @@
-// Inlined and hash-pinned by public-pages.lisp. Source stays text throughout,
-// even when a string or comment in the listing contains HTML.
+// Inlined and hash-pinned by public-pages.lisp, imported by CodeListing.tsx.
+// Source stays text throughout, even for HTML inside a string or comment.
 // An unfinished string can run to the end of a draft. Only a complete
 // quoted string can be a JSON key (a colon inside a string is not a key).
 const quoted = /"(?:[^"\\]|\\[\s\S])*/.source
@@ -40,30 +40,50 @@ function highlight(code, source) {
   code.replaceChildren(result)
 }
 
-function enableCopy(heading, code, source) {
+/**
+ * Snapshot the original text before decorating it. React can reuse both
+ * elements for a different record while a clipboard write is pending.
+ * @param {Element} heading
+ * @param {HTMLElement} code
+ */
+export function attachCodeListing(heading, code) {
+  const source = code.textContent
   const button = heading.querySelector('button')
   const status = heading.querySelector('[role=status]')
   let reset
-  button.addEventListener('click', async () => {
+  let attempt = 0
+  async function copy() {
+    const mine = ++attempt
     clearTimeout(reset)
     try {
       await navigator.clipboard.writeText(source)
+      if (mine !== attempt) return
       status.textContent = 'Copied'
     } catch {
       // Clipboard permission denied, or a plain HTTP development site.
+      if (mine !== attempt) return
       const selection = window.getSelection()
       selection?.selectAllChildren(code)
       status.textContent = selection && !selection.isCollapsed
         ? 'Code selected. Use Copy.' : 'Select the code to copy it.'
     }
     reset = setTimeout(() => { status.textContent = '' }, 3000)
-  })
+  }
+  button.addEventListener('click', copy)
   button.hidden = false
+  highlight(code, source)
+  return () => {
+    attempt++
+    clearTimeout(reset)
+    button.removeEventListener('click', copy)
+    status.textContent = ''
+  }
 }
 
-for (const field of document.querySelectorAll('dl.fields > dd.listing')) {
-  const code = field.querySelector('pre > code')
-  const source = code.textContent
-  enableCopy(field.previousElementSibling, code, source)
-  highlight(code, source)
+// Only /p/ has server-rendered listings at module load.
+if (typeof document !== 'undefined') {
+  for (const field of document.querySelectorAll('dl.fields > dd.listing')) {
+    attachCodeListing(field.previousElementSibling,
+      field.querySelector('pre > code'))
+  }
 }

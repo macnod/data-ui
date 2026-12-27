@@ -479,6 +479,8 @@ The public pages (`/p/`, the sitemap, the feed) build every absolute URL — can
 - staging: `profile create` writes `PUBLIC_ORIGIN=http://127.0.0.1:<port>` into `profile.env`; `profile expose` rewrites it to `https://<domain>` and `profile unexpose` restores the loopback spelling, each printing that the profile must be restarted so the image re-reads it. `load_profile` treats the key as required — existing profiles must add the line (a missing origin is how a staging unfurl ships a loopback canonical)
 - production: the deploy template sets `PUBLIC_ORIGIN=https://{{DOMAIN}}` in the pod env
 
+For Model Bank, `staging update` temporarily removes the public route. If Model Bank was public, `staging activate-modelbank` writes the selected model's HTTPS staging origin **before** restarting the service, even when it leaves the route closed. The later `--expose` reuses that process. Before restoring the route it checks the running server's `robots.txt` over loopback for the public `Sitemap:` URL. A mismatch leaves Model Bank unexposed: check the model's staging domain and the profile's `PUBLIC_ORIGIN`, then rerun `staging update` and activation. Editing `profile.env` alone cannot change the URLs a running process serves.
+
 A bad value is a 500 on `/p/` (the log names `PUBLIC_ORIGIN`); the authenticated API keeps working. Public pages are rendered on request and need no rebuild after a snapshot restore.
 
 ### `LOG_SEVERITY` (log severity)

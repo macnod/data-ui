@@ -167,8 +167,9 @@
      ;; Petting-zoo D1 overlays: guest reads the built-in account /
      ;; role / permission lists (tier identity stays visible; :settings
      ;; stays structurally unreachable — guest is never granted the
-     ;; settings role). add-type-roles only inserts missing resources,
-     ;; so these must be present before the profile's first set-model.
+     ;; settings role). add-type-roles reconciles each type resource to
+     ;; the model at every start, so the overlays attach whenever they
+     ;; are declared.
      :users (:type-roles ("logged-in" "public" "user-creator"))
      :roles (:type-roles ("logged-in" "public" "role-creator"))
      :permissions (:type-roles ("logged-in" "public" "permission-creator"))))

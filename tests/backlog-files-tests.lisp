@@ -362,3 +362,70 @@ and a file inserted with roles omitted is private (no folder inheritance)."
                                 "/p/files/files/public/omitted-roles.png")))))
         (bf-delete-if-present :files priv-file-id)
         (bf-delete-if-present :directories u1-dir-id)))))
+
+(test bf-form-seed-without-public-born-private
+  "The Add form's seed — the list envelope's type-roles minus public
+(the item \"Add and Reply forms pre-check the public role\") — makes a
+row no guest reads: guest is refused, the list record carries no
+:public-url and its public page answers 404. The wire list keeps
+public (the Roles box lists it unticked), and a row inserted with the
+list as it stands is public: the control."
+  (let ((type-roles (getf (be-list :items "admin") :type-roles))
+        private-id public-id)
+    (unwind-protect
+        (progn
+          ;; The wire list is the type's whole role list, public
+          ;; included: the Roles box needs it there to list it.
+          (is-true (member "public" type-roles :test #'equal))
+          (is (equal (bf-sorted *bf-public-roles*)
+                  (bf-sorted type-roles)))
+          (setf private-id
+            (be-insert :items '(:title "Seed Without Public") "admin"
+              :roles (remove "public" type-roles :test #'equal)))
+          (setf public-id
+            (be-insert :items '(:title "Seed With Public") "admin"
+              :roles type-roles))
+          (let* ((records (getf (be-list :items "admin" :limit 200)
+                            :records))
+                 (by-id (lambda (id)
+                          (find id records
+                            :key (lambda (r) (getf r :id))
+                            :test #'equal)))
+                 (private-rec (funcall by-id private-id))
+                 (public-rec (funcall by-id public-id)))
+            (is-true private-rec)
+            (is-true public-rec)
+            ;; The seed's row: private.
+            (is-false
+              (user-allowed-resource *guest-user* private-id "read"))
+            (is-false (member :public-url (u:plist-keys private-rec)))
+            (is (= 404 (first (bf-route :get
+                                (format nil "/p/items/~a" private-id)))))
+            ;; The control: the same insert with public named is public.
+            (is-true
+              (user-allowed-resource *guest-user* public-id "read"))
+            (is-true (member :public-url (u:plist-keys public-rec)))
+            (is (= 200 (first (bf-route :get
+                                (format nil "/p/items/~a" public-id)))))))
+      (bf-delete-if-present :items private-id)
+      (bf-delete-if-present :items public-id))))
+
+(test bf-upload-absent-roles-part-checks-nothing
+  "An upload with no roles part — (upload-requested-roles nil), the
+(NIL) the REST edge builds — names no roles: valid-file-meta caps
+nothing for admin and for a team user, and still refuses a caller
+without create on the parent. The named-role caps are pinned by
+bf-valid-file-meta-and-omitted-roles."
+  (with-bf-folders
+    (th-make-user "bf-u3" :roles *bf-team-roles*)
+    (finishes
+      (valid-file-meta :files "/attachments/absent.png" "admin"
+        (upload-requested-roles nil)))
+    (finishes
+      (valid-file-meta :files "/attachments/absent.png" "bf-u3"
+        (upload-requested-roles nil)))
+    (let ((msg (bf-ve-message
+                 (lambda ()
+                   (valid-file-meta :files "/attachments/absent.png"
+                     *guest-user* (upload-requested-roles nil))))))
+      (is-true (search "does not have the create permission" msg)))))

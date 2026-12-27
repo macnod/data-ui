@@ -1199,9 +1199,12 @@ separate entries. h:post-parameter returns only the first, and a text
 part is a string, so (if (listp r) (list r)) dropped every tick and
 valid-file-meta inherited the folder's roles — including the creator's
 exclusive, and never the tick of public. String parts are the ticks,
-in part order. No roles part is (NIL): (listp nil) is true, and the
-parent check fails on that element. An omitted part does not inherit.
-A non-string part (a file part) keeps the old single-value wrap."
+in part order. No roles part is (NIL): (listp nil) is true.
+valid-file-meta reads (NIL) as no roles requested — neither of its
+checks runs, nothing is inherited from the folder, and the insert that
+follows is expected to name no roles too, which makes a private file.
+An omitted part does not inherit. A non-string part (a file part)
+keeps the old single-value wrap."
   (let ((values (loop for (name . value) in parameters
                   when (and (stringp name) (string= name "roles"))
                   collect value)))
@@ -1241,8 +1244,11 @@ include the same fields, in that format, as the later POST to /api/insert:
     Those names are what the upload checks: each must already be on the parent
     directory, and each must be a role the uploader holds (admin and
     admin:exclusive excepted). This endpoint does not assign roles. The
-    following /api/insert does, from its own JSON roles list. An omitted roles
-    part fails the parent check; it does not inherit the directory's roles.
+    following /api/insert does, from its own JSON roles list. An omitted
+    roles part names no roles: neither check runs for it, nothing is
+    inherited from the directory, and the following /api/insert is
+    expected to name no roles too — the file is then private to its
+    uploader and admin.
 
 {file} (required)
 

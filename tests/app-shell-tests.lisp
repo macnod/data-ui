@@ -19,11 +19,12 @@
 (defparameter *as-title* "Public Pages Page Test"
   "The fixture's site title — site-chrome's :title.")
 
-(defparameter *as-raw-description* "Read link.<script>alert(1)</script>"
+(defparameter *as-raw-description* "Read link. <script>alert(1)</script>"
   "The landing page's description as page-description returns it for
 the :home body pp-page-seed writes — the raw HTML kept as text.")
 
-(defparameter *as-description* "Read link.&lt;script&gt;alert(1)&lt;/script&gt;"
+(defparameter *as-description*
+  "Read link. &lt;script&gt;alert(1)&lt;/script&gt;"
   "The raw description after html-attribute: the raw HTML is escaped,
 never markup.")
 
@@ -161,8 +162,8 @@ and 206 on Range."
     (is (equal *as-title* (getf meta :title)))
     (is (equal (page-description :home (guest-page-record :home))
           (getf meta :description)))
-    ;; the current value, quirks included: plain-markdown-text joins
-    ;; the document's blocks with no separator
+    ;; the value itself: plain-markdown-text puts one space between
+    ;; the document's blocks
     (is (equal *as-raw-description* (getf meta :description))))
   ;; guest login off
   (let ((*top-level-settings*

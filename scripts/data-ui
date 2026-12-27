@@ -967,6 +967,9 @@ function profile_domain {
         local first="${domain%%.*}" rest="${domain#*.}"
         domain="${first}-stg.${rest}"
     fi
+    # This value goes into both the HAProxy map and a sourced profile.
+    [[ "$domain" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?$ ]] \
+        || die "Invalid staging domain for profile '${name}'."
     echo "$domain"
 }
 
@@ -989,6 +992,15 @@ function profile_is_exposed {
         '$2 == b { found = 1 } END { exit !found }' "$HAPROXY_MAP"
 }
 
+function write_profile_https_origin {
+    local env_path="$1" domain="$2"
+    if grep -q '^PUBLIC_ORIGIN=' "$env_path"; then
+        sed -i "s|^PUBLIC_ORIGIN=.*|PUBLIC_ORIGIN=https://${domain}|" "$env_path"
+    else
+        echo "PUBLIC_ORIGIN=https://${domain}" >> "$env_path"
+    fi || die "Cannot write PUBLIC_ORIGIN in ${env_path}."
+}
+
 function expose_profile {
     PROFILE_NAME="$1"
     [[ -n "$PROFILE_NAME" ]] || die "Usage: $SCRIPT_NAME profile expose <profile>"
@@ -1006,9 +1018,22 @@ function expose_profile {
         die "Only the primary profile (name == model) can be exposed; '${PROFILE_NAME}' runs model '${model_name}'."
     fi
     local domain http_port
-    domain=$(profile_domain "$PROFILE_NAME")
+    domain=$(profile_domain "$PROFILE_NAME") || exit 1
     http_port=$(grep -oP '^HTTP_PORT=\K\d+' "$(profile_env_path "$PROFILE_NAME")")
     [[ -n "$http_port" ]] || die "Profile '${PROFILE_NAME}' has no HTTP_PORT."
+    # Activation has already started the server. Check the origin it
+    # actually serves before installing a route, including on retries.
+    # Ordinary `profile expose` also supports a stopped profile.
+    if [[ "${2:-}" == "--verify-origin" ]]; then
+        local robots expected="https://${domain}/sitemap.xml"
+        local url="http://127.0.0.1:${http_port}/robots.txt"
+        if ! robots=$(curl -fsS -m 5 "$url") \
+            || ! grep -Fxq "Sitemap: ${expected}" <<<"$robots"; then
+            die "${PROFILE_NAME} stays unexposed: robots.txt did not" \
+                "advertise ${expected}. Check PUBLIC_ORIGIN and rerun" \
+                "staging update and activation."
+        fi
+    fi
     # One domain, one owner: refuse to hijack a deployed instance's map
     # line. Re-exposing our own profile backend is fine (step below
     # first purges any stale domain from an earlier expose).
@@ -1024,7 +1049,9 @@ function expose_profile {
             die "Domain ${domain} is claimed by deployed instance backend '${owner}'; run '$SCRIPT_NAME delete' on that instance first."
         fi
     fi
-    local need_restart
+    local env_path need_restart
+    env_path=$(profile_env_path "$PROFILE_NAME")
+    write_profile_https_origin "$env_path" "$domain"
     need_restart=$(haproxy_bootstrap)
     # Backend config via temp file + install (never a predictable /tmp
     # path, never a sudo tee heredoc pipe).
@@ -1043,25 +1070,15 @@ CFG
     # leave the old host routing), then add the fresh entry.
     haproxy_map_delete_backend "$backend"
     echo "${domain} ${backend}" | sudo tee -a "$HAPROXY_MAP" >/dev/null
-    # Public pages: the profile's canonical origin is the exposed
-    # https domain (feed guids, og:url, sitemap). The profile must be
-    # restarted so the image re-reads the variable.
-    local env_path
-    env_path="$(profile_env_path "$PROFILE_NAME")"
-    if grep -q '^PUBLIC_ORIGIN=' "$env_path"; then
-        sed -i "s|^PUBLIC_ORIGIN=.*|PUBLIC_ORIGIN=https://${domain}|" "$env_path"
-    else
-        echo "PUBLIC_ORIGIN=https://${domain}" >> "$env_path"
-    fi
-    local http_port_env
-    http_port_env=$(grep -oP '^HTTP_PORT=\K\d+' "$env_path" || true)
     haproxy_validate_and_reload "$need_restart"
     if ! ss -ltn 2>/dev/null | awk '{print $4}' \
            | grep -qE "[:.]${http_port}\$"; then
         echo "WARNING: profile '${PROFILE_NAME}' is not listening on ${http_port} yet; start it with '$SCRIPT_NAME e-demo start ${PROFILE_NAME}' (or 'demo start')." >&2
     fi
     echo "Exposed '${PROFILE_NAME}': https://${domain} -> 127.0.0.1:${http_port}"
-    echo "PUBLIC_ORIGIN in ${env_path} is now https://${domain}; restart the profile so the image re-reads it."
+    if [[ "${2:-}" != "--verify-origin" ]]; then
+        echo "PUBLIC_ORIGIN in ${env_path} is now https://${domain}; restart the profile so the image re-reads it."
+    fi
 }
 
 function unexpose_profile {
@@ -9661,6 +9678,15 @@ function staging_activate_modelbank {
         fi
     else
         local unit="dataui@modelbank" cursor inv
+        # Quiescence removed the route and reset PUBLIC_ORIGIN to
+        # loopback. The unit reads profile.env only at startup. Use the
+        # selected model's staging domain even for --leave-unexposed:
+        # the later --expose will reuse this process without restarting.
+        if [[ "$original" == "1" ]]; then
+            local public_domain
+            public_domain=$(profile_domain modelbank) || exit 1
+            write_profile_https_origin "$env_file" "$public_domain"
+        fi
         cursor=$(journalctl -u "$unit" -n 0 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p')
         [[ -n "$cursor" ]] || die "cannot capture a journal cursor for ${unit}."
         echo "Activating modelbank: plain restart of ${unit}."
@@ -9716,7 +9742,7 @@ function staging_activate_modelbank {
             fi
             haproxy_env
             require_haproxy_host "staging activate-modelbank --expose"
-            expose_profile modelbank
+            expose_profile modelbank --verify-origin
             local domain
             domain=$(profile_routed_domain modelbank)
             [[ -n "$domain" ]] || die "modelbank has no routed domain after expose."

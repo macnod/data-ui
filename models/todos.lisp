@@ -10,7 +10,8 @@
   ;; reach the app-level endpoints (/api/types, /api/info,
   ;; /api/css-variables), and "public" in :type-roles opens the todos
   ;; and tags types to guest reads; row visibility is still per-record
-  ;; (rows created via the UI copy the type roles, including public).
+  ;; (rows created via the UI copy the type roles without "public":
+  ;; a new row is private until the user ticks public).
   :guest-allowed t
   :guest-auto nil
   :api-roles ("logged-in" "public")
@@ -150,8 +151,9 @@ description are the only omissions:
      ;; Petting-zoo D1 overlays: guest reads the built-in account /
      ;; role / permission lists (tier identity stays visible; :settings
      ;; stays structurally unreachable — guest is never granted the
-     ;; settings role). add-type-roles only inserts missing resources,
-     ;; so these must be present before the profile's first set-model.
+     ;; settings role). add-type-roles reconciles each type resource to
+     ;; the model at every start, so the overlays attach whenever they
+     ;; are declared.
      :users (:type-roles ("logged-in" "public" "user-creator"))
      :roles (:type-roles ("logged-in" "public" "role-creator"))
      :permissions (:type-roles ("logged-in" "public" "permission-creator"))))

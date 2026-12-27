@@ -93,3 +93,27 @@ directory user-x seeded with that role at its own insert."
   ;; harmless and keeps tests re-runnable (th-make-user re-adds roles).
   (be-delete :directories
     '((:directories :name :eq "/child/")) "admin"))
+
+(test role-less-directory-insert-is-private
+  "A directory insert that names no roles asks for a private folder
+(the item \"Add and Reply forms pre-check the public role\"): the insert
+passes for a user who is not admin, the folder carries admin and the
+creator's exclusive role alone — nothing inherited from the parent —
+and another holder of the type role cannot read it."
+  (th-make-user "nd-u1" :roles '("directories-user"))
+  (th-make-user "nd-u2" :roles '("directories-user"))
+  (multiple-value-bind (id inserted)
+      (be-insert :directories '(:name "/plain/") "nd-u1")
+    (is-true id)
+    (is-true inserted)
+    (unwind-protect
+        (let ((roles (a:list-resource-role-names *rbac*
+                      (find-resource-name :directories
+                        '((:directories :name :eq "/plain/"))))))
+          ;; Ordering of list-resource-role-names is unstable: sort.
+          (is (equal '("admin" "nd-u1:exclusive")
+                  (sort (copy-list roles) #'string<)))
+          (is-false (member "directories-user" roles :test #'equal))
+          (is-false (member "public" roles :test #'equal))
+          (is-false (user-allowed-resource "nd-u2" id "read")))
+      (be-delete :directories id "admin"))))

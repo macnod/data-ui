@@ -912,17 +912,6 @@ all the right fields when we perform inserts or updates."
   (when (type-key-p type-key)
     (a:list-resource-role-names *rbac* (type-resource-name type-key))))
 
-;; TODO: Is this dead?
-(defun set-type-roles (type-key roles)
-  (let* ((existing (get-type-roles type-key))
-          (to-add (set-difference roles existing :test 'equal))
-          (to-remove (set-difference existing roles :test 'equal))
-          (resource (type-resource-name type-key)))
-    (loop for role in to-remove
-      do (a:remove-resource-role *rbac* resource role))
-    (loop for role in to-add
-      do (a:add-resource-role *rbac* resource role))))
-
 (defun user-defined-type-roles ()
   ":private: Returns a deduplicated list of all roles associated with
 user-defined types (non-:built-in), minus \"admin\": this is the Add
@@ -1549,8 +1538,8 @@ never user-selected adds) — and delegates the remainder to
 valid-user-roles, which keeps the admin-holder bypass,
 role-existence validation, and the shareable-exclusive exemption in
 one place. Do not use get-type-roles here: it reads the live type
-resource, which includes admin and add-only historical grants the
-declaration (and the palette) do not offer."
+resource, which includes admin and runtime grants, which last until
+the next start, that the declaration (and the palette) do not offer."
   (let* ((declared-type-roles
            (mapcar #'declared-role-name
              (u:tree-get *compiled-model* type-key :type-roles)))
@@ -3159,7 +3148,15 @@ valid-file-meta and the file copy meet a nil path or temp file."
                                  ,parent-name-field :eq ,logical-parent))))
           (parent-roles (when parent-resource
                           (a:list-resource-role-names *rbac* parent-resource)))
-          (req-roles (if roles roles parent-roles))
+          ;; (NIL) is the REST edge's absent roles part
+          ;; (upload-requested-roles): the caller named no roles, so
+          ;; the insert that follows makes a private file and there
+          ;; is nothing to cap — neither role check runs. A direct
+          ;; NIL keeps the folder-inherit check; a named list is
+          ;; capped as before.
+          (req-roles (cond ((equal roles '(nil)) nil)
+                           (roles roles)
+                           (t parent-roles)))
           (user-roles (a:list-user-role-names *rbac* user))
           (non-parent-roles (set-difference req-roles parent-roles
                               :test #'equal))
@@ -3233,7 +3230,12 @@ Can't specify roles that user doesn't have.
                 (user-roles (if (equal user "admin")
                               (a:list-role-names *rbac*)
                               (a:list-user-role-names *rbac* user)))
-                (req-roles (if roles roles parent-roles))
+                ;; No roles named asks for a private folder:
+                ;; nothing is inherited from the parent and there
+                ;; is nothing to cap. Create on the parent is still
+                ;; required (the check below); a named list is
+                ;; capped as before.
+                (req-roles roles)
                 (non-parent-roles (set-difference req-roles parent-roles
                                     :test #'equal))
                 (non-user-roles (set-difference req-roles user-roles
@@ -4766,7 +4768,10 @@ treated as the UUID of the record to be deleted."
   ":public: Adds ROLE to the list of roles associated with TYPE-KEY. This
 function returns T if ROLES are successfully added or determined to exist, and a
 validation-error if TYPE-KEY doesn't exist or ROLES includes a ROLE that doesn't
-exist or that is not available to USER."
+exist or that is not available to USER. A role added this way is not declared
+in the model, so the next start, deploy or restore detaches it again
+(add-type-roles reconciles each type resource to its :type-roles); declare it
+there to keep it."
   (valid-compiled-model)
   (valid-type-key type-key)
   (valid-user-roles user roles)
@@ -4792,7 +4797,9 @@ function returns T if ROLES are successfully removed or determined not to be
 associated with TYPE-KEY. The function raises a VALIDATION-ERROR if TYPE-KEY
 doesn't exist or ROLES includes a ROLE that doesn't exist or that is not
 available to USER. The admin role cannot be removed from a type, this function
-ignores that role if it's included in ROLES."
+ignores that role if it's included in ROLES. A role the model declares in
+:type-roles, detached this way, is attached again at the next start, deploy
+or restore."
   (valid-compiled-model)
   (valid-type-key type-key)
   (valid-user-roles user roles)
@@ -4921,6 +4928,22 @@ when even one value is invalid. `{error-message-list}` is a list of strings."
       (list :valid :false :errors errors)
       (list :valid :true))))
 
+(defun type-tab-offered-p (user type-def)
+  ":private: T when the tab of the type whose compiled def is TYPE-DEF
+is offered to USER on top of read on the type resource. A type with no
+:visible-only-to offers it to every reader. One with the key offers it
+only to a holder of a listed role — or of the admin role, appended
+here as add-type-roles appends it to every type resource, so no
+admin-role holder is kept off a tab, whether or not it holds the
+listed role (a second admin does not: a:add-role links each new role
+to the user named admin alone — docs/roles.md). Never called with an
+empty list: a:user-has-role with no role is a SQL syntax error, and
+valid-visible-only-to rejects one at compile time."
+  (let ((only (getf type-def :visible-only-to)))
+    (or (null only)
+      (admin-user-p user)
+      (apply #'a:user-has-role *rbac* user only))))
+
 (defun be-types (user)
   (valid-compiled-model)
   (loop with m = *compiled-model*
@@ -4930,7 +4953,8 @@ when even one value is invalid. `{error-message-list}` is a list of strings."
                     user "read" (type-resource-name type-key))
     for internal = (getf type-def :internal)
     for display = (getf type-def :display)
-    when (and display allowed (not internal))
+    when (and display allowed (not internal)
+              (type-tab-offered-p user type-def))
     collect (append
               (list :name type-key
                     :category (getf type-def :category)
@@ -4965,7 +4989,10 @@ when even one value is invalid. `{error-message-list}` is a list of strings."
 Uses model :landing-page when allowed; else the first non-built-in
 type from be-types (author types only — :base is the RBAC storage
 scheme, not authorship; :secrets is :built-in t :base nil and must
-not win the fallback); else first be-types entry; else NIL."
+not win the fallback); else first be-types entry; else NIL. A
+:visible-only-to type the user fails is absent from be-types, so a
+configured landing page of that kind falls back like any other
+invisible type."
   (let* ((allowed (mapcar (lambda (e) (getf e :name)) (be-types user)))
          (configured (model-landing-page)))
     (cond

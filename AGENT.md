@@ -20,6 +20,7 @@ Detail lives in the docs, not here. Consult the right one before touching the co
 - **Dead-code decisions** — `docs/model-accessors.md` (check before removing anything that looks unused)
 - **Ops scripts** — host-side machinery lives in `ops/` (see `ops/README.md`): the demo-profile units and reset, the six per-app S3 backup scripts (`~/bin/<app>-backup` symlinks into the site's production clone), and the prod-2 set (`prod-2-aws.sh`, `prod-2-host.sh`, `prod-2-dns.sh`, `prod-2-haproxy.cfg`, `prod-2-prune.*`) — read `ops/README.md` before touching any of them.
 - **Backlog** — the production Data UI Backlog app (`backlog.demo.data-ui.com`) — see *Feature and Issue Tracking* below
+- **Model Bank** — the model catalogue (`modelbank.demo.data-ui.com`): read and change it through the global `modelbank-api` skill, which holds the rule that a model's code is never updated without a note first carrying the old code
 - **Demo video suggestions** → `~/workbench/video-plan.org` — running list of beats to capture (shots, pauses, points to land). Video work starts December 15; whenever a moment in the UI or flow would demo well, add it there.
 - **Mel's app** → `~/workbench/mels-app/notes.org` — the film continuity tracker (first expressly requested app): schema with settled decisions, in-flight work, deployment story, seeding policy, checklist. Ops beside it in `~/workbench/mels-app/` (loading-runbook.org, runner, acceptance). Read before any "Mel's app" work.
 
@@ -51,6 +52,8 @@ Non-frontend code is SBCL Common Lisp, written by a human.
 - Before any code is written, a thorough discussion of the goals must happen.
 - Some functions with no in-codebase callers are intentionally retained; see `docs/model-accessors.md` before removing "dead" code.
 - Prose in `.md` and `.org` files (docs, backlog items, plans) is never hard-wrapped: one paragraph per line, one list item per line — a newline ends a paragraph or a list item, never a sentence fragment; viewers wrap for display. See `~/r/elisp/ai/global.md` → Prose Line Length.
+- **"Data UI sites" means the sites that Model Bank lists** — the deployed apps in its `models` type, each row carrying its `:app-url`. This is *not* the docs' "sites", which are the two production *machines* (evo-x2, prod-2 — `docs/deployment.md` → Two Production Sites); when Donnie says "sites" about apps, he means the Model Bank list.
+- **"Public pages on public Data UI sites"** means the home, about, work-with-me, contact, and other pages of those sites, as well as the articles and posts on data-ui.com, Model Bank, and Second Take — included even when the content has not actually been published yet (unpublished drafts count).
 - Emacs buffers visiting project files typically run `auto-revert-mode` + `auto-save-visited-mode`. Agent-side edits to a file whose visiting buffer is **unmodified** are safe — auto-revert syncs it within seconds. A **modified** buffer is the hazard: auto-save-visited writes it back over the disk edit. Before editing any file that has a live Emacs buffer (e.g. `docs/model-reference.md`), check with the helper (in `~/r/elisp/dc-ai.el`), and if it returns non-nil, flag it to the human instead of editing:
 
       (eval "(ai-buffer-edit-hazard-p \"PATH\")") ; nil = safe, t = flag it

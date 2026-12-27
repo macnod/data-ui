@@ -26,7 +26,11 @@
 ;; inserted with roles ["backlog-agents" "contributors"] (the API
 ;; pre-selects nothing), and going public is a deliberate act — the
 ;; row gains "public" only after the publishing review (see the
-;; Public Backlog showcase item's journal). The reference tables
+;; Public Backlog showcase item's journal). The app's own forms
+;; submit the type's roles without "public" — the Add form lists it
+;; unticked, and the journal's Add and Reply panel leaves it out —
+;; so a row added by hand is private until someone ticks it. The
+;; reference tables
 ;; (items, states, tags, authors, plan-kinds, note-kinds) carry
 ;; "public" in :type-roles so the chips and joins render for guests
 ;; on the rows that are public; notes, plans, and agent-configs

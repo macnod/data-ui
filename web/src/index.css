@@ -431,6 +431,70 @@ td input[type='checkbox'].row-select {
   display: none;
 }
 
+/* Read-only :code. The light palette and Copy Code control match
+   +public-code-style+; scope the shared module's token classes here. */
+.code-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  margin-bottom: 0.35rem;
+  font-size: 0.85rem;
+  color: var(--label);
+}
+
+.code-actions button {
+  background: var(--bg);
+  color: #0055aa;
+  border: 1px solid #b5c5da;
+  border-radius: 5px;
+  padding: 0.4rem 0.75rem;
+  cursor: pointer;
+  font: 600 0.875rem system-ui, sans-serif;
+}
+
+.code-actions button:hover { background: #eef5ff; }
+.code-actions button:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+.code-listing pre {
+  margin: 0 0 0.75rem;
+  padding: 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: #192b40;
+  background: #f6f8fb;
+  border: 1px solid #d8e0eb;
+  border-radius: 6px;
+}
+
+.code-listing .comment { color: #586a7c; font-style: italic; }
+.code-listing .keyword { color: #134da9; }
+.code-listing .string { color: #09634d; }
+.code-listing .literal { color: #943a14; }
+
+.dark .code-actions button { color: var(--link); border-color: var(--border); }
+.dark .code-actions button:hover { background: var(--hover-bg); }
+.dark .code-listing pre {
+  color: var(--fg);
+  background: var(--tab-inactive-bg);
+  border-color: var(--border);
+}
+.dark .code-listing .comment { color: #a6b6c7; }
+.dark .code-listing .keyword { color: #8cbcff; }
+.dark .code-listing .string { color: #80dcbd; }
+.dark .code-listing .literal { color: #ffad85; }
+
+@media print {
+  .code-actions { display: none; }
+}
+
 /* Page document (:page t). A reading column, not a full-bleed
    property sheet: the shared --markdown-measure (the public
    renderer's main measure), left-aligned under the tabs
@@ -666,6 +730,12 @@ td input[type='checkbox'].row-select {
     flex-basis: auto;
     text-align: left;
     padding-top: 0;
+  }
+
+  /* A short listing would shrink to the button's width and then
+     grow when "Copied" appears, moving the button under the tap. */
+  .field-value:has(> .code-listing) {
+    align-self: stretch;
   }
 }
 

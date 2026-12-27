@@ -9,6 +9,8 @@ WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
+# The app imports the same module that the public renderer inlines.
+COPY lisp/public-code.js /lisp/public-code.js
 RUN npm run build
 # Build output is now in /web/dist
 

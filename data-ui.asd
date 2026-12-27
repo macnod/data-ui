@@ -129,4 +129,6 @@
                                 (:file "markdown-video-tests")
                                 (:file "mp4-transfer-tests")
                                 (:file "people-registry-tests")
-                                (:file "modelbank-notes-tests")))))
+                                (:file "modelbank-notes-tests")
+                                (:file "visible-only-to-tests")
+                                (:file "type-roles-reconcile-tests")))))

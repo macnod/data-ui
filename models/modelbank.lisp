@@ -51,7 +51,7 @@
 ;;
 '(:title "Model Bank"
    :name "modelbank"
-   :version "0.7"
+   :version "0.8"
    :domain "modelbank-p.demo.data-ui.com"
    :domain-stg "modelbank.demo.data-ui.com"
    ;; WARNING: :repl must be nil in production
@@ -179,6 +179,7 @@
        :create :auto :update :auto :delete :auto :display t
        :tree t :is-leaf t :parent-type :directories :fs-backed t
        :type-roles ("models-user" "public")
+       :visible-only-to ("models-user")
        :default-sort (:name :asc)
        :views (:main (:tables (:images :users :models))
                 :users (:tables (:users) :scope :user)
@@ -263,6 +264,7 @@
      (:table t
        :create :auto :update :auto :delete :auto :display t
        :type-roles ("models-user" "public")
+       :visible-only-to ("models-user")
        :default-sort (:name :asc)
        :views (:main (:tables (:tags)))
        :fields
@@ -292,6 +294,7 @@
      (:table t
        :create :auto :update :auto :delete :auto :display t
        :type-roles ("models-user" "public")
+       :visible-only-to ("models-user")
        :default-sort (:noted-at :desc)
        :title-field :title
        :views (:main (:tables (:notes :users :models :note-tags :tags))
@@ -407,6 +410,7 @@
        :create :auto :update :auto :delete :auto :display t
        :tree t :is-leaf nil :parent-type :directories :fs-backed t
        :type-roles ("directories-user" "public")
+       :visible-only-to ("directories-user")
        :default-sort (:name :asc)
        :views (:main (:tables (:directories)))
        :fields
@@ -466,8 +470,9 @@
      ;; Petting-zoo D1 overlays: guest reads the built-in account /
      ;; role / permission lists (tier identity stays visible; :settings
      ;; stays structurally unreachable — guest is never granted the
-     ;; settings role). add-type-roles only inserts missing resources,
-     ;; so these must be present before the profile's first set-model.
+     ;; settings role). add-type-roles reconciles each type resource to
+     ;; the model at every start, so the overlays attach whenever they
+     ;; are declared.
      :users (:type-roles ("logged-in" "public" "user-creator"))
      :roles (:type-roles ("logged-in" "public" "role-creator"))
      :permissions (:type-roles ("logged-in" "public" "permission-creator"))))

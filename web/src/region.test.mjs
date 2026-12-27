@@ -21,7 +21,7 @@ const mod = await import(
   + Buffer.from(out).toString('base64'))
 const { composeReply, normalizeRoles, lastOffset,
         regionPayloadData, regionFilePayload, insertOutcome,
-        separateQuotes, regionHopViewMode } = mod
+        separateQuotes, regionHopViewMode, regionHopsAllowed } = mod
 
 let passed = 0
 function ok(name, fn) {
@@ -380,6 +380,24 @@ ok('hop: settings-category child → settings', () => {
 })
 ok('hop: unknown category (no such type) → app', () => {
   assert.equal(regionHopViewMode(undefined), 'app')
+})
+
+// ---- regionHopsAllowed ----
+// Both hops out of a child region (the footer "All N <child> »" link
+// and each expanded row's "Open »" permalink) land on the child
+// type's own surface, so both need the child in the viewer's
+// /api/types list — lowercased names, the chipNav.ts rule.
+ok('hops: a listed child is allowed', () => {
+  assert.equal(regionHopsAllowed('notes', ['models', 'notes']), true)
+})
+ok('hops: an absent child is not allowed', () => {
+  assert.equal(regionHopsAllowed('notes', ['models', 'tags']), false)
+})
+ok("hops: the match folds case ('Notes' against ['notes'])", () => {
+  assert.equal(regionHopsAllowed('Notes', ['notes']), true)
+})
+ok('hops: an empty list allows nothing', () => {
+  assert.equal(regionHopsAllowed('notes', []), false)
 })
 
 console.log(`\n${passed} tests passed`)

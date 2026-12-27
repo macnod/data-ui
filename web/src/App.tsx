@@ -33,6 +33,7 @@ import { hashPermalink, bestLinkUrl, hasPublicUrl,
 import { slotFromInfo, headingStyleFromInfo, slotHtmlWithSources }
   from './stylingHtml'
 import { faviconFromPublicInfo, applyFavicon } from './favicon'
+import { CodeListing } from './CodeListing'
 import { Markdown } from './Markdown'
 import { MarkdownWithToc } from './MarkdownWithToc'
 import { fieldCaptions } from './imageCaptions'
@@ -45,9 +46,10 @@ import { PagePublicLink } from './PagePublicLink'
 import { FieldHelp } from './FieldHelp'
 import { firstTextFieldControl } from './formFocus'
 import { actionOutcome } from './actionOutcome'
+import { seedRoles } from './formRoles'
 import { composeReply, normalizeRoles, lastOffset,
          regionFilePayload, insertOutcome, separateQuotes,
-         regionHopViewMode }
+         regionHopViewMode, regionHopsAllowed }
   from './region'
 import type { InsertOutcome } from './region'
 
@@ -430,7 +432,7 @@ function renderRegionField(
 // effect-driven display-fetch trigger (pager handlers and
 // insert/shrink handoffs synchronously invalidate old work and
 // set the target offset; the effect allocates the next request).
-function Region({ spec, parentId, onShowAll }: {
+function Region({ spec, parentId, onShowAll, hopsAllowed }: {
   spec: ChildSpec
   parentId: string
   // The escape hatch (plan 04): the Region owns the footer
@@ -439,6 +441,14 @@ function Region({ spec, parentId, onShowAll }: {
   // query setters or the router). Optional — an absent
   // callback renders no link.
   onShowAll?: (spec: ChildSpec, parentId: string) => void
+  // regionHopsAllowed's answer for the viewer: whether the child
+  // type is in the viewer's /api/types list. The gate of both
+  // hops out of the region — the footer link below and each
+  // expanded row's "Open »" permalink. A viewer without the
+  // child's tab (a :visible-only-to type the viewer fails, or a
+  // type whose resource the viewer cannot read) keeps the rows
+  // and loses both links.
+  hopsAllowed: boolean
 }) {
   // Child payload + status flags — never an inference from
   // missing rows.
@@ -658,12 +668,14 @@ function Region({ spec, parentId, onShowAll }: {
     setOffset(offset + PAGE_SIZE)
   }
 
-  // The Add/Reply payload roles: the child's type-roles,
-  // normalized (each string to itself, each array to element
-  // zero) — never verbatim from type-roles (a nested entry
-  // would make the backend's role lookup treat permission names
-  // as role names). Omitted roles means private, so the region
-  // sends the normalized array only when it is nonempty.
+  // The Add/Reply payload roles: the child's type-roles without
+  // public (seedRoles drops the one role the forms never
+  // pre-tick, because it publishes the row to every user and to
+  // the anonymous guest), normalized (each string to itself, each
+  // array to element zero) — never verbatim from type-roles (a
+  // nested entry would make the backend's role lookup treat
+  // permission names as role names). Omitted roles means private,
+  // so the region sends the seed only when it is nonempty.
   const create = region?.result?.create === true
   const viewForm = region?.result?.['view-form']
   const addForm = region?.result?.['add-form']
@@ -681,8 +693,8 @@ function Region({ spec, parentId, onShowAll }: {
   const allowedValues = region?.result?.['allowed-values']
   const records = region?.result?.records || []
   const total = region?.result?.total ?? 0
-  const roles = normalizeRoles(
-    region?.result?.['type-roles'] || [])
+  const roles = seedRoles(normalizeRoles(
+    region?.result?.['type-roles'] || []))
 
   const openPanel = (presetBody?: string) => {
     // Sparse init: only actual presets — the hidden FK (the
@@ -768,9 +780,10 @@ function Region({ spec, parentId, onShowAll }: {
       // string under the :path field's name (appended
       // explicitly by name: no path, no upload — the main form
       // gets its path only because it appends every form
-      // field); and `roles` when the child has type-roles. The
-      // browser sets the multipart boundary (apiFetch skips
-      // Content-Type for a FormData body).
+      // field); and `roles` when the child has type-roles
+      // beyond `public`. The browser sets the multipart
+      // boundary (apiFetch skips Content-Type for a FormData
+      // body).
       let fileToken: string | null = null
       if (file.fileField && file.fileValue) {
         const formData = new FormData()
@@ -784,9 +797,14 @@ function Region({ spec, parentId, onShowAll }: {
         // One string part per role. rest-upload collects every
         // roles part, and valid-file-meta checks that list against
         // the parent directory and the uploader. An absent part
-        // arrives as (NIL) and fails the parent check, so a
-        // nonempty type-roles list is sent; an empty one is
-        // omitted. The same list rides the insert that follows.
+        // names no roles: it arrives as (NIL), neither check runs
+        // for it and nothing is inherited from the folder, and the
+        // insert that follows is expected to name no roles too, so
+        // the file is private to its uploader and admin. The list
+        // sent is the seed, seedRoles(normalizeRoles(type-roles))
+        // — the child's roles without public — sent when nonempty
+        // and omitted when empty. The same list rides the insert
+        // that follows.
         if (roles.length > 0) {
           roles.forEach(r => formData.append('roles', r))
         }
@@ -1138,18 +1156,27 @@ function Region({ spec, parentId, onShowAll }: {
                           scope: the list under the opened form
                           is the child type's full list (the
                           footer "All N »" link is the scoped
-                          hop). */}
-                      <a
-                        href={`#/app?type=${
-                          encodeURIComponent(spec.type)}&id=${
-                          encodeURIComponent(rec.id)}`}
-                        style={{
-                          color: 'var(--link)',
-                          textDecoration: 'underline'
-                        }}
-                      >
-                        Open »
-                      </a>
+                          hop). Rendered only when hopsAllowed
+                          is true: the hop lands on the child
+                          type's own surface, which a viewer
+                          without the child's tab cannot reach
+                          (a :visible-only-to type the viewer
+                          fails, or a type whose resource the
+                          viewer cannot read) — for them the
+                          click is a dead link. */}
+                      {hopsAllowed && (
+                        <a
+                          href={`#/app?type=${
+                            encodeURIComponent(spec.type)}&id=${
+                            encodeURIComponent(rec.id)}`}
+                          style={{
+                            color: 'var(--link)',
+                            textDecoration: 'underline'
+                          }}
+                        >
+                          Open »
+                        </a>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -1182,8 +1209,11 @@ function Region({ spec, parentId, onShowAll }: {
             absent in the render-nothing empty/no-create state
             by construction (that path returns early above). A
             button styled as a link: neither the Region nor
-            the callback writes the hash. */}
-        {onShowAll != null && !inFlight && !failed && (
+            the callback writes the hash. Gated by
+            hopsAllowed as well: the hop lands on the
+            child type's own tab, which a viewer
+            without that tab cannot reach. */}
+        {hopsAllowed && onShowAll != null && !inFlight && !failed && (
           <button
             type="button"
             onClick={() => onShowAll(spec, parentId)}
@@ -1291,7 +1321,8 @@ function RegionPanel({
         // The synthetic :roles checkbox-list (fe-fields'
         // show-roles-p injects it into every non-base
         // add-form) is payload-owned, not panel-rendered: the
-        // region sends roles top-level from normalizeRoles,
+        // region sends roles top-level — the child's type-roles
+        // without public, through normalizeRoles and seedRoles —
         // and regionPayloadData keeps them out of data. The
         // filter is name-keyed to match that payload
         // exclusion — a field spelled "roles" never rides
@@ -1554,8 +1585,12 @@ interface ListResponse {
     // Plan 02 widened this for the region's normalizeRoles: a
     // nested :type-roles entry (role-name (perm...)) — legal
     // model syntax that rides the wire verbatim — serializes as
-    // [string, ...unknown[]]. The parent Add path still copies
-    // it verbatim; the region normalizes element zero.
+    // [string, ...unknown[]]. The wire list is the type's whole
+    // role list, public included; both seeds (the parent Add
+    // path's and the region's) drop public through seedRoles. The
+    // Add path copies the rest verbatim — all of it on users,
+    // where the list is memberships, not row roles; the region
+    // normalizes element zero.
     'type-roles'?: Array<string | [string, ...unknown[]]>
     create?: boolean
     delete?: boolean
@@ -2266,11 +2301,14 @@ function renderReadOnlyField(
     )
   }
 
-  // code / textarea read-only: plain-text projection, but
-  // pre-wrap so newlines survive — a collapsed blob is
-  // unreadable for model source. code adds the monospace
-  // styling its edit twin carries.
-  if (widget === 'code' || widget === 'textarea') {
+  if (widget === 'code') {
+    const source = cellText(value, field)
+    return source.trim()
+      ? <CodeListing source={source} />
+      : <div style={{ color: 'var(--muted-2)' }}>—</div>
+  }
+
+  if (widget === 'textarea') {
     const text = Array.isArray(value) ? value.join(', ')
       : formatNumber(value, field)
     return (
@@ -2278,10 +2316,7 @@ function renderReadOnlyField(
         padding: '0.3rem 0',
         color: 'var(--label)',
         minHeight: '1.2em',
-        whiteSpace: 'pre-wrap',
-        ...(widget === 'code'
-          ? { fontFamily: 'monospace', fontSize: '0.95em' }
-          : {})
+        whiteSpace: 'pre-wrap'
       }}>
         {text || '—'}
       </div>
@@ -6290,8 +6325,9 @@ function App() {
   }))
   // Saved list views: the two writes. Both go through apiFetch
   // directly — never submitForm, whose Add path seeds
-  // formValues.roles from the envelope's type-roles and would
-  // attach `settings` to every row. Neither sends a roles key (the
+  // formValues.roles from the envelope's type-roles without
+  // public and would attach `settings` to every row. Neither
+  // sends a roles key (the
   // row is private by default) nor a user key (the server stamps
   // the owner). Each bumps the revision afterwards, so the bar
   // always shows the server's truth.
@@ -6496,8 +6532,11 @@ function App() {
               // the Add form are mutually exclusive states).
               setRecordError(null)
               const typeRoles = data.result['type-roles'] || []
-              if (typeRoles.length > 0) {
-                setFormValues({ roles: [...typeRoles] })
+              // users pre-fills memberships, not row roles: as
+              // before, verbatim.
+              const seed = type === 'users' ? typeRoles : seedRoles(typeRoles)
+              if (seed.length > 0) {
+                setFormValues({ roles: [...seed] })
               } else {
                 setFormValues({})
               }
@@ -7356,6 +7395,7 @@ function App() {
                editRecord.id].join('|')}
           spec={childSpec}
           parentId={editRecord.id}
+          hopsAllowed={regionHopsAllowed(childSpec.type, viewTypeNames)}
           onShowAll={onShowAll}
         />
       )}

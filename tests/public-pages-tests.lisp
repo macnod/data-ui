@@ -684,6 +684,35 @@ plain
   (let ((html (pp-md "![<a@b.example>](/p/files/images/x.png)")))
     (is (search " alt=\"a@b.example\"" html))))
 
+(test pp-md-plain-text-blocks-apart
+  ;; neighbouring blocks are one space apart in the plain text, at
+  ;; every level, so a title, a description or the feed <description>
+  ;; never runs two of them together
+  (is (equal "One. Two. Three."
+             (plain-markdown-text (format nil "One.~%~%**Two.**~%~%Three."))))
+  (is (equal "Title Body text."
+             (plain-markdown-text (format nil "# Title~%~%Body text."))))
+  (is (equal "one two three"
+             (plain-markdown-text (format nil "- one~%- two~%- three"))))
+  (is (equal "first second"
+             (plain-markdown-text (format nil "1. first~%2. second"))))
+  (is (equal "a b c d"
+             (plain-markdown-text
+               (format nil "- a~%~%    - b~%    - c~%~%- d"))))
+  (is (equal "quote one quote two"
+             (plain-markdown-text (format nil "> quote one~%>~%> quote two"))))
+  (is (equal "Before ls -l After"
+             (plain-markdown-text
+               (format nil "Before~%~%```sh~%ls -l~%```~%~%After"))))
+  (is (equal "Above Below"
+             (plain-markdown-text (format nil "Above~%~%---~%~%Below"))))
+  ;; so are the two lines of a hard break
+  (is (equal "line one line two"
+             (plain-markdown-text (format nil "line one  ~%line two"))))
+  ;; inline neighbours still join with nothing between
+  (is (equal "boldtext emlinktail"
+             (plain-markdown-text "**bold**text *em*[link](/x)tail"))))
+
 (test pp-email-autolink-page-and-feed
   ;; the record page and the feed render the body through the same
   ;; walker and the description through the plain-text one: the

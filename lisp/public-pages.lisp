@@ -652,8 +652,9 @@ as it is."
   ":private: The plain text of one Markdown AST node — strings as-is,
 code and verbatim included, images contributing their alt, links
 their label, an email autolink its address, an image block its
-captions. The source of the no-identity title, public-description,
-and the feed <description>."
+captions, a hard line break one space, and a list, a list item or a
+block quote its blocks a space apart (md-blocks-plain). The source of
+the no-identity title, public-description, and the feed <description>."
   (cond
     ((stringp node) node)
     ((consp node)
@@ -667,11 +668,22 @@ and the feed <description>."
        (:image-block (md-image-block-plain (cdr node)))
        ((3bmd-code-blocks::code-block)
         (getf (cdr node) :content))
+       ((:bullet-list :counted-list :list-item :block-quote)
+        (md-blocks-plain (cdr node)))
+       (:line-break " ")
        (t (md-nodes-plain (cdr node)))))
     (t "")))
 
 (defun md-nodes-plain (nodes)
   (apply #'concatenate 'string (mapcar #'md-node-plain nodes)))
+
+(defun md-blocks-plain (nodes)
+  ":private: The plain text of neighbouring block NODES — a document's
+blocks, a list's items, the blocks of a list item or a block quote —
+with one space between them: each is a line of its own on the page, so
+their text must not run together. Inline nodes stay md-nodes-plain's,
+joined with nothing."
+  (format nil "~{~a~^ ~}" (mapcar #'md-node-plain nodes)))
 
 (defun md-image-plain (rest)
   "The image node's label plain text (the node wraps its link plist
@@ -680,9 +692,10 @@ one level deeper than :explicit-link — printer.lisp does
   (md-nodes-plain (getf (cdr (first rest)) :label)))
 
 (defun plain-markdown-text (source)
-  ":private: The Markdown SOURCE as one plain-text string, whitespace
-collapsed — never a regex over the raw Markdown."
-  (collapse-whitespace (md-nodes-plain (markdown-doc source))))
+  ":private: The Markdown SOURCE as one plain-text string, its blocks a
+space apart and whitespace collapsed — never a regex over the raw
+Markdown."
+  (collapse-whitespace (md-blocks-plain (markdown-doc source))))
 
 (defun md-label-key (label)
   ":private: Label nodes to their concatenated text — the key the

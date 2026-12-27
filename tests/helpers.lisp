@@ -1048,6 +1048,37 @@ runs in a type-roles-override-test context."
     (explain! results)
     (when collect results)))
 
+(defun run-visible-only-to-tests (&optional collect)
+  ":visible-only-to type key: compile probes plus tab, row-access and
+wire behavior. Compile probes run bare; behavior runs in a
+visible-only-to-test context seeded by vot-seed (both defined in
+tests/visible-only-to-tests.lisp)."
+  (let ((results
+          (append
+            ;; Compile-time probes (no model, no DB)
+            (run 'visible-only-to-compile)
+            ;; Behavior (the fixture narrows :notes and :images to one
+            ;; role each; the tests that read rows reset and clear
+            ;; their own)
+            (with-model "visible-only-to-test" #'vot-seed
+              (run 'visible-only-to-behavior)))))
+    (explain! results)
+    (when collect results)))
+
+(defun run-type-roles-reconcile-tests (&optional collect)
+  "The :type-roles reconcile (the backlog item \":visible-only-to and
+:type-roles reconcile\"): add-type-roles detaches from each type
+resource, at every start or heal, a role the model no longer declares
+— never admin, never a row's roles — logs one warning each and reports
+them under :removed (tests/type-roles-reconcile-tests.lisp). Each test
+opens a fresh with-model of the type-roles-reconcile-test fixture; the
+log capture uses ia-debug-log, so id-array-tests.lisp is loaded first
+(harmless when already loaded)."
+  (load (u:join-paths *package-root* "tests" "id-array-tests.lisp"))
+  (let ((results (run 'type-roles-reconcile-suite)))
+    (explain! results)
+    (when collect results)))
+
 (defun run-domain-stg-tests (&optional collect)
   ":domain-stg top-level key tests.
 Validation probes run bare (no model). Accessor tests run in a
@@ -1914,6 +1945,8 @@ groups."
                    ("guest"          . run-guest-tests)
                    ("api-roles"      . run-api-roles-tests)
                    ("type-roles-override" . run-type-roles-override-tests)
+                   ("visible-only-to" . run-visible-only-to-tests)
+                   ("type-roles-reconcile" . run-type-roles-reconcile-tests)
                    ("allowed-values" . run-allowed-values-tests)
                    ("domain-stg"     . run-domain-stg-tests)
                    ("timestamp-null" . run-timestamp-null-tests)

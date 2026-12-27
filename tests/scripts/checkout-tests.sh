@@ -1214,6 +1214,13 @@ case "$cmd" in
         [[ -f "$STUB/systemctl-fails" ]] && exit 1
         newinv="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
         echo "$en active $newinv" > "$sf"
+        # profile-run.sh reads the origin once, at process start. A
+        # later edit to profile.env cannot change the running server.
+        if [[ "$u" == dataui@modelbank.service ]]; then
+            sed -n 's/^PUBLIC_ORIGIN=//p' \
+                "$DATA_UI_STATE/profiles/modelbank/profile.env" \
+                > "$STUB/modelbank-origin"
+        fi
         # The unit's wrapper "prints" its startup lines into the journal
         # (what profile-run.sh + the ASDF load contract would emit).
         ck="${DATA_UI_CHECKOUT:-/data/data-ui/repos/staging}"
@@ -1310,10 +1317,14 @@ for a in "$@"; do
     esac
     prev="$a"
 done
-# IMDSv2 (the EC2 metadata service): token via PUT, values via GET,
-# from $STUB/imds-* fixtures. A missing fixture is a dead metadata
-# service (empty output, exit 7) — what site_public_ip sees off-EC2.
 case "$url" in
+    http://127.0.0.1:*/robots.txt)
+        read -r origin < "$STUB/modelbank-origin" || exit 7
+        printf 'User-agent: *\nAllow: /\nSitemap: %s/sitemap.xml\n' "$origin"
+        exit 0 ;;
+    # IMDSv2 (the EC2 metadata service): token via PUT, values via GET,
+    # from $STUB/imds-* fixtures. A missing fixture is a dead metadata
+    # service (empty output, exit 7) — what site_public_ip sees off-EC2.
     http://169.254.169.254/latest/api/token)
         [[ -f "$STUB/imds-token" ]] && { cat "$STUB/imds-token"; exit 0; }
         exit 7 ;;
@@ -5180,7 +5191,8 @@ activated-staging-sha=-" > "$(activation_state)"
     local out
     out=$(run_cli staging activate-modelbank --expose 2>&1) || fail "activation failed: $out"
     assert_contains "$out" "originally unexposed; a successful no-expose outcome"
-    assert_not_contains "$(cat "$STUB/haproxy/data-ui.map" 2>/dev/null || true)" "modelbank"
+    assert_eq "$(cat "$STUB/modelbank-origin")" "http://127.0.0.1:8401"
+    assert_not_contains "$(cat "$H/haproxy/data-ui.map" 2>/dev/null)" "modelbank"
     assert_no_file "$(activation_state)" "record removed after a verified no-expose activation"
     cleanup_swank_fakes
 }
@@ -5188,6 +5200,7 @@ activated-staging-sha=-" > "$(activation_state)"
 test_activation_no_exposure_after_failed_health() {
     make_profile modelbank 8402 demo
     make_staging_clone
+    set_fields modelbank domain=modelbank.demo.data-ui.com
     sd_set_unit dataui@modelbank enabled active
     echo "original-exposed=1
 phase=quiesced
@@ -5199,7 +5212,7 @@ activated-staging-sha=-" > "$(activation_state)"
     out=$(CLI_HEALTH_TIMEOUT=3 run_cli staging activate-modelbank --expose 2>&1); st=$?
     rm -f "$STUB/curl-responses"
     (( st != 0 )) || fail "failed health must fail the activation closed"
-    assert_not_contains "$(cat "$STUB/haproxy/data-ui.map" 2>/dev/null || true)" "modelbank" \
+    assert_not_contains "$(cat "$H/haproxy/data-ui.map" 2>/dev/null)" "modelbank" \
         "no exposure after a failed health check"
     assert_contains "$out" "did not verify"
 }
@@ -5207,6 +5220,7 @@ activated-staging-sha=-" > "$(activation_state)"
 test_activation_protocol_mismatch_blocks_expose() {
     make_profile modelbank 8403 demo
     make_staging_clone
+    set_fields modelbank domain=modelbank.demo.data-ui.com
     # Bootstrap production FIRST from a clean public/master, then plant
     # an old protocol line ON public/master: the readiness check does a
     # refs-only fetch of public/master and must see the mismatch. (The
@@ -5232,7 +5246,7 @@ activated-staging-sha=-" > "$(activation_state)"
     cleanup_swank_fakes
     (( st != 0 )) || fail "protocol mismatch must block --expose"
     assert_contains "$out" "protocol mismatch"
-    assert_not_contains "$(cat "$STUB/haproxy/data-ui.map" 2>/dev/null || true)" "modelbank"
+    assert_not_contains "$(cat "$H/haproxy/data-ui.map" 2>/dev/null)" "modelbank"
 }
 
 test_activation_full_cycle_and_fast_path() {
@@ -5246,7 +5260,8 @@ test_activation_full_cycle_and_fast_path() {
     # goes through the ros stub (set_fields below) — planting a real
     # models/modelbank.lisp would leave an UNTRACKED file in the
     # staging clone and abort every later update's clean check
-    set_fields modelbank name=modelbank "title=MB" version=1 domain=modelbank.demo.data-ui.com repl=NIL
+    set_fields modelbank domain=modelbank-p.demo.data-ui.com \
+        domain-stg=gallery.demo.data-ui.com
     echo "original-exposed=1
 phase=quiesced
 target-staging-sha=-
@@ -5258,6 +5273,9 @@ activated-staging-sha=-" > "$(activation_state)"
         || fail "activation failed: $out"
     assert_contains "$out" "phase=activated"
     assert_contains "$(cat "$(activation_state)")" "original-exposed=1"
+    assert_eq "$(cat "$STUB/modelbank-origin")" "https://gallery.demo.data-ui.com" \
+        "the hidden restart must already use the public staging domain"
+    assert_not_contains "$(cat "$H/haproxy/data-ui.map" 2>/dev/null)" "modelbank"
     # --expose uses the fast path (no second restart)
     local restarts_before
     restarts_before=$(grep_systemctl "restart dataui@modelbank" | wc -l)
@@ -5266,13 +5284,40 @@ activated-staging-sha=-" > "$(activation_state)"
     assert_contains "$out" "fast path"
     assert_eq "$(grep_systemctl "restart dataui@modelbank" | wc -l)" "$restarts_before" \
         "never restarts a healthy current Model Bank just to expose"
-    assert_contains "$(cat "$H/haproxy/data-ui.map")" "modelbank"
+    assert_contains "$(cat "$H/haproxy/data-ui.map")" \
+        "gallery.demo.data-ui.com dataui-profile-modelbank"
     assert_no_file "$(activation_state)" "record removed after verified final exposure"
     # a later update invalidates the fast path: state reappears quiesced
-    rm -f "$H/haproxy/data-ui.map"; : > "$H/haproxy/data-ui.map"
     out=$(run_cli staging update 2>&1) || fail "later update failed: $out"
     assert_file "$(activation_state)" "update re-quiesces the record"
     assert_contains "$(cat "$(activation_state)")" "phase=quiesced"
+    # Single-step activation after an update, this time with a changed
+    # domain and no explicit :domain-stg.
+    set_fields modelbank domain=bank.demo.data-ui.com domain-stg=NIL
+    expect_ok run_cli staging activate-modelbank --expose
+    assert_eq "$(cat "$STUB/modelbank-origin")" "https://bank-stg.demo.data-ui.com"
+    assert_contains "$(cat "$H/haproxy/data-ui.map")" \
+        "bank-stg.demo.data-ui.com dataui-profile-modelbank"
+    cleanup_swank_fakes
+}
+
+test_activation_stale_origin_blocks_expose() {
+    make_profile modelbank 8406 demo
+    make_staging_clone
+    default_fields
+    CLI_DEPLOY_HOST="$REAL_HOST" expect_ok run_cli deploy todos
+    set_fields modelbank domain=modelbank.demo.data-ui.com
+    sd_set_unit dataui@modelbank enabled active
+    start_swank_fake 11406 "$H/repos/staging/"
+    expect_ok run_cli profile expose modelbank
+    expect_ok run_cli staging activate-modelbank --leave-unexposed
+    # A healthy process with the wrong origin, despite a good profile
+    # on disk. The fast path must check what the server actually serves.
+    echo "http://127.0.0.1:8406" > "$STUB/modelbank-origin"
+    expect_die "robots.txt" run_cli staging activate-modelbank --expose
+    assert_not_contains "$(cat "$H/haproxy/data-ui.map")" "modelbank"
+    assert_no_file "$H/haproxy/conf.d/dataui-profile-modelbank.cfg"
+    assert_file "$(activation_state)"
     cleanup_swank_fakes
 }
 
@@ -8659,6 +8704,7 @@ main() {
     t activation_no_exposure_after_failed_health
     t activation_protocol_mismatch_blocks_expose
     t activation_full_cycle_and_fast_path
+    t activation_stale_origin_blocks_expose
     t activation_staging_then_production_order
 
     t update_full_flow_default_private

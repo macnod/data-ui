@@ -639,9 +639,9 @@ draws a figure for it."
          (plain-markdown-text
            (mdb-fence "image-list"
              '("/p/files/images/a.png" "/p/files/images/b.png")))))
-  ;; in a body the node joins its neighbours with nothing between, as
-  ;; every block node does today
-  (is (equal "Para.The home page as a visitor first sees itMore."
+  ;; in a body the node is one space from its neighbours, as every
+  ;; block node is
+  (is (equal "Para. The home page as a visitor first sees it More."
          (plain-markdown-text
            (format nil "Para.~%~%~a~%More." *mdb-source-image*))))
   ;; a block that is not one keeps its lines, as any code block does
@@ -807,7 +807,7 @@ and :code."
     ;; the description is the captions, never a path: no
     ;; <description> on the feed carries one
     (is (search
-           "<description>Before the pictures.The hero shot, in a blockBetween the blocks.The detached shotA private picture The full reportAfter the pictures.</description>"
+           "<description>Before the pictures. The hero shot, in a block Between the blocks. The detached shot A private picture The full report After the pictures.</description>"
            xml))
     (let ((start (search "<description>" xml))
           (leaks nil))
@@ -896,7 +896,7 @@ so the path names no row: the renderer prints the figure all the same
 <p>After.</p>" html) html)
             ;; the description is the captions
             (is (search
-                   "<meta name=\"description\" content=\"About the site.The about shotAfter.\">"
+                   "<meta name=\"description\" content=\"About the site. The about shot After.\">"
                    html)
               html)
             ;; the path is the figure's src, and is nothing in the head:
