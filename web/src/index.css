@@ -651,7 +651,7 @@ td input[type='checkbox'].row-select {
    a markdown field (its row renders the TOC). Prose still
    stops at var(--markdown-measure) via .markdown-body — only
    the row's envelope widens. The gutter variant (a labelled
-   page: FieldRow emits the label cell even for :hide-label t)
+   page: FieldRow emits the label cell even for a hidden label)
    is later in the sheet and more specific, so it wins when
    both apply. */
 .page-body-toc {

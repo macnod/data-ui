@@ -234,6 +234,34 @@ export function parseImageBlockLine(line: string): ImageBlockLineResult {
   return { picture: { ...located, caption, link } }
 }
 
+// The characters of code 32 and below and DEL removed — the Lisp's
+// strip-url-noise, applied before a URL is classified, so an
+// obfuscated scheme is read as the scheme.
+function stripUrlNoise(url: string): string {
+  return url.replace(/[\x00-\x20\x7f]/g, '')
+}
+
+// The one tel: rule — the tel arm of public-url-policy
+// (clean-tel-url in lisp/public-pages.lisp), written once more here.
+// CLEAN, a URL after stripUrlNoise, spells tel: in lowercase, then an
+// optional + and a run of digits led by a digit, with - . ( ) allowed
+// among them, and nothing else: the URL to keep, else null. A clean
+// tel: number is kept wherever mailto: is.
+function cleanTelUrl(clean: string): string | null {
+  return /^tel:\+?[0-9][0-9.()-]*$/.test(clean) ? clean : null
+}
+
+// What the app's link rules answer for a URL that begins tel:, for
+// the app's other Markdown links and its image blocks, whose href
+// otherwise goes through react-markdown's defaultUrlTransform — which
+// answers '' for the scheme. The cleaned number to emit, '' when the
+// rule drops it; null for every other URL, and the caller's own rule
+// then decides: telLinkUrl(url) ?? defaultUrlTransform(url).
+export function telLinkUrl(url: string): string | null {
+  const clean = stripUrlNoise(url)
+  return clean.startsWith('tel:') ? (cleanTelUrl(clean) ?? '') : null
+}
+
 // The public pages' URL policy for a link — the link arm of
 // public-url-policy (lisp/public-pages.lisp), written once more here —
 // so one rule keeps or drops a video caption's link on both surfaces
@@ -241,20 +269,25 @@ export function parseImageBlockLine(line: string): ImageBlockLineResult {
 // and DEL are removed and nothing left is dropped; then, in the Lisp's
 // order: a string beginning /p/ is kept; one beginning # is kept; one
 // spelling mailto: in lowercase, with exactly one @ and a character on
-// each side of it, is kept; one beginning http:// or https:// in
-// either case, with a host and no userinfo — the text after // opens
-// with characters that are neither / nor @, and that run ends at a /,
-// a ?, a #, or the end — is kept; and every other spelling is dropped,
-// mailto: in any other case included. The app's other Markdown links
-// and its image blocks keep react-markdown's defaultUrlTransform, a
-// different rule: it keeps what this drops (//host/a, a URL with
-// credentials), and that difference predates the video block.
+// each side of it, is kept; one spelling tel: in lowercase with an
+// optional + and a digit-led run of digits and the - . ( ) separators
+// (cleanTelUrl) is kept; one beginning http:// or https:// in either
+// case, with a host and no userinfo — the text after // opens with
+// characters that are neither / nor @, and that run ends at a /, a ?,
+// a #, or the end — is kept; and every other spelling is dropped,
+// mailto: and tel: in any other case included. The app's other Markdown
+// links and its image blocks keep react-markdown's defaultUrlTransform,
+// a different rule: it keeps what this drops (//host/a, a URL with
+// credentials), and that difference predates the video block — a tel:
+// number the one case both keep, here directly and there through
+// telLinkUrl before the default.
 export function publicLinkPolicy(url: string): string | null {
-  const clean = url.replace(/[\x00-\x20\x7f]/g, '')
+  const clean = stripUrlNoise(url)
   if (clean === '') return null
   if (clean.startsWith('/p/') || clean.startsWith('#')) return clean
   if (clean.startsWith('mailto:'))
     return /^mailto:[^@\s]+@[^@\s]+$/.test(clean) ? clean : null
+  if (clean.startsWith('tel:')) return cleanTelUrl(clean)
   if (/^https?:\/\//i.test(clean))
     return /^https?:\/\/[^/@]+([/?#]|$)/i.test(clean) ? clean : null
   return null

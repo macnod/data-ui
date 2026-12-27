@@ -723,16 +723,27 @@ obfuscated java<TAB>script: cannot slip through."
                  (format nil "~a" url))))
     (unless (zerop (length clean)) clean)))
 
+(defun clean-tel-url (clean)
+  ":private: The tel: URL to keep, or nil: CLEAN — a URL after
+strip-url-noise — is tel: in lowercase, then an optional + and a
+run of digits led by a digit, with - . ( ) allowed among them (the
+RFC 3966 separators) and nothing else. The one tel: rule, shared by
+public-url-policy and styling-href-ok: a clean tel: number is kept
+wherever mailto: is, and emitted as written."
+  (when (re:scan "^tel:\\+?[0-9][0-9.()-]*$" clean)
+    clean))
+
 (defun public-url-policy (url &key image)
   ":private: The one URL policy for everything the Markdown walker
 emits. Returns the URL to emit, or nil (nil means print the label as
 text / no anchor / no <img>). Links: keep a relative /p/ path, a
-same-document fragment, a mailto: address with no @ tricks, or an
-absolute http / https URL (case-insensitive scheme) with no
-userinfo. Dropped: javascript:, data:, file:, vbscript: and any other
-scheme, protocol-relative //, and anything with credentials. Images
-(IMAGE t): keep only a site-absolute /p/files/... source — external,
-protocol-relative, data:, and /api/file sources become alt text."
+same-document fragment, a mailto: address with no @ tricks, a clean
+tel: number (clean-tel-url), or an absolute http / https URL
+(case-insensitive scheme) with no userinfo. Dropped: javascript:,
+data:, file:, vbscript: and any other scheme, protocol-relative //,
+and anything with credentials. Images (IMAGE t): keep only a
+site-absolute /p/files/... source — external, protocol-relative,
+data:, and /api/file sources become alt text."
   (let ((clean (strip-url-noise url)))
     (cond
       ((null clean) nil)
@@ -742,6 +753,7 @@ protocol-relative, data:, and /api/file sources become alt text."
       ((re:scan "^#" clean) clean)
       ((re:scan "^mailto:" clean)
         (when (re:scan "^mailto:[^@\\s]+@[^@\\s]+$" clean) clean))
+      ((clean-tel-url clean))
       ((re:scan "^(?i)https?://" clean)
         (when (re:scan "^(?i)https?://[^/@]+([/?#]|$)" clean) clean))
       (t nil))))
@@ -1496,7 +1508,7 @@ there is nothing to mark, and the flag is T."
       ("small" . ("style" "class"))
       ("sup" . ("style" "class"))
       ("sub" . ("style" "class")))
-    :allowed-protocols '("https" "mailto")
+    :allowed-protocols '("https" "mailto" "tel")
     :allowed-css-properties
     '("color" "background-color" "font-size" "font-weight" "font-style"
       "font-family" "text-decoration" "text-align" "margin" "margin-top"
@@ -1520,15 +1532,17 @@ first parse.")
   ":private: The URL to keep on an <a> href, or nil: a relative /p/
 path, a mailto: address passing the public-url-policy mailto arm
 verbatim (one @ in the whole URL — so ?subject= lives, a second @
-does not), or an absolute https:// URL with no userinfo, after
-strip-url-noise (so a tab inside a scheme cannot slip the prefix
-check). No http:, no fragments, no protocol-relative //."
+does not), a clean tel: number (clean-tel-url, the markdown
+walker's tel arm), or an absolute https:// URL with no userinfo,
+after strip-url-noise (so a tab inside a scheme cannot slip the
+prefix check). No http:, no fragments, no protocol-relative //."
   (let ((clean (strip-url-noise url)))
     (cond
       ((null clean) nil)
       ((re:scan "^/p/" clean) clean)
       ((re:scan "^mailto:" clean)
        (when (re:scan "^mailto:[^@\\s]+@[^@\\s]+$" clean) clean))
+      ((clean-tel-url clean))
       ((re:scan "(?i)^https://" clean)
        (when (re:scan "(?i)^https://[^/@]+([/?#]|$)" clean) clean)))))
 
@@ -2401,8 +2415,10 @@ ISO string with Z; everything else escaped text."
   ":private: The compact <dl> of remaining scalar fields, View-form
 order, one row each through render-field-row — the row printer the
 page document shares, so :textarea, :code, and :hide-label read the
-same on a record as on a page. Skip the intro's fields. The second
-value says whether the projection actually printed any code."
+same on a record as on a page: a :hide-label that hides on the view
+form (:view, :everywhere, and the deprecated t) omits the label text
+here, while :add and :update leave it. Skip the intro's fields. The
+second value says whether the projection actually printed any code."
   (let* ((type (getf *compiled-model* type-key))
          (skip (list* (getf type :author-field)
                  (getf type :featured-link-field) (identity-keys type-key)))
@@ -2609,12 +2625,18 @@ Only the fixed module can reveal the button or decorate the source."
 (defun render-field-row (type-key key def fields)
   ":private: One <dt>/<dd> row for a non-heading, non-markdown field
 — the one row printer of both document bodies, called by
-render-scalar-dl for a record and render-page-body for a page.
-:hide-label t omits the label text; :textarea uses class=\"prewrap\";
-:code gets a listing with its own copy control; :link opens the URL
-or omits the row. Other widgets go through scalar-value-html."
+render-scalar-dl for a record and render-page-body for a page, both
+view surfaces. A :hide-label that hides on :view-form (:view,
+:everywhere, and the deprecated t) omits the label text — read through
+label-hidden-on-form-p, never truthiness, so :add and :update leave the
+label here. The <dt> cell stays, empty: a :code row's Copy Code control
+hangs off it. :textarea uses class=\"prewrap\"; :code gets a listing with
+its own copy control; :link opens the URL or omits the row. Other
+widgets go through scalar-value-html."
   (let* ((widget (u:tree-get def :ui :widget))
-         (label (if (u:tree-get def :ui :hide-label)
+         (label (if (label-hidden-on-form-p
+                       (u:tree-get def :ui :hide-label)
+                       :view-form)
                   ""
                   (html-escape (field-label type-key key))))
          (value (getf fields key)))

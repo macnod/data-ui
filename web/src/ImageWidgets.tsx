@@ -19,7 +19,8 @@ import {
   isBrowserImage, isBrowserVideo, fileBadge, firstImageIndex
 } from './fileKind'
 import {
-  IMAGE_BLOCK_DEFAULT_WIDTH, parseImageBlockLine, videoCaptionRow
+  IMAGE_BLOCK_DEFAULT_WIDTH, parseImageBlockLine, telLinkUrl,
+  videoCaptionRow
 } from './markdownImageBlock'
 import type {
   ImageBlockPicture, PictureBlock, VideoBlock
@@ -554,7 +555,9 @@ export function ThumbnailGrid({
 // picture with a link is an anchor that opens in a new tab — the
 // app's rule for every Markdown link — and not a lightbox
 // trigger; a link the URL policy drops leaves the picture
-// unlinked. The lightbox takes the captions in its wire shape,
+// unlinked — react-markdown's defaultUrlTransform, with the public
+// pages' tel: arm before it (telLinkUrl), as for every Markdown
+// link. The lightbox takes the captions in its wire shape,
 // {name, caption} pairs matched by exact stored path, so its strip
 // shows the block's caption and, without one, the path.
 //
@@ -575,7 +578,7 @@ export function MarkdownImageBlock({ block }: { block: PictureBlock }) {
 
   const figures = pictures.map((picture, index) => {
     const href = picture.link === null
-      ? '' : defaultUrlTransform(picture.link)
+      ? '' : telLinkUrl(picture.link) ?? defaultUrlTransform(picture.link)
     const thumb = (
       <FileThumb type={type} path={picture.path} size={width} fit
         alt={picture.caption ?? picture.name} />
@@ -640,7 +643,8 @@ export function MarkdownImageBlock({ block }: { block: PictureBlock }) {
 // — with a link the public pages' URL policy keeps — an anchor that
 // opens in a new tab, the app's rule for every Markdown link wherever
 // the href points. One rule decides the link on both surfaces; the
-// app's other Markdown links keep react-markdown's.
+// app's other Markdown links keep react-markdown's, a tel: number
+// aside (telLinkUrl).
 //
 // The bytes come through /api/file (fileUrl), as every block's do, so
 // they serve by the signed-in reader's permission. The URL embeds the

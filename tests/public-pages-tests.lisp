@@ -782,6 +782,32 @@ plain
   (let ((html (pp-md "[x](data:text/html,hi)")))
     (is (null (search "<a " html)))))
 
+(test pp-md-tel-links
+  ;; tel: is kept wherever mailto: is. An explicit link renders an
+  ;; anchor with no target / rel — not an http(s) URL — through the
+  ;; walker's one URL policy (3bmd autolinks no tel: address: <tel:…>
+  ;; stays text)
+  (let ((html (pp-md "[call](tel:+19194299377)")))
+    (is (search "<p><a href=\"tel:+19194299377\">call</a></p>" html))
+    (is-false (search "target=" html)))
+  ;; the rule, value by value (clean-tel-url): the lowercase scheme,
+  ;; an optional +, and a digit-led run of digits and the - . ( )
+  ;; separators, emitted as cleaned — whitespace inside is removed
+  (dolist (case '(("tel:+19194299377" "tel:+19194299377")
+                  ("tel:+1-919-429-9377" "tel:+1-919-429-9377")
+                  ("tel:+1 (919) 429-9377" "tel:+1(919)429-9377")
+                  ("tel:415.555.0123" "tel:415.555.0123")))
+    (destructuring-bind (url kept) case
+      (is (equal kept (public-url-policy url)) "~a" url)))
+  ;; nothing else after the scheme survives
+  (dolist (url '("tel:" "tel:+" "tel:call-me" "tel:+1;ext=123"
+                 "tel:+1a2" "TEL:+19194299377"))
+    (is (null (public-url-policy url)) "~a" url))
+  ;; a dropped one prints its label as text, as any dropped link does
+  (let ((html (pp-md "[call](tel:call-me)")))
+    (is (search "<p>call</p>" html))
+    (is-false (search "<a " html))))
+
 (test pp-md-images
   ;; alt containing emphasis and a quote is plain, properly quoted
   (let ((html (pp-md "![alt *em* and \"> seq](/p/files/images/x.png)")))

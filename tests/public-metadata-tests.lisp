@@ -619,18 +619,31 @@
       (pm-assert-signals-matching
         (lambda () (compile-link :view-form form))
         ":view-form"))
-    ;; The URL must come from this column and the label must be visible.
+    ;; The URL must come from this column and the label must be
+    ;; non-blank — visible or not: the caption is link text, not
+    ;; field chrome, so :hide-label is no part of the rule.
     (dolist (bad '((:column nil)
                    (:source (:column :demo :agg :first))
                    (:source (:view :main :column :body :agg :first))
                    (:source (:view :main :column :demo :agg :list))
                    (:ui nil)
                    (:ui (:widget :code :label "Open demo"))
-                   (:ui (:widget :textbox :label "   "))
-                   (:ui (:widget :textbox :label "Open demo" :hide-label t))))
+                   (:ui (:widget :textbox :label "   "))))
       (pm-assert-signals-matching
         (lambda () (apply #'compile-link bad))
-        ":featured-link-field"))))
+        ":featured-link-field"))
+    ;; Legacy t and the scoped values alike compile on the featured
+    ;; field, and the projection keeps the label and the value.
+    (dolist (hide-label '(t :view :everywhere))
+      (let* ((compiled (compile-link
+                         :ui (list :widget :textbox :label "Open demo"
+                               :hide-label hide-label)))
+             (key (u:tree-get compiled :posts :featured-link-field)))
+        (is (eq :demo key))
+        (is (equal "Open demo"
+             (u:tree-get compiled :posts :fields key :ui :label)))
+        (is (eq hide-label
+             (u:tree-get compiled :posts :fields key :ui :hide-label)))))))
 
 (test pm-compile-featured-link-field-invalid
   ;; :owner is a :text :textbox but stores a foreign key.

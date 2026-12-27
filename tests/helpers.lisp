@@ -793,6 +793,15 @@ fixture and no database: the suite binds *compiled-model* itself."
     (explain! results)
     (when collect results)))
 
+(defun run-scoped-hide-label-tests (&optional collect)
+  "The :ui :hide-label scoped-value tests
+(scoped-hide-label-tests.lisp). Compile, wire and public-renderer
+probes only — like run-hidden-by-default-tests, no model fixture and
+no database: the suite binds *compiled-model* itself."
+  (let ((results (run 'scoped-hide-label-suite)))
+    (explain! results)
+    (when collect results)))
+
 (defun run-compose-tests (&optional collect)
   "Compose-string lifecycle hook and data-effect contract tests.
 Unit tests run bare (no model needed). Behavioral tests share a
@@ -1992,6 +2001,7 @@ groups."
                    ("insert-unknown-key" . run-insert-unknown-key-tests)
                    ("identity-wire"  . run-identity-wire-tests)
                    ("hidden-by-default" . run-hidden-by-default-tests)
+                   ("scoped-hide-label" . run-scoped-hide-label-tests)
                    ("backlog-files" . run-backlog-files-tests)
                    ("date-time"     . run-date-time-tests)
                    ("schema-evolution" . run-schema-evolution-tests)

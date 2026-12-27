@@ -127,7 +127,9 @@ burden)."
     (is (search "`text-align`" desc))
     (is (search "`banner`" desc))
     (is (search "`footer`" desc))
-    (is (search "`heading`" desc))))
+    (is (search "`heading`" desc))
+    ;; the link rule names tel: too — the rule styling-href-ok keeps
+    (is (search "`tel:`" desc))))
 
 (in-suite styling-suite)
 
@@ -168,6 +170,7 @@ aborted test cannot break the next one's unique constraint."
     "<a href=\"mailto:a@b.c\">t</a>"
     "<a href=\"mailto:a@b.c?subject=x\">t</a>"
     "<a href=\"mailto:a@b.c@d\">t</a>"
+    "<a href=\"tel:+1 (919) 429-9377\">t</a>"
     "<img src=\"/p/files/images/logo.png\" alt=\"L\">"
     "<img src=\"data:image/png;base64,AA\">"
     "<img src=\"https://cdn.example/x.png\" alt=\"our logo\">"
@@ -261,7 +264,7 @@ unwrap (a heading start tag would pop the banner h1 wrapper open
 in full-document parse — same markup, different DOM per
 surface), the library's nested-unwrap hole is closed by the
 authoritative pass, href admits /p/, clean mailto: (one @,
-queries allowed), and userinfo-free https only, src admits
+queries allowed), clean tel:, and userinfo-free https only, src admits
 /p/files/ only (a dropped src becomes
 non-blank alt text, else the img dies), style is a closed
 property list with load-smuggling values rejected, structure
@@ -323,6 +326,23 @@ on serialize)."
     (sty "<a href=\"mailto:@b.c\">t</a>" "<a>t</a>")
     (sty "<a href=\"mailto:nobody\">t</a>" "<a>t</a>")
     (sty "<a href=\"MAILTO:a@b.c\">t</a>" "<a>t</a>")
+    ;; tel: is the markdown walker's tel arm, the same one rule
+    ;; (clean-tel-url): the lowercase scheme, an optional +, and a
+    ;; digit-led run of digits and the - . ( ) separators, emitted as
+    ;; cleaned — whitespace inside is strip-url-noise's. Nothing else
+    ;; after the scheme survives: a letter, an extension, an upper-case
+    ;; scheme
+    (sty "<a href=\"tel:+19194299377\">t</a>"
+      "<a href=\"tel:+19194299377\">t</a>")
+    (sty "<a href=\"tel:+1 (919) 429-9377\">t</a>"
+      "<a href=\"tel:+1(919)429-9377\">t</a>")
+    (sty "<a href=\"tel:415.555.0123\">t</a>"
+      "<a href=\"tel:415.555.0123\">t</a>")
+    (sty "<a href=\"tel:\">t</a>" "<a>t</a>")
+    (sty "<a href=\"tel:+\">t</a>" "<a>t</a>")
+    (sty "<a href=\"tel:call-me\">t</a>" "<a>t</a>")
+    (sty "<a href=\"tel:+1;ext=123\">t</a>" "<a>t</a>")
+    (sty "<a href=\"TEL:+19194299377\">t</a>" "<a>t</a>")
     (sty "<a href=\"https://u:p@x.y/z\">t</a>" "<a>t</a>")
     (sty "<a href=\"//evil/x\">t</a>" "<a>t</a>")
     (sty "<a href=\"http://x.y\">t</a>" "<a>t</a>")
@@ -345,7 +365,13 @@ on serialize)."
       (is (equal "https://evil/"
                  (styling-href-ok (tabbed "ht" "tps://evil/"))))
       (is (null (styling-href-ok (tabbed "java" "script:x"))))
-      (is (null (styling-href-ok (tabbed "ht" "tp://x.y")))))
+      (is (null (styling-href-ok (tabbed "ht" "tp://x.y"))))
+      ;; a tab inside a tel: number or its scheme changes nothing:
+      ;; strip-url-noise runs first here too
+      (is (equal "tel:+19194299377"
+                  (styling-href-ok (tabbed "tel:" "+19194299377"))))
+      (is (equal "tel:+19194299377"
+                  (styling-href-ok (tabbed "te" "l:+19194299377")))))
     ;; no rel / target on a surviving link (the library's
     ;; set-safe-defaults additions are stripped)
     (let ((out (sanitize-styling-html

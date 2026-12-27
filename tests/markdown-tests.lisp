@@ -128,7 +128,8 @@ rollups; a test proves it."
     (is (null (getf (getf def :ui) :hide-label)))))
 
 (test hide-label-bad-value-signals
-  ":hide-label \"yes\" signals (t or nil only)."
+  ":hide-label \"yes\" signals (nil, t, or a scope keyword only — the
+scoped-value matrix lives in scoped-hide-label-tests.lisp)."
   (signals error
     (widget-compile
       (cons :bio

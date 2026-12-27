@@ -131,4 +131,5 @@
                                 (:file "people-registry-tests")
                                 (:file "modelbank-notes-tests")
                                 (:file "visible-only-to-tests")
-                                (:file "type-roles-reconcile-tests")))))
+                                (:file "type-roles-reconcile-tests")
+                                (:file "scoped-hide-label-tests")))))

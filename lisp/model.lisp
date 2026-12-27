@@ -308,7 +308,8 @@ entry here, one reader call site, one doc line.")
          `width` `height`")
       (format nil
         "- Links: `href` must be an `https://…` URL, a clean ~
-         `mailto:` address (one `@`), or start with `/p/`; `img ~
+         `mailto:` address (one `@`), a clean `tel:` number (`+`, ~
+         digits, and `- . ( )`), or start with `/p/`; `img ~
          src` must be an uploaded image's `/p/files/<type>/…` URL")
       (format nil
         "- Style: safe properties only: colors, font `size` / ~
@@ -2074,6 +2075,16 @@ master gate is membership only — :heading is page-only in v1 and
   "Closed set of legal keys on a field :ui plist. An author key not in this list
 is a compile error.")
 
+(defparameter *hide-label-scopes* '(:add :update :view :everywhere)
+  "Closed set of scoped values for the :ui :hide-label key. :add, :update
+and :view hide the field label on that one form — the :add-form, :update-form
+and :view-form of *forms* (:view also covers a page body, a child region's
+expanded row and the public record / page documents); :everywhere hides on
+all of them. Absent and nil show the label. t is accepted verbatim, as a
+separate deprecated alias for :everywhere: never normalized, never rewritten
+in a compiled plist, no compile warning. valid-hide-label-value rejects
+everything else; label-hidden-on-form-p is the one reader.")
+
 (defparameter *default-field-override-keys* '(:ui :sortable)
   ":private: Closed set of keys an author may redeclare on an injected default
 field (:created-at / :updated-at). A redeclaration is a presentation override,
@@ -3232,13 +3243,32 @@ otherwise."
         ~ro))))
 
 (defun valid-hide-label-value (ui)
-  "Check that :hide-label, if present, is t or nil. Signals via report-ve
-otherwise."
+  "Check that :hide-label, if present, is nil, t, or a member of
+*hide-label-scopes* (:add, :update, :view, :everywhere). Absent and nil mean
+shown; t is the deprecated alias for :everywhere, accepted verbatim and never
+normalized. Signals via report-ve otherwise."
   (let ((hl (getf ui :hide-label :missing)))
-    (unless (or (eq hl :missing) (eq hl t) (null hl))
+    (unless (or (eq hl :missing) (eq hl t) (null hl)
+                (member hl *hide-label-scopes*))
       (report-ve "valid-hide-label-value"
-        ":hide-label must be t or nil, got ~s."
-        ~hl))))
+        ":hide-label must be nil, t or one of ~{~s~^, ~}, got ~s."
+        ~*hide-label-scopes* ~hl))))
+
+(defun label-hidden-on-form-p (value form)
+  "T when a field's :hide-label VALUE hides its label on FORM, else nil.
+VALUE is the :hide-label value as compiled: absent (:missing), nil, t,
+:everywhere, or one of the scopes :add / :update / :view. FORM is one of the
+*forms* keys :add-form, :update-form, :view-form. t (the deprecated alias)
+and :everywhere answer T on every form; each scope answers T on its own form
+alone; nil, :missing and any unknown value answer nil — the label shows.
+Never test :hide-label with bare truthiness: :add and :update are non-nil on
+the forms that do not hide."
+  (case value
+    ((t :everywhere) t)
+    (:add (eq form :add-form))
+    (:update (eq form :update-form))
+    (:view (eq form :view-form))
+    (t nil)))
 
 (defun valid-hidden-by-default-value (ui)
   "Check that :hidden-by-default, if present, is t or nil. Signals via
@@ -3523,7 +3553,8 @@ Rejects:
   - :read-only with non-boolean values
   - :read-only nil on :image-list or non-path :image (post-MVP)
   - :read-only t on :image with IMAGE-UPLOAD-PATH-P true (takes uploads)
-  - :help that is not a string, is blank, or rides :hide-label t
+  - :help that is not a string, is blank, or rides a :hide-label that hides
+    the label on every form (t or :everywhere); a scoped :hide-label compiles
   - :hidden-by-default with non-boolean values"
   ;; Reject dead keys before anything else
   (valid-ui-keys ui)
@@ -3555,19 +3586,30 @@ Rejects:
   ;; present-nil never reaches the combination check below — this
   ;; value check runs first and reports "must be a string".
   (valid-help-value ui)
-  ;; :help anchors to the label; :hide-label t leaves the help icon
-  ;; nothing to anchor to. Strict eq t (:hide-label is never
-  ;; defaulted; an explicit nil plus :help is legal). Runs after
-  ;; valid-help-value so :help nil + :hide-label t reports the value
-  ;; error, not the anchor error. Both keys live on this same :ui
-  ;; plist; a later reader must not be able to mask the clash by
+  ;; :help anchors to the label; a :hide-label that hides the label on
+  ;; every form leaves the help icon nothing to anchor to — t (the
+  ;; deprecated alias) or :everywhere, read through the one predicate
+  ;; on each label-bearing form. A scoped value (:add / :update /
+  ;; :view) compiles: the frontend simply omits the icon on the forms
+  ;; where the label is hidden. No form-existence analysis — a
+  ;; combination that is inert (a page field's :add, a rollup) is as
+  ;; legal as any other scoped value. Strict: :hide-label is never
+  ;; defaulted; an explicit nil plus :help is legal. Runs after
+  ;; valid-help-value so :help nil + :hide-label :everywhere reports
+  ;; the value error, not the anchor error. Both keys live on this same
+  ;; :ui plist; a later reader must not be able to mask the clash by
   ;; defaulting :hide-label.
-  (when (and (getf ui :help) (eq (getf ui :hide-label) t))
-    (report-e "finalize-ui"
-      ":help on field ~s requires a visible label; ~
-       :hide-label t leaves the help icon nothing to anchor to. ~
-       Drop one."
-      ~field-key))
+  (let ((hide-label-value (getf ui :hide-label :missing)))
+    (when (and (getf ui :help)
+               (label-hidden-on-form-p hide-label-value :add-form)
+               (label-hidden-on-form-p hide-label-value :update-form)
+               (label-hidden-on-form-p hide-label-value :view-form))
+      (report-e "finalize-ui"
+        ":help on field ~s needs a label to anchor to; ~
+         :hide-label ~s hides it on every form. Use a scoped ~
+         value (:add, :update or :view) or drop :help or ~
+         :hide-label."
+        ~field-key ~hide-label-value)))
   ;; Validate widget if explicitly present
   (let ((widget (getf ui :widget)))
     (when widget
@@ -5439,8 +5481,12 @@ included in :view-form. Signals report-e."
 
 (defun valid-featured-link-field (type-key type-def)
   ":private: A public record's featured link takes its URL from one stored
-text column in :view-form and its link text from the visible field label.
-Check the compiled :source too: a column can display another field's value."
+text column in :view-form and its link text from the field's :open-label
+(:widget :link) or :label (:widget :textbox) — a non-blank one. The caption is
+link text, not field chrome, so :hide-label never enters into it: the record
+body skips this field (render-scalar-dl) and render-web-link reads no
+:hide-label. Check the compiled :source too: a column can display another
+field's value."
   (when (member :featured-link-field (u:plist-keys type-def))
     (valid-public-metadata-type type-key type-def :featured-link-field)
     (when (or (getf type-def :base) (getf type-def :built-in))
@@ -5466,11 +5512,10 @@ Check the compiled :source too: a column can display another field's value."
            from a :view with :agg :first."
           ~field-key ~type-key))
       (unless (and (member (getf ui :widget) '(:textbox :link))
-                (not (getf ui :hide-label))
                 (stringp label) (plusp (length (u:trim label))))
         (report-e "valid-featured-link-field"
           ":featured-link-field ~s on type ~s requires :widget :textbox ~
-           or :link and a visible, non-blank :label."
+           or :link and a non-blank :label."
           ~field-key ~type-key))
       (valid-view-form-includes-field type-key type-def :featured-link-field
         field-key))))

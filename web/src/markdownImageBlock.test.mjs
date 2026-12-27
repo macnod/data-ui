@@ -29,7 +29,7 @@ const mod = await import(
 const {
   IMAGE_BLOCK_DEFAULT_WIDTH, topLevelBacktickFence,
   parseImageBlockInfo, parseImageBlockLine, imageBlockOfCode,
-  imageBlockOfElement, publicLinkPolicy, videoCaptionRow
+  imageBlockOfElement, publicLinkPolicy, telLinkUrl, videoCaptionRow
 } = mod
 
 let passed = 0
@@ -751,6 +751,14 @@ const VIDEO_LINKS = [
   ['http://x.example', true],
   ['HTTP://X.EXAMPLE/a', true],
   ['mailto:a@b.example', true],
+  ['tel:+19194299377', true],
+  ['tel:+1-919-429-9377', true],
+  ['tel:415.555.0123', true],
+  ['tel:', false],
+  ['tel:+', false],
+  ['tel:call-me', false],
+  ['tel:+1;ext=123', false],
+  ['TEL:+19194299377', false],
   ['//x.example/a', false],
   ['https://user@x.example/a', false],
   ['mailto:a@b@example', false],
@@ -793,6 +801,15 @@ ok('video link: the policy is public-url-policy\'s, arm by arm', () => {
   assert.equal(publicLinkPolicy('mailto:a@b.example'), 'mailto:a@b.example')
   assert.equal(publicLinkPolicy('mailto:a@b@c.example'), null)
   assert.equal(publicLinkPolicy('mailto:a@'), null)
+  // tel: lowercase only, an optional +, and a digit-led run of digits
+  // and the - . ( ) separators; whitespace inside is removed
+  assert.equal(publicLinkPolicy('tel:+19194299377'), 'tel:+19194299377')
+  assert.equal(publicLinkPolicy('tel:+1 (919) 429-9377'),
+    'tel:+1(919)429-9377')
+  assert.equal(publicLinkPolicy('tel:+1\t919.429.9377'),
+    'tel:+1919.429.9377')
+  assert.equal(publicLinkPolicy('tel:+1;ext=123'), null)
+  assert.equal(publicLinkPolicy('tel:+1a2'), null)
   // http(s): a host, and no userinfo
   assert.equal(publicLinkPolicy('https://x.example'), 'https://x.example')
   assert.equal(publicLinkPolicy('https://x.example?x=1'), 'https://x.example?x=1')
@@ -808,6 +825,30 @@ ok('video link: the policy is public-url-policy\'s, arm by arm', () => {
   // a path under /p/ keeps its query and fragment as written
   assert.equal(publicLinkPolicy('/p/files/images/a.png?v=2#top'),
     '/p/files/images/a.png?v=2#top')
+})
+
+ok('tel rule: telLinkUrl answers for a tel: URL and leaves the rest', () => {
+  // a clean number comes back cleaned — the rule publicLinkPolicy and
+  // the public pages keep
+  assert.equal(telLinkUrl('tel:+19194299377'), 'tel:+19194299377')
+  assert.equal(telLinkUrl('tel:+1 (919) 429-9377'), 'tel:+1(919)429-9377')
+  assert.equal(telLinkUrl('tel:415.555.0123'), 'tel:415.555.0123')
+  // one the rule drops answers '' — what react-markdown's
+  // defaultUrlTransform answers a scheme it refuses
+  assert.equal(telLinkUrl('tel:'), '')
+  assert.equal(telLinkUrl('tel:+'), '')
+  assert.equal(telLinkUrl('tel:call-me'), '')
+  // every other URL is null: the caller's own rule decides — the
+  // default transform's answer to a kept https URL, a dropped
+  // javascript: one, and a dropped upper-case scheme (no arm of
+  // either rule claims TEL:)
+  assert.equal(telLinkUrl(''), null)
+  assert.equal(telLinkUrl('https://x.example/a'), null)
+  assert.equal(telLinkUrl('/p/about/'), null)
+  assert.equal(telLinkUrl('mailto:a@b.example'), null)
+  assert.equal(telLinkUrl('javascript:alert(1)'), null)
+  assert.equal(telLinkUrl('TEL:+19194299377'), null)
+  assert.equal(telLinkUrl('telxample'), null)
 })
 
 ok('video caption: the text is the caption, else the file name', () => {

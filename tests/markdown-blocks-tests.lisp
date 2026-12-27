@@ -534,13 +534,23 @@ draws a figure for it."
       "~a" link)))
 
 (test mdb-html-kept-links
-  ;; a /p/ path is an anchor without target / rel; an absolute http(s)
-  ;; URL carries them, as every Markdown link's does
+  ;; a /p/ path is an anchor without target / rel, and so is a tel:
+  ;; number — kept wherever mailto: is; an absolute http(s) URL
+  ;; carries them, as every Markdown link's does
   (is (equal
          "<figure style=\"width:320px;max-width:100%\"><a href=\"/p/about/\"><img src=\"/p/files/images/a.png\" alt=\"Cap\" width=\"320\"></a><figcaption>Cap</figcaption></figure>"
          (markdown-html
            (mdb-fence "image 320"
              '("/p/files/images/a.png \"Cap\" /p/about/")))))
+  (is (equal
+         (concatenate 'string
+           "<figure style=\"width:320px;max-width:100%\">"
+           "<a href=\"tel:+19194299377\">"
+           "<img src=\"/p/files/images/a.png\" alt=\"Cap\" width=\"320\">"
+           "</a><figcaption>Cap</figcaption></figure>")
+         (markdown-html
+           (mdb-fence "image 320"
+             '("/p/files/images/a.png \"Cap\" tel:+19194299377")))))
   (is (equal
          "<figure style=\"width:320px;max-width:100%\"><a href=\"https://x.example/a\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"/p/files/images/a.png\" alt=\"Cap\" width=\"320\"></a><figcaption>Cap</figcaption></figure>"
          (markdown-html

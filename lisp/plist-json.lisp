@@ -54,6 +54,14 @@
 
 ;; Register known boolean keys
 (register-json-boolean-key :read-only)
+;; :hide-label stays registered: only t and an explicit nil take the
+;; boolean special cases (true / false — never the [] an unregistered
+;; nil would render, which is truthy in JavaScript). The scoped values
+;; (:add, :update, :view, :everywhere) fall through to the symbol path
+;; and serialize as lowercase strings. Deliberately not true for
+;; :everywhere: an older bundle hides only on a strict === true, so it
+;; shows a scoped label rather than losing one, while legacy t keeps
+;; hiding everywhere on old and new bundles alike.
 (register-json-boolean-key :hide-label)
 (register-json-boolean-key :hide-list)
 (register-json-boolean-key :searchable)

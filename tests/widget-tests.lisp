@@ -116,21 +116,30 @@ the compiled :wt type definition."
     (is-false (member :open-label (u:plist-keys note)))))
 
 (test widget-link-featured-field
-  "A featured :link still needs a visible field label even with :open-label."
+  "A featured :link keeps its field label and :open-label through
+compilation, :hide-label t included — the caption is link text, not
+field chrome, so a hidden label is no rejection. A blank label and a
+non-link widget still signal."
   (flet ((featured (ui)
            (let ((wt (getf (widget-test-model (widget-site-field :ui ui))
                        :wt)))
              (compile-model
                (list :wt (append wt '(:view-form (:fields t)
                                       :featured-link-field :site)))))))
-    (let* ((model (featured '(:widget :link :label "Website"
-                              :open-label "Visit site")))
-           (ui (u:tree-get model :wt :fields :site :ui)))
-      (is (eq :site (u:tree-get model :wt :featured-link-field)))
-      (is (equal "Website" (getf ui :label)))
-      (is (equal "Visit site" (getf ui :open-label))))
+    (dolist (ui (list '(:widget :link :label "Website"
+                        :open-label "Visit site")
+                      '(:widget :link :label "Website"
+                        :open-label "Visit site" :hide-label t)))
+      (let* ((model (featured ui))
+             (site (u:tree-get model :wt :fields :site :ui)))
+        (is (eq :site (u:tree-get model :wt :featured-link-field)))
+        (is (equal "Website" (getf site :label)))
+        (is (equal "Visit site" (getf site :open-label)))))
     (signals error
-      (featured '(:widget :link :hide-label t :open-label "Visit site")))))
+      (featured '(:widget :link :label "   " :hide-label t
+                    :open-label "Visit site")))
+    (signals error
+      (featured '(:widget :code :label "Website" :hide-label t)))))
 
 (test widget-link-invalid-open-label
   "Explicit nil, non-strings and blanks are errors, as is another widget."

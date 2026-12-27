@@ -47,6 +47,8 @@ import { FieldHelp } from './FieldHelp'
 import { firstTextFieldControl } from './formFocus'
 import { actionOutcome } from './actionOutcome'
 import { seedRoles } from './formRoles'
+import { labelHidden } from './hideLabel'
+import type { FieldForm } from './hideLabel'
 import { composeReply, normalizeRoles, lastOffset,
          regionFilePayload, insertOutcome, separateQuotes,
          regionHopViewMode, regionHopsAllowed }
@@ -100,7 +102,14 @@ interface Field {
   table?: string
   precision?: number
   'read-only'?: boolean
-  'hide-label'?: boolean
+  // :hide-label wire value (fe-fields passes :ui through verbatim;
+  // only t and nil are JSON-boolean keys). true is the legacy
+  // hide-everywhere spelling; 'add' / 'update' / 'view' hide the
+  // label on that form alone; 'everywhere' hides on every form. An
+  // explicit nil is false and an omitted key is absent — both shown.
+  // labelHidden (hideLabel.ts) is the one reader and tolerates any
+  // stale value; this union is the declared contract.
+  'hide-label'?: boolean | 'add' | 'update' | 'view' | 'everywhere'
   // :help wire value (fe-fields passes :ui through verbatim):
   // markdown string; absent / empty / non-string render nothing.
   help?: string
@@ -1110,7 +1119,7 @@ function Region({ spec, parentId, onShowAll, hopsAllowed }: {
                     style={{ padding: '0.5rem 0.25rem' }}
                   >
                     {viewFieldKeys.map(f => (
-                      <FieldRow key={f} field={viewForm[f]}>
+                      <FieldRow key={f} field={viewForm[f]} form="view-form">
                         {renderReadOnlyField(
                           viewForm[f], rec[f],
                           { fieldKey: f, record: rec,
@@ -1331,7 +1340,7 @@ function RegionPanel({
         .map(f => {
           const fieldMeta = addForm[f]
           return (
-            <FieldRow key={f} field={fieldMeta}>
+            <FieldRow key={f} field={fieldMeta} form="add-form">
               {renderRegionField(f, fieldMeta, {
                 form: addForm,
                 allowed: allowedValues?.[f] || [],
@@ -1955,27 +1964,34 @@ const WIDGET_VOCABULARY = new Set([
   'image-list', 'heading', 'date-time'
 ])
 
-// Two-column property-sheet row for every field in the View/Edit
-// overlay form: label right-aligned in a fixed left column
+// Two-column property-sheet row for every field in the Add / Edit /
+// View overlay form, the child region's expanded row and panel, and
+// the page body: label right-aligned in a fixed left column
 // (.field-label), value in the remainder (.field-value). Markdown
 // bodies made label-on-top bury the next field's name mid-page;
 // the gutter keeps the label->value pairing scannable. :hide-label
-// (strict === true, so absent, false, and a legacy [] all mean
-// shown) keeps the label column empty so the gutter and value
-// alignment hold. Row spacing lives in .field-row.
+// is read through labelHidden on FORM — the form actually rendered —
+// so absent, false, a legacy [], and any unknown wire value all mean
+// shown, while a scoped value hides its label on its own form alone.
+// The cell itself always exists (only its text and help icon go), so
+// the gutter and value alignment hold. FORM is a required prop so tsc
+// catches a call site that forgets it. Row spacing lives in
+// .field-row.
 function FieldRow({
-  field, children
-}: { field: Field; children: React.ReactNode }) {
-  // :help renders its "?" toggle beside the label only when the
-  // label is shown (help + :hide-label t is a compile error, and
-  // the === true guard is the defensive ignore for a stale wire).
-  // Absent / empty / non-string help renders nothing.
+  field, form, children
+}: { field: Field; form: FieldForm; children: React.ReactNode }) {
+  // :help renders its "?" toggle beside the label, so only where the
+  // label is shown: help plus a hide-everywhere value is a compile
+  // error (the icon anchors to the label), and a scoped value
+  // suppresses the icon on exactly the forms where it hides the
+  // label. labelHidden doubles as the defensive ignore for a stale
+  // wire. Absent / empty / non-string help renders nothing.
   const help = typeof field.help === 'string' && field.help.length > 0
     ? field.help : null
   return (
     <div className="field-row">
       <div className="field-label">
-        {field['hide-label'] === true
+        {labelHidden(field, form)
           ? null
           : <>
               <label>{field.label}</label>
@@ -3034,6 +3050,17 @@ function App() {
   const hasViewForm = !!data?.result?.['view-form']
   const viewFormName = 'view-form'
   const openFormName = isViewMode ? viewFormName : 'update-form'
+  // The form the main <form> renders field metadata for, and whose
+  // label rule its rows and gutter read: the open record's view /
+  // update form, or the Add form while no record is open. It is not
+  // openFormName, which reads update-form during Add as well — that
+  // one names the record form alone (the fetch URL and the :hide-list
+  // read below). One key for the gutter, every row's fieldMeta and
+  // the file / image activeFormDef, so the Add and Edit paths can
+  // never disagree about which form is on screen. Precedence as
+  // elsewhere: isEditMode before showAddForm (isViewMode implies
+  // isEditMode; both derive from editRecord).
+  const openFieldForm: FieldForm = isEditMode ? openFormName : 'add-form'
 
   // The open form's :hide-list t: the author suppressed the list
   // (table, pagination, record count) while this form is open.
@@ -3043,9 +3070,10 @@ function App() {
   // then read the flag through Record<string, any> (a Field-typed
   // index does not compile against boolean; the flag is not a
   // field). Absent, false, and a legacy [] all mean show — strict
-  // === true, the hide-label guard's shape. No form open →
-  // undefined → false → the list shows: that is the whole
-  // product rule.
+  // === true, as every registered boolean key reads (a Field's
+  // :hide-label is no longer a plain boolean and reads through
+  // labelHidden instead). No form open → undefined → false → the
+  // list shows: that is the whole product rule.
   const activeForm = isEditMode
     ? data?.result?.[openFormName]
     : showAddForm ? data?.result?.['add-form'] : undefined
@@ -6057,23 +6085,25 @@ function App() {
           const viewForm =
             (meta as Record<string, any>)['view-form'] || {}
           // The heading never draws a label (bare h2, above),
-          // and :hide-label t never does either — the record
-          // form's form-no-labels rule. About hides both, so
-          // without the class the empty 180px gutter shoves
-          // the prose right of the title. A page that does
+          // and a :hide-label that hides on the view form (:view,
+          // :everywhere, or the legacy true) never does either —
+          // the record form's form-no-labels rule, through the one
+          // reader on the view form this body renders. About hides
+          // both, so without the class the empty 180px gutter
+          // shoves the prose right of the title. A page that does
           // draw a label keeps the gutter for those rows.
           const anyLabelShown = formFieldKeys(viewForm).some(f =>
-            viewForm[f]['hide-label'] !== true
+            !labelHidden(viewForm[f], 'view-form')
             && viewForm[f]['widget'] !== 'heading')
           // A markdown field on this page gets the view-form TOC
           // treatment (isViewForm above), so its row needs room
           // for the TOC column: the envelope widens by the TOC
           // width while the prose still stops at the measure
           // (.markdown-body on Markdown.tsx's wrapper). Gutter-
-          // aware: FieldRow emits the label cell even for
-          // :hide-label t (it only blanks the text — the
-          // :other-page shape is exactly this), so a labelled
-          // page widens by the 180px + 1rem gutter too.
+          // aware: FieldRow emits the label cell even for a hidden
+          // label (it only blanks the text — the :other-page
+          // shape is exactly this), so a labelled page widens by
+          // the 180px + 1rem gutter too.
           const anyTocField = formFieldKeys(viewForm).some(f =>
             viewForm[f]['widget'] === 'markdown')
           const pageBodyClass = [
@@ -6097,7 +6127,7 @@ function App() {
                   const fieldMeta = viewForm[f]
                   // The heading renders bare — no FieldRow: FieldRow
                   // always emits both columns, the .field-label
-                  // gutter survives :hide-label t (it only blanks the
+                  // gutter survives a hidden label (it only blanks the
                   // label text), and an <h2> inside the value column
                   // would be the property sheet with a bigger font.
                   // Every other field keeps its row.
@@ -6113,7 +6143,7 @@ function App() {
                     )
                   }
                   return (
-                    <FieldRow key={f} field={fieldMeta}>
+                    <FieldRow key={f} field={fieldMeta} form="view-form">
                       {renderReadOnlyField(fieldMeta, rec[f], {
                         fieldKey: f, record: rec,
                         viewTypeList: [], isViewForm: true, open: null
@@ -6870,18 +6900,23 @@ function App() {
             // the OPEN form draws a label in this mode. Skipped
             // widgets (view mode skips password / file / button /
             // hidden; edit mode skips hidden) never keep the
-            // gutter alive, and :hide-label t never does either —
-            // :settings' (:fields t) view form is the live case
-            // (its only labeled fields are password/button
-            // widgets that never draw there). Computed once from
-            // the open form's field set, never per row.
+            // gutter alive, and a label hidden on this form never
+            // does either — read through labelHidden on
+            // openFieldForm, the form actually on screen (the Add
+            // form during Add, never the update-form openFormName
+            // names then), the same predicate and form every row
+            // below renders with. :settings' (:fields t) view form
+            // is the live case (its only labeled fields are
+            // password/button widgets that never draw there).
+            // Computed once from the open form's field set, never
+            // per row.
             const skippedInMode = isViewMode
               ? new Set(['password-new', 'password-read',
                          'file', 'button', 'hidden'])
               : new Set(['hidden'])
-            const formMeta = data.result[openFormName] || {}
+            const formMeta = data.result[openFieldForm] || {}
             const anyLabelShown = formFieldKeys(formMeta).some(f =>
-              formMeta[f]['hide-label'] !== true
+              !labelHidden(formMeta[f], openFieldForm)
               && !skippedInMode.has(formMeta[f]['widget']))
             return anyLabelShown ? '' : 'form-no-labels'
           })()}
@@ -6952,12 +6987,8 @@ function App() {
             )}
           </div>
 
-          {(formFieldKeys(isEditMode
-             ? data.result[openFormName] || {}
-             : data.result['add-form'] || {})).map(f => {
-            const fieldMeta = isEditMode
-              ? (data.result[openFormName] || {})[f]
-              : (data.result['add-form'] || {})[f]
+          {(formFieldKeys(data.result[openFieldForm] || {})).map(f => {
+            const fieldMeta = (data.result[openFieldForm] || {})[f]
             const allowed = data.result['allowed-values']?.[f] || []
             // View mode renders every field read-only; password,
             // file, and button fields are skipped first — nothing
@@ -6972,7 +7003,7 @@ function App() {
                 return null
               }
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   {renderReadOnlyField(
                     fieldMeta, formValues[f],
                     {
@@ -7002,7 +7033,7 @@ function App() {
                 : allowed
 
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <CheckboxList
                     options={options}
                     selected={selected}
@@ -7028,7 +7059,7 @@ function App() {
               const checked = formValues[f] === true
                 || formValues[f] === 'true'
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <input
                     type="checkbox"
                     checked={checked}
@@ -7040,7 +7071,7 @@ function App() {
 
             if (fieldMeta['widget'] === 'select') {
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <select
                     value={typeof formValues[f] === 'string'
                       || typeof formValues[f] === 'number'
@@ -7068,7 +7099,7 @@ function App() {
               // renderFormField's onChange is (v: string) => void,
               // so null must go through here, not the fallback.
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <SearchSelect
                     options={allowed}
                     value={formValues[f] ?? null}
@@ -7083,7 +7114,7 @@ function App() {
 
             if (fieldMeta['widget'] === 'file') {
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <input
                     type="file"
                     onChange={e => {
@@ -7105,9 +7136,7 @@ function App() {
               // sibling :widget :file field's File object, which only
               // this form map can see. At most one file field exists
               // today (submitForm's find makes the same assumption).
-              const activeFormDef = isEditMode
-                ? (data.result[openFormName] || {})
-                : (data.result['add-form'] || {})
+              const activeFormDef = data.result[openFieldForm] || {}
               const { file: siblingFile, suggested } =
                 findSiblingFile(activeFormDef, formValues)
               const picker = (
@@ -7139,7 +7168,7 @@ function App() {
                     )
                     : null
                 return (
-                  <FieldRow key={f} field={fieldMeta}>
+                  <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                     <div style={{
                       display: 'inline-flex', alignItems: 'center',
                       gap: '0.75rem', flexWrap: 'wrap', maxWidth: '100%'
@@ -7151,7 +7180,7 @@ function App() {
                 )
               }
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   {picker}
                 </FieldRow>
               )
@@ -7172,7 +7201,7 @@ function App() {
                 ? ' — entries do not match'
                 : ' — entries match'
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <input
                     type="password"
                     autoComplete="new-password"
@@ -7223,7 +7252,7 @@ function App() {
               // autoComplete="current-password" so browsers offer
               // saved credentials, not generation.
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <input
                     type="password"
                     autoComplete="current-password"
@@ -7247,7 +7276,7 @@ function App() {
               // branch stays shut because isViewForm is false and
               // open is null (the page body's existing spelling).
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   {renderReadOnlyField(
                     fieldMeta, formValues[f],
                     { fieldKey: f, record: formValues,
@@ -7263,7 +7292,7 @@ function App() {
               // no preview pane, no editor (View mode is the
               // reading surface).
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <textarea
                     value={formValues[f] || ''}
                     onChange={e =>
@@ -7278,7 +7307,7 @@ function App() {
 
             if (fieldMeta['widget'] === 'code') {
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <textarea
                     value={formValues[f] || ''}
                     onChange={e =>
@@ -7307,7 +7336,7 @@ function App() {
               const isGatedOff = !evalEnabledWhen(
                 fieldMeta['enabled-when'], editRecord)
               return (
-                <FieldRow key={f} field={fieldMeta}>
+                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                   <button
                     type="button"
                     disabled={isRunning || isPending || isGatedOff}
@@ -7351,7 +7380,7 @@ function App() {
             }
 
             return (
-              <FieldRow key={f} field={fieldMeta}>
+              <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
                 {renderFormField(fieldMeta, formValues[f], v =>
                   setFormValues({ ...formValues, [f]: v })
                 )}

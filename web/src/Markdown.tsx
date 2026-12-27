@@ -1,17 +1,18 @@
 import { createContext, useContext } from 'react'
 import type { ComponentPropsWithoutRef } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import type { Components, ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { imageBlockOfElement } from './markdownImageBlock'
+import { imageBlockOfElement, telLinkUrl } from './markdownImageBlock'
 import { MarkdownImageBlock, MarkdownVideoBlock } from './ImageWidgets'
 import { rehypeInlineIcons } from './markdownInlineIcon'
 
 // Shared markdown renderer: the :markdown widget now, :page-description
-// and :help later. No rehype-raw and no custom urlTransform —
-// react-markdown's defaults escape raw HTML and strip dangerous href
-// schemes. The wrapper div carries styling (v9+ dropped className on
-// the component).
+// and :help later. No rehype-raw; the one urlTransform is
+// markdownUrlTransform below — react-markdown's own, with the public
+// pages' tel: arm before it. react-markdown's defaults escape raw HTML
+// and strip dangerous href schemes. The wrapper div carries styling
+// (v9+ dropped className on the component).
 //
 // Markdown image blocks (item "Image widgets in markdown") and video
 // blocks (item "Markdown fenced video") ride on the `code` and `pre`
@@ -26,11 +27,11 @@ import { rehypeInlineIcons } from './markdownInlineIcon'
 // fence, a fence glued to the paragraph before it), so the source
 // spelling decides. Every other fence, and inline code, keeps
 // react-markdown's own rendering. A picture block's own link goes
-// through react-markdown's defaultUrlTransform in MarkdownImageBlock,
-// the policy every markdown link's href goes through here; a video
-// block's caption link goes through the public pages' policy instead
-// (publicLinkPolicy in markdownImageBlock.ts), so one rule decides it
-// on both surfaces.
+// through defaultUrlTransform in MarkdownImageBlock with telLinkUrl
+// before it, as every markdown link's href here does
+// (markdownUrlTransform); a video block's caption link goes through
+// the public pages' policy instead (publicLinkPolicy in
+// markdownImageBlock.ts), so one rule decides it on both surfaces.
 //
 // The overrides are module-level components, and the components object
 // is one module-level constant. react-markdown makes each element's
@@ -105,12 +106,21 @@ const markdownComponents: Components = {
   pre: MarkdownPre
 }
 
+// The URL transform for every markdown link's href: a tel: number
+// through the public pages' tel arm (telLinkUrl in
+// markdownImageBlock.ts) — react-markdown's defaultUrlTransform
+// answers '' for the scheme — and every other URL through that
+// default, as before. A module-level constant, like the components.
+const markdownUrlTransform = (url: string) =>
+  telLinkUrl(url) ?? defaultUrlTransform(url)
+
 export function Markdown({ text }: { text: string }) {
   return (
     <div className="markdown-body" style={{ lineHeight: 1.5 }}>
       <MarkdownSourceContext.Provider value={text}>
         <ReactMarkdown remarkPlugins={[remarkGfm]}
           rehypePlugins={[rehypeInlineIcons]}
+          urlTransform={markdownUrlTransform}
           components={markdownComponents}>
           {text}
         </ReactMarkdown>
