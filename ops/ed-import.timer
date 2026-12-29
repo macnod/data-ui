@@ -1,0 +1,9 @@
+[Unit]
+Description=Ed's project importer (hourly)
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

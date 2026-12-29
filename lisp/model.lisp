@@ -2508,6 +2508,92 @@ end $$;
 "
     table table table table))
 
+(defun delete-row-resource-function-sql ()
+  ":private: The CREATE OR REPLACE FUNCTION statement for the one
+trigger function that removes a deleted row's resources row (backlog
+item \"Fix cascade deletes leaving orphan resources\"). A row of a
+row-resourced table owns a resources row through its id, REFERENCES
+resources(id) ON DELETE CASCADE; a DELETE that takes such a row by
+cascade — an item whose notes reference it — used to take only the
+row and leave that resource behind, one orphan per cascaded row. The
+function deletes the row's resource, and the resource's own cascade
+then takes the row's role links. Default invoker rights, and no
+trigger-depth guard: nested cascades are the point. Schema-qualified,
+and CREATE OR REPLACE so every pass leaves the canonical body
+standing. It runs once before create-tables' table loop, because a
+trigger can be created only on a function that exists — and a dump
+older than this function, restored onto a live image, has neither."
+  "
+create or replace function public.dui_delete_row_resource()
+returns trigger language plpgsql as $$
+begin
+    delete from public.resources where id = old.id;
+    return old;
+end;
+$$;
+")
+
+(defun delete-row-resource-trigger-sql (table)
+  ":private: The DO block that installs the dui_delete_row_resource
+trigger on TABLE — a row-resourced table's name from the compiled
+model — when pg_trigger lacks it on that exact relation, and does
+nothing when it stands (the updated-at-trigger-sql precedent, which
+leaves a present trigger as it is). AFTER DELETE, FOR EACH ROW:
+PostgreSQL has already decided the exact rows a statement removes, by
+cascade at any depth and along any number of paths, so the trigger
+sees each deleted row once and no Lisp walks foreign keys. The name
+is one short literal scoped by relation, never derived from the table
+name, which the 63-character identifier limit would truncate."
+  (format nil
+    "
+do $$
+begin
+    if not exists (
+        select 1 from pg_trigger
+        where tgname = 'dui_delete_row_resource'
+        and tgrelid = 'public.~a'::regclass::oid
+    ) then
+        create trigger dui_delete_row_resource
+            after delete on public.~a
+            for each row
+            execute function public.dui_delete_row_resource();
+    end if;
+end $$;
+"
+    table table))
+
+(defun row-resource-owner-p (model type-key)
+  ":private: T when TYPE-KEY's rows each own a resources row: the
+compiled :id field targets :resources. This is the id ownership test of
+delete-row-resources (lisp/database.lisp) without the drop predicate
+wrapped around it — the difference is one of meaning, not coverage, and
+that helper is left intact. True of the resourced built-ins (:secrets,
+:saved-views, :tokens, :usage, :styling) and of every ordinary rt_
+table; false of a base table, :settings, an internal joiner, a rollup
+and a page shape, none of which carries such an :id. Read from the
+compiled fields as they stand, so a live heal-model needs no
+recompile."
+  (eq (u:tree-get model type-key :fields :id :target) :resources))
+
+(defun ensure-delete-row-resource-function ()
+  ":private: Create or replace the dui_delete_row_resource trigger
+function on this database (delete-row-resource-function-sql). Under
+a:with-rbac with db:query, like the table DDL. An error propagates:
+the function is required by every trigger below, not an optional index
+to log and skip."
+  (a:with-rbac (*rbac*)
+    (db:query (delete-row-resource-function-sql))))
+
+(defun ensure-delete-row-resource-trigger (table)
+  ":private: Install the dui_delete_row_resource trigger on TABLE when
+that relation lacks it (delete-row-resource-trigger-sql); a trigger
+that stands is left exactly as it is — disabled or hand-shaped alike,
+for the catalog audit to find, never rewritten here. Under a:with-rbac
+with db:query, like the table's updated-at trigger. An error
+propagates: installation is never degraded to a logged skip."
+  (a:with-rbac (*rbac*)
+    (db:query (delete-row-resource-trigger-sql table))))
+
 (defun sort-index-ddl (table fields)
   ":private: Returns a list of CREATE INDEX DDL strings for sortable fields that
 lack an existing single-column index. Skips fields that already have :unique t
@@ -7786,7 +7872,9 @@ tables associated with user-defined types), then call SET-MODEL with MODEL."
 (defun heal-model ()
   ":public: Re-run SET-MODEL's idempotent tail against the currently
 compiled model: create missing tables, indexes, and triggers
-(CREATE-TABLES), ensure declared and model roles exist, reconcile each
+(CREATE-TABLES — among them dui_delete_row_resource, with its
+function, on every table whose rows own a resources row) — ensure
+declared and model roles exist, reconcile each
 type resource to its declared roles, and add missing system user
 settings and root fs resources. Every step probes before it writes, so
 existing tables, rows, row resources, roles, and memberships are never
@@ -7799,7 +7887,11 @@ table (every type but the seven rbac-owned base tables) gains the nullable
 columns the compiled model declares and it lacks, each as an ALTER TABLE
 ... ADD COLUMN that leaves the rows standing, and every table gains the
 identity index and sort indexes it lacks (CREATE [UNIQUE] INDEX IF NOT
-EXISTS; a statement naming a missing column is logged and skipped). The
+EXISTS; a statement naming a missing column is logged and skipped) — and
+among the triggers, dui_delete_row_resource on every table whose rows
+own a resources row and that lacks it, so a row a foreign-key cascade
+takes loses its resources row in the same statement (an orphan resource
+that predates the trigger is not swept here). The
 third is the one built-in column-type exception: usage.usage_when, when
 the catalog still says text and the model says timestamp, is converted in
 place (ensure-usage-when-timestamp, the UTC wall clock kept; a failed
@@ -8536,10 +8628,20 @@ against the model (sync-existing-table, identity-index-drift). One
 column-type change is applied, and only for the built-in :usage type:
 ensure-usage-when-timestamp runs before the sync, converting a text
 usage_when to the timestamp the model declares. What the pass does not
-apply is left for hand SQL. Returns
+apply is left for hand SQL. The pass also keeps the row-resource
+delete triggers standing (backlog item \"Fix cascade deletes leaving
+orphan resources\"): before the loop it creates or replaces the
+dui_delete_row_resource function, and after each type's branch it
+installs that AFTER DELETE row trigger on the type's table when the
+type's rows own a resources row (row-resource-owner-p) and the
+relation lacks it — on a new table and on a standing one alike, so a
+row taken by a foreign-key cascade loses its resources row in the same
+statement. Neither is an entry in the report, and neither is skipped
+on failure: a database error propagates. Returns
 (:added <entries> :drift <entries>) in DDL order, or
 (:added nil :drift nil) on a clean pass; every add is logged once with
 pl:pinfo and every drift entry once with pl:pwarn."
+  (ensure-delete-row-resource-function)
   (loop with m = *compiled-model*
     with all-added = nil and all-drift = nil
     for type-key in (type-ddl-order m (existing-db-tables))
@@ -8591,7 +8693,13 @@ pl:pinfo and every drift entry once with pl:pwarn."
           (ensure-indexes type-key table-name index sort-indexes)
           (pl:pdebug :in "create-tables"
             :state "added tables, indexes, and triggers"
-            :table table-name :type-key type-key))))
+            :table table-name :type-key type-key)))
+      ;; After both branches, the table standing: a type whose rows
+      ;; own a resources row gets the row-resource delete trigger when
+      ;; the relation lacks it (backlog item "Fix cascade deletes
+      ;; leaving orphan resources"). A quiet no-op once it stands.
+      (when (row-resource-owner-p m type-key)
+        (ensure-delete-row-resource-trigger table-name)))
     finally (return (list :added all-added :drift all-drift))))
 
 (defun type-resource-name (type-key)

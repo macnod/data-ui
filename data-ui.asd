@@ -132,4 +132,7 @@
                                 (:file "modelbank-notes-tests")
                                 (:file "visible-only-to-tests")
                                 (:file "type-roles-reconcile-tests")
-                                (:file "scoped-hide-label-tests")))))
+                                (:file "scoped-hide-label-tests")
+                                (:file "filter-reach-tests")
+                                (:file "modelbank-canonical-tests")
+                                (:file "cascade-delete-tests")))))

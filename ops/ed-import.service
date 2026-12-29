@@ -1,0 +1,8 @@
+[Unit]
+Description=Ed's project importer - register rows to Business notes (hourly)
+
+[Service]
+Type=oneshot
+ExecStart=/home/macnod/bin/ed-import run
+Environment=BACKLOG_CREDS=/data/data-ui/ai-creds
+Environment=AI_IDENTITY_REGISTRY=/home/macnod/r/elisp/ai/agents/identity.json

@@ -15,6 +15,12 @@
 ;; - Application: Enter the public demo URL for the Try the application
 ;;   link in View and on the public page. Leave it blank for a private app.
 ;;
+;; - Canonical: Tick Canonical on a model whose code is committed in
+;;   the repository as models/<name>.lisp. The repository is the source
+;;   of that code, and the row is a mirror brought back to it after
+;;   every deploy. Leave it unticked for a regular model, whose row is
+;;   the code's only home. The field's help text says the same.
+;;
 ;; - Deploy: Press the Deploy button to compile your model and put it into
 ;;   production.
 ;;
@@ -51,7 +57,7 @@
 ;;
 '(:title "Model Bank"
    :name "modelbank"
-   :version "0.8"
+   :version "0.9"
    :domain "modelbank-p.demo.data-ui.com"
    :domain-stg "modelbank.demo.data-ui.com"
    ;; WARNING: :repl must be nil in production
@@ -119,6 +125,19 @@
                 :help "Full public demo URL. Leave blank for private apps.")
            :source (:view :main :column :app-url :agg :first)
            :column t :not-null nil)
+         :canonical
+         (:type :boolean :default :false
+           :ui (:label "Canonical" :widget :checkbox
+                :help "Tick this for a **canonical model**: one whose code
+is committed in the Data UI repository as `models/<name>.lisp`. The
+repository is the source of that code, and the row here is only a
+mirror of it, brought back to the repository's code after every deploy.
+So editing the code of a canonical row achieves nothing: the next
+deployment overwrites it. Leave it unticked for a **regular model**,
+which lives only here. Its row is the code's only home, and Deploy Model
+ships exactly what the row holds.")
+           :source (:view :main :column :canonical :agg :first)
+           :column t)
          :model
          (:type :text :searchable t
            :ui (:label "Model Code" :widget :code)
@@ -163,16 +182,16 @@
            :ui (:label "Generate Model" :widget :button)
            :action (:generate-model :description-field :description
                                     :model-field :model)))
-       :list-form (:fields (:name :user :description :model :images :tags
-                             :average-rating))
+       :list-form (:fields (:name :user :description :canonical :model
+                             :images :tags :average-rating))
        :update-form (:fields t)
        :view-form (:fields t
                    :hide-list t
                    :children ((:type :notes
                                :via :model
                                :sort (:noted-at :desc))))
-       :add-form (:fields (:name :description :app-url :model :images :tags
-                            :rating)))
+       :add-form (:fields (:name :description :app-url :canonical :model
+                            :images :tags :rating)))
 
      :images
      (:table t

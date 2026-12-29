@@ -397,6 +397,117 @@ ENV
     chmod 600 "$H/state/profiles/$name/profile.env"
 }
 
+# The fake Model Bank behind a deploy, a staging update or an
+# activation: the account and password its creds file holds, and the
+# three helpers a test sets it up with. The curl stub hands the fake
+# every /api/ call under the base URL the first one declares.
+MODEL_BANK_FAKE_USER=deploy
+MODEL_BANK_FAKE_PASSWORD=deploy-pass-1
+
+start_modelbank_fake() { # start_modelbank_fake BASE
+    # The fake Model Bank (tests/scripts/fake-modelbank.sh, copied
+    # from the development clone) at BASE — the loopback of a
+    # modelbank profile on the staging host, the public HTTPS address
+    # on any other site: no row, no note and no call yet, the Canonical
+    # field live (has-canonical), and the account deploy known.
+    mkdir -p "$STUB/modelbank"
+    printf '%s\n' "$1" > "$STUB/modelbank/base"
+    cp "$H/devclone/tests/scripts/fake-modelbank.sh" "$STUB/modelbank/fake.sh"
+    printf '%s\n%s\n' "$MODEL_BANK_FAKE_USER" "$MODEL_BANK_FAKE_PASSWORD" \
+        > "$STUB/modelbank/creds"
+    printf '[]\n' > "$STUB/modelbank/models.json"
+    printf '[]\n' > "$STUB/modelbank/notes.json"
+    : > "$STUB/modelbank/calls.log"
+    : > "$STUB/modelbank/has-canonical"
+}
+
+modelbank_creds() { # modelbank_creds [URL]
+    # $DATA_UI_STATE/modelbank-sync.env as the rollout writes it: mode
+    # 600, the user and password the fake knows, and MODELBANK_SYNC_URL
+    # when given (on a site that is not the staging host, where Model
+    # Bank is reached at its public address).
+    (
+        umask 077
+        {
+            printf 'MODELBANK_SYNC_USER=%s\n' "$MODEL_BANK_FAKE_USER"
+            printf 'MODELBANK_SYNC_PASSWORD=%s\n' "$MODEL_BANK_FAKE_PASSWORD"
+            [[ -n "${1:-}" ]] && printf 'MODELBANK_SYNC_URL=%s\n' "$1"
+        } > "$H/state/modelbank-sync.env"
+    )
+}
+
+modelbank_fake_row() { # modelbank_fake_row MODEL-NAME MODEL-FILE [unticked]
+    # One models row in the fake, by its Model Name — free text, as in
+    # Model Bank, where the row of code whose :name is todos is "To Do
+    # List": the code is MODEL-FILE's bytes exactly, the row is shared
+    # with models-user and public, and it is ticked Canonical unless
+    # the third argument says unticked. A row of that Model Name is
+    # replaced in place, under the same id, so a test can set a row's
+    # code again between two deploys.
+    local ticked=true
+    [[ "${3:-}" == unticked ]] && ticked=false
+    jq --arg name "$1" --rawfile model "$2" --argjson ticked "$ticked" '
+        (map(select(.name == $name)) | first | .id // null) as $id
+        | ([.[] | select(.id | type == "string" and startswith("mb-"))
+             | .id[3:] | tonumber] | max // 0) as $n
+        | map(select(.name != $name))
+          + [{id: ($id // ("mb-" + (($n + 1) | tostring))),
+              name: $name, user: "Donnie", description: "a row of the fixture",
+              "app-url": null, model: $model, canonical: $ticked,
+              roles: ["models-user", "public"], update: true}]' \
+        "$STUB/modelbank/models.json" > "$STUB/modelbank/models.json.tmp" \
+        && mv "$STUB/modelbank/models.json.tmp" "$STUB/modelbank/models.json"
+}
+
+modelbank_fake_calls() { # modelbank_fake_calls [METHOD] — the fake's calls, all or one method's
+    if [[ -n "${1:-}" ]]; then
+        jq -r --arg m "$1" 'select(.m == $m) | .path' "$STUB/modelbank/calls.log" 2>/dev/null
+    else
+        jq -r '.path' "$STUB/modelbank/calls.log" 2>/dev/null
+    fi
+}
+
+modelbank_fake_writes() { # modelbank_fake_writes — the fake's write calls, the login not counted
+    # Every POST but /api/login: a note or row insert, a row update.
+    modelbank_fake_calls POST | grep -vc '^/api/login$'
+}
+
+modelbank_sync_temp_leftovers() { # the step's own temp directories still under TMPDIR
+    ls -d "$H"/work/data-ui-modelbank-sync.* 2>/dev/null | wc -l
+}
+
+modelbank_model_field() { # modelbank_model_field FILE KEY — the field as the harness's ros stub reads it
+    grep -oP -m1 ":${2}\s+\"\K[^\"]*" "$1" 2>/dev/null | head -1
+}
+
+modelbank_older_code() { # modelbank_older_code MODEL — the committed model file at version 0.0, in a file
+    # What a row held before today's code: the development clone's
+    # models/<MODEL>.lisp with its first :version reading "0.0" — the
+    # real file otherwise, so the reader answers its :name and :title
+    # and the versions move.
+    local f="$H/work/$1-old.lisp"
+    sed -E '0,/:version "[^"]*"/s//:version "0.0"/' "$H/devclone/models/$1.lisp" > "$f"
+    echo "$f"
+}
+
+assert_line_before() { # assert_line_before LINE MARKER-REGEX OUTPUT MSG — LINE prints before the first MARKER line
+    local a b
+    a=$(grep -nF -- "$1" <<< "$3" | head -1 | cut -d: -f1)
+    b=$(grep -nE -- "$2" <<< "$3" | head -1 | cut -d: -f1)
+    if [[ -z "$a" ]]; then fail "$4: the line [$1] did not print"; return 0; fi
+    if [[ -z "$b" ]]; then fail "$4: no line matches [$2]"; return 0; fi
+    (( a < b )) || fail "$4: line ${a} does not stand before line ${b}"
+}
+
+assert_line_after() { # assert_line_after MARKER-REGEX LINE OUTPUT MSG — LINE prints after the first MARKER line
+    local a b
+    a=$(grep -nE -- "$1" <<< "$3" | head -1 | cut -d: -f1)
+    b=$(grep -nF -- "$2" <<< "$3" | head -1 | cut -d: -f1)
+    if [[ -z "$b" ]]; then fail "$4: the line [$2] did not print"; return 0; fi
+    if [[ -z "$a" ]]; then fail "$4: no line matches [$1]"; return 0; fi
+    (( a < b )) || fail "$4: line ${b} does not stand after line ${a}"
+}
+
 item_folder() { # item_folder CONFIG SLUG — where the driver puts an item
     echo "$H/driver/$1/$2"
 }
@@ -494,6 +605,35 @@ for a in "$@"; do
             ;;
     esac
 done
+if [[ -n "${DATA_UI_MODEL_PATHS:-}" ]]; then
+    # modelbank_sync_read_model_fields (scripts/lib/modelbank.sh) reads
+    # the :name, :title and :version of every model file its paths
+    # file names, three lines per path — the reader's own contract
+    # (top-level-model-field prints one value a call). By regex over
+    # each file, the first match each, NIL when absent; UNREADABLE
+    # three times for a path that cannot be read or is not absolute
+    # (the real reader seeks a relative one under the checkout, where
+    # no file of the run stands). The paths come through the
+    # environment, nothing is spliced into the eval text.
+    cp "$DATA_UI_MODEL_PATHS" "$STUB/ros-model-paths"
+    while IFS= read -r p; do
+        for key in name title version; do
+            v=""
+            if [[ "$p" == /* && -f "$p" ]]; then
+                v=$(grep -oP -m1 ":${key}\s+\"[^\"]*\"" "$p" 2>/dev/null \
+                        | head -1 | sed -E 's/^[^"]*"(.*)"$/\1/')
+            fi
+            if [[ -n "$v" ]]; then
+                echo "$v"
+            elif [[ "$p" == /* && -r "$p" ]]; then
+                echo NIL
+            else
+                echo UNREADABLE
+            fi
+        done
+    done < "$DATA_UI_MODEL_PATHS"
+    exit 0
+fi
 if [[ -n "${DATA_UI_FIELD_NAME:-}" ]]; then
     # Handoff snapshots and installed candidates have unpredictable
     # basenames (mktemp / deploy tokens); they belong to MODEL_NAME —
@@ -1317,6 +1457,18 @@ for a in "$@"; do
     esac
     prev="$a"
 done
+# The fake Model Bank (tests/scripts/fake-modelbank.sh): while
+# $STUB/modelbank/fake.sh stands, every /api/ call under the base URL a
+# test declared in $STUB/modelbank/base is the fake's — it prints the
+# reply and the status line itself, as this stub does. A /health or
+# /robots.txt on the same port stays below, so the gates are untouched.
+if [[ -n "$url" && -f "$STUB/modelbank/fake.sh" ]]; then
+    base=$(cat "$STUB/modelbank/base" 2>/dev/null)
+    if [[ -n "$base" && "$url" == "$base"/api/* ]]; then
+        FAKE_MODELBANK_DIR="$STUB/modelbank" bash "$STUB/modelbank/fake.sh" "$@"
+        exit $?
+    fi
+fi
 case "$url" in
     http://127.0.0.1:*/robots.txt)
         read -r origin < "$STUB/modelbank-origin" || exit 7
@@ -1893,7 +2045,7 @@ test_selection_dirty_aborts_under_dryrun_and_modelfile() {
 test_selection_ignored_files_pass() {
     default_fields
     expect_ok run_cli deploy todos
-    mkdir -p "$H/repos/production/web/dist" "$H/repos/production/web/node_modules" \
+    mkdir -p "$H/repos/production/web/dist" "$H/repos/production/web/node_modules/p" \
              "$H/repos/production/models/local/deploy-incoming"
     echo x > "$H/repos/production/web/dist/app.js"
     echo x > "$H/repos/production/web/node_modules/p/index.js"
@@ -3057,6 +3209,197 @@ SQL
     assert_eq "$(mb_temp_leftovers)" 0 "no staged or row temp file remains"
     rm -f "$STUB/psql-row-pass-through"
     /usr/bin/docker rm -f "$cname" >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+# A deploy writes its model's row in Model Bank (scripts/lib/modelbank.sh):
+# the step off, a row updated then found current, a row created, ambiguous
+# rows, Model Bank down, and the public address off the staging host. The
+# fake Model Bank stands in for the REST API.
+# ---------------------------------------------------------------------------
+
+test_deploy_modelbank_step_off_without_credentials() {
+    # The step is one skipped line until its credentials file stands —
+    # no /api/ call, no SBCL run — and a dry run or a handoff deploy
+    # never reaches it, with or without the file.
+    make_profile modelbank 8100 demo
+    start_modelbank_fake "http://127.0.0.1:8100"
+    default_fields >/dev/null
+    expect_ok run_cli deploy todos
+    local out="$LAST_OK_OUTPUT"
+    assert_contains "$out" "Deployed " "a canonical deploy still deploys"
+    assert_contains "$out" "Model Bank: skipped — no credentials file at $H/state/modelbank-sync.env; rows not updated." \
+        "no credentials file: the one skipped line"
+    assert_not_contains "$out" "WARNING: Model Bank:" "... and no WARNING"
+    assert_eq "$(modelbank_fake_calls | wc -l)" 0 "no /api/ call without the file"
+    assert_eq "$(compile_calls)" 1 "the step started no SBCL: the compile's call alone"
+    # A dry run returns before the call site.
+    expect_ok env DRY_RUN=1 run_cli deploy todos
+    assert_not_contains "$LAST_OK_OUTPUT" "Model Bank:" "a dry run prints no Model Bank line"
+    # A handoff deploy takes its code from a row — the source, never a
+    # target — though the credentials and the fake stand.
+    modelbank_creds
+    set_fields vipoff name=vipoff "title=VIP Off" version=9.9 domain=vipoff.demo.data-ui.com repl=NIL
+    expect_ok env MODEL_FILE="$(make_vip_model_file vipoff)" run_cli deploy vipoff
+    assert_contains "$LAST_OK_OUTPUT" "Deployed " "the handoff deploy deploys"
+    assert_not_contains "$LAST_OK_OUTPUT" "Model Bank:" "a handoff deploy prints no Model Bank line"
+    assert_eq "$(modelbank_fake_calls | wc -l)" 0 "... and makes no /api/ call"
+    assert_eq "$(grep -c '/api/' "$STUB/curl.log")" 0 "no /api/ call reached curl in any of the three"
+    assert_eq "$(modelbank_sync_temp_leftovers)" 0 "no temp directory left behind"
+}
+
+test_deploy_modelbank_row_updated_then_current() {
+    # A row that holds older code: the deploy brings it to the deployed
+    # code — the old-code note first — after both gates and before its
+    # closing summary. A second deploy finds the row current and writes
+    # nothing; a note that reads back different leaves the row alone,
+    # and the deploy is still a deploy.
+    make_profile modelbank 8100 demo
+    modelbank_creds
+    start_modelbank_fake "http://127.0.0.1:8100"
+    default_fields >/dev/null
+    local old version title updated out writes
+    old=$(modelbank_older_code todos)
+    version=$(modelbank_model_field "$H/devclone/models/todos.lisp" version)
+    title=$(modelbank_model_field "$H/devclone/models/todos.lisp" title)
+    modelbank_fake_row "To Do List" "$old"
+    expect_ok run_cli deploy todos
+    out="$LAST_OK_OUTPUT"
+    updated="Model Bank: todos — row \"To Do List\" updated to the deployed code (v0.0 → v${version}); old-code note \"Model code before v${version}: v0.0\"."
+    assert_contains "$out" "$updated" "the updated line, naming the old-code note"
+    assert_line_before "$updated" '^Deployed ' "$out" "the Model Bank line stands before the closing summary"
+    assert_contains "$out" "Deployed " "... which still prints"
+    # The row's model is the deployed blob, byte for byte, and nothing
+    # else on the row moved.
+    local row_model="$H/work/row-model.lisp" blob="$H/work/deployed-blob.lisp"
+    jq -j '.[0].model' "$STUB/modelbank/models.json" > "$row_model"
+    git -C "$H/repos/production" show "$(prod_sha):models/todos.lisp" > "$blob"
+    cmp -s "$row_model" "$blob" || fail "the row's model is not the deployed blob"
+    assert_eq "$(jq -r '.[0].name' "$STUB/modelbank/models.json")" "To Do List" "the row keeps its Model Name"
+    assert_eq "$(jq -c '.[0].roles' "$STUB/modelbank/models.json")" '["models-user","public"]' "... and its roles"
+    assert_eq "$(jq -r '.[0].canonical' "$STUB/modelbank/models.json")" "true" "... and its tick"
+    assert_eq "$(jq 'length' "$STUB/modelbank/notes.json")" 1 "one old-code note was filed"
+    assert_eq "$(jq -r '.[0].model' "$STUB/modelbank/notes.json")" "To Do List" "on the row, by its Model Name"
+    assert_eq "$(jq -r ".[0].title" "$STUB/modelbank/notes.json")" "Model code before v${version}: v0.0" "titled by the two versions"
+    # The deployed code, the row's code, one note, one update: the
+    # calls the one SBCL run and the skill's procedure make.
+    assert_eq "$(modelbank_fake_calls | tr '\n' ' ')" \
+        "/api/login /api/list /api/item /api/insert /api/item /api/update /api/item " \
+        "login, list, item, note, note read-back, update, read-back"
+    # A second deploy finds the row current: nothing is written — one
+    # login, one list, one item read, and no more.
+    local writes calls_before
+    writes=$(modelbank_fake_writes)
+    calls_before=$(modelbank_fake_calls | tr '\n' ' ')
+    expect_ok run_cli deploy todos
+    assert_contains "$LAST_OK_OUTPUT" 'Model Bank: todos — row "To Do List" already holds the deployed code.'
+    assert_contains "$LAST_OK_OUTPUT" "Deployed " "... and still deploys"
+    assert_eq "$(modelbank_fake_writes)" "$writes" "a current row adds no write"
+    assert_eq "$(modelbank_fake_calls | tr '\n' ' ')" \
+        "${calls_before}/api/login /api/list /api/item " \
+        "... only its login, list and item read were added"
+    assert_eq "$(jq 'length' "$STUB/modelbank/notes.json")" 1 "and no second note"
+    # The row behind again, and the note reads back changed: the row is
+    # left alone and the deploy still succeeds.
+    local updates
+    updates=$(modelbank_fake_calls POST | grep -c /api/update)
+    modelbank_fake_row "To Do List" "$old"
+    : > "$STUB/modelbank/garble-note-readback"
+    expect_ok run_cli deploy todos
+    out="$LAST_OK_OUTPUT"
+    assert_contains "$out" 'WARNING: Model Bank: todos — the old-code note could not be filed and verified (the old-code note read back different from the one filed (its model, title, roles or body); the note was filed); nothing was written; the deployment is unaffected.' \
+        "the WARNING names what failed"
+    assert_not_contains "$out" 'row "To Do List" updated' "... and no updated line"
+    assert_contains "$out" "Deployed " "... while the deploy still deploys"
+    jq -j '.[0].model' "$STUB/modelbank/models.json" > "$row_model"
+    cmp -s "$row_model" "$old" || fail "the row still holds its older code"
+    assert_eq "$(modelbank_fake_calls POST | grep -c /api/update)" "$updates" "... and no update was sent"
+    assert_eq "$(jq 'length' "$STUB/modelbank/notes.json")" 2 "the note was filed and left, as the skill leaves it"
+    assert_eq "$(modelbank_sync_temp_leftovers)" 0 "no temp directory left behind"
+}
+
+test_deploy_modelbank_row_created_ambiguous_down() {
+    # No row declares the model: one is created, private and ticked —
+    # but not before Model Bank can take the tick, and then the WARNING
+    # says what creates it. Two rows declare it and none is ticked: a
+    # WARNING names both and nothing is written. Model Bank down: a
+    # WARNING, and the deploy is still a deploy.
+    make_profile modelbank 8100 demo
+    modelbank_creds
+    start_modelbank_fake "http://127.0.0.1:8100"
+    default_fields >/dev/null
+    local old version title out
+    old=$(modelbank_older_code todos)
+    version=$(modelbank_model_field "$H/devclone/models/todos.lisp" version)
+    title=$(modelbank_model_field "$H/devclone/models/todos.lisp" title)
+    # Created: named by the deployed :title, the deployed code, the
+    # application URL of the deploy, private to models-user, ticked.
+    expect_ok run_cli deploy todos
+    assert_contains "$LAST_OK_OUTPUT" "Model Bank: todos — row \"${title}\" created (v${version}), private: shared with models-user, no public role; Canonical ticked."
+    assert_eq "$(jq 'length' "$STUB/modelbank/models.json")" 1 "one row was created"
+    assert_eq "$(jq -c '.[0].roles' "$STUB/modelbank/models.json")" '["models-user"]' "shared with models-user alone"
+    assert_eq "$(jq -r '.[0].canonical' "$STUB/modelbank/models.json")" "true" "ticked"
+    assert_eq "$(jq -r '.[0]."app-url"' "$STUB/modelbank/models.json")" "https://todos.demo.data-ui.com" "with the deploy's address"
+    cmp -s <(jq -j '.[0].model' "$STUB/modelbank/models.json") \
+        <(git -C "$H/repos/production" show "$(prod_sha):models/todos.lisp") \
+        || fail "the new row holds the deployed blob"
+    assert_eq "$(jq 'length' "$STUB/modelbank/notes.json")" 0 "a created row files no note"
+    # The same, before the Canonical field is live: no row is created.
+    start_modelbank_fake "http://127.0.0.1:8100"
+    rm -f "$STUB/modelbank/has-canonical"
+    expect_ok run_cli deploy todos
+    assert_contains "$LAST_OK_OUTPUT" 'WARNING: Model Bank: todos — no row declares "todos" and this Model Bank does not carry the Canonical field yet, so no row was created; the next deployment after the field is live creates it. The deployment is unaffected.'
+    assert_eq "$(jq 'length' "$STUB/modelbank/models.json")" 0 "no row was created"
+    assert_eq "$(modelbank_fake_writes)" 0 "and no /api/insert was made"
+    # Two rows declare todos and neither is ticked: both are named.
+    start_modelbank_fake "http://127.0.0.1:8100"
+    modelbank_fake_row "To Do List" "$old" unticked
+    modelbank_fake_row "Todos (copy)" "$old" unticked
+    expect_ok run_cli deploy todos
+    assert_contains "$LAST_OK_OUTPUT" 'WARNING: Model Bank: todos — no row declaring "todos" is ticked Canonical (the candidates: "To Do List", "Todos (copy)"); nothing was written; the deployment is unaffected. Tick the Canonical checkbox on the mirror'"'"'s row.'
+    assert_eq "$(jq 'length' "$STUB/modelbank/models.json")" 2 "still the two rows"
+    assert_eq "$(modelbank_fake_writes)" 0 "nothing was written"
+    # Model Bank down: the WARNING, exit 0, Deployed.
+    : > "$STUB/modelbank/down"
+    expect_ok run_cli deploy todos
+    out="$LAST_OK_OUTPUT"
+    assert_contains "$out" "WARNING: Model Bank: Model Bank at http://127.0.0.1:8100 cannot be reached (curl exit 52); no row was written; the deployment is unaffected."
+    assert_contains "$out" "Deployed " "... and the deploy deploys"
+    assert_eq "$(modelbank_sync_temp_leftovers)" 0 "no temp directory left behind"
+}
+
+test_deploy_modelbank_prod2_uses_the_url() {
+    # Off the staging host Model Bank is reached at the public HTTPS
+    # address in MODELBANK_SYNC_URL: without it the step says so and
+    # writes nothing; with it every call goes there.
+    write_site_marker prod-2
+    default_fields >/dev/null
+    modelbank_creds
+    expect_ok run_prod2 deploy todos
+    assert_contains "$LAST_OK_OUTPUT" "WARNING: Model Bank: MODELBANK_SYNC_URL is not set, and this host (prod-2) is not ${REAL_HOST}, where Model Bank lives; no row was written; the deployment is unaffected."
+    assert_contains "$LAST_OK_OUTPUT" "Deployed " "... and the deploy deploys"
+    assert_eq "$(grep -c '/api/' "$STUB/curl.log")" 0 "no /api/ call without the address"
+    modelbank_creds "https://modelbank.demo.data-ui.com"
+    start_modelbank_fake "https://modelbank.demo.data-ui.com"
+    : > "$STUB/curl.log"
+    local version title calls reached
+    version=$(modelbank_model_field "$H/devclone/models/todos.lisp" version)
+    title=$(modelbank_model_field "$H/devclone/models/todos.lisp" title)
+    expect_ok run_prod2 deploy todos
+    assert_contains "$LAST_OK_OUTPUT" "Model Bank: todos — row \"${title}\" created (v${version}), private: shared with models-user, no public role; Canonical ticked."
+    calls=$(modelbank_fake_calls | wc -l)
+    (( calls >= 3 )) || fail "the fake saw ${calls} calls, wanted login, list and insert at least"
+    assert_eq "$(modelbank_fake_calls | head -1)" "/api/login" "the first call is the login"
+    # Every curl line that reaches Model Bank ends in an /api/ URL under
+    # its public address; neither the token nor the password is on any
+    # of them — the header and body files carry both.
+    reached=$(grep -c 'https://modelbank.demo.data-ui.com/api/' "$STUB/curl.log")
+    assert_eq "$reached" "$calls" "each call is one curl line"
+    assert_eq "$(grep 'modelbank.demo.data-ui.com' "$STUB/curl.log" \
+                  | grep -Evc 'https://modelbank\.demo\.data-ui\.com/api/[a-z]*(\?.*)?$')" 0 \
+        "every Model Bank curl line ends in an /api/ URL"
+    assert_eq "$(grep -c 'Bearer\|deploy-pass-1' "$STUB/curl.log")" 0 "no secret on a command line"
+    assert_eq "$(modelbank_sync_temp_leftovers)" 0 "no temp directory left behind"
 }
 
 # ---------------------------------------------------------------------------
@@ -5321,6 +5664,66 @@ test_activation_stale_origin_blocks_expose() {
     cleanup_swank_fakes
 }
 
+test_activation_modelbank_own_row() {
+    # The setup of test_activation_full_cycle_and_fast_path, with the
+    # credentials and the fake Model Bank: once the restarted unit is
+    # verified, Model Bank's own row is brought to the code at the
+    # staging HEAD; the --expose fast path that follows restarts
+    # nothing, and reaches no /api/.
+    make_profile modelbank 8404 demo
+    make_staging_clone
+    # production must exist: the --expose readiness check fetches
+    # public/master through it
+    default_fields
+    CLI_DEPLOY_HOST="$REAL_HOST" expect_ok run_cli deploy todos
+    set_fields modelbank domain=modelbank-p.demo.data-ui.com \
+        domain-stg=gallery.demo.data-ui.com
+    echo "original-exposed=1
+phase=quiesced
+target-staging-sha=-
+activated-staging-sha=-" > "$(activation_state)"
+    # The Swank fake listens on 4199 rather than the profile's own
+    # 11404 (HTTP_PORT + 3000): in an item's clone the suite runs as the
+    # loop user, whose loopback guard refuses every local port outside
+    # the item bands (Swank 4112-4199), so the Swank fakes of the other
+    # activation tests, all on 114xx, cannot be reached there. The
+    # profile's SWANK_PORT line is what verify_modelbank_identity reads.
+    sed -i 's/^SWANK_PORT=.*/SWANK_PORT=4199/' "$H/state/profiles/modelbank/profile.env"
+    start_swank_fake 4199 "$H/repos/staging/"
+    sd_set_unit dataui@modelbank enabled active
+    # The row of models/modelbank.lisp, behind the staging HEAD.
+    modelbank_creds
+    start_modelbank_fake "http://127.0.0.1:8404"
+    local old version head
+    old=$(modelbank_older_code modelbank)
+    version=$(modelbank_model_field "$H/repos/staging/models/modelbank.lisp" version)
+    head=$(git -C "$H/repos/staging" rev-parse HEAD)
+    modelbank_fake_row "Model Bank" "$old"
+    local out
+    out=$(run_cli staging activate-modelbank --leave-unexposed 2>&1) \
+        || fail "activation failed: $out"
+    assert_contains "$out" "modelbank activated at"
+    assert_line_before 'modelbank activated at' 'Model Bank: modelbank' "$out" \
+        "the row is written after the restart verified"
+    assert_contains "$out" "Model Bank: modelbank — row \"Model Bank\" updated to the deployed code (v0.0 → v${version}); old-code note \"Model code before v${version}: v0.0\"." \
+        "Model Bank's own row, by the code's declared :name"
+    cmp -s <(jq -j '.[0].model' "$STUB/modelbank/models.json") \
+        <(git -C "$H/repos/staging" show "${head}:models/modelbank.lisp") \
+        || fail "the row holds the model file at the staging HEAD, byte for byte"
+    assert_contains "$out" "left unexposed" "... and the activation went on to its own outcome"
+    # --expose takes the fast path: no restart, no /api/ call.
+    local calls
+    calls=$(modelbank_fake_calls | wc -l)
+    out=$(run_cli staging activate-modelbank --expose 2>&1) \
+        || fail "expose fast path failed: $out"
+    assert_contains "$out" "fast path"
+    assert_not_contains "$out" "Model Bank: modelbank" "no second outcome line"
+    assert_eq "$(modelbank_fake_calls | wc -l)" "$calls" "the fast path makes no /api/ call"
+    assert_no_file "$(activation_state)" "record removed after verified final exposure"
+    assert_eq "$(modelbank_sync_temp_leftovers)" 0 "no temp directory left behind"
+    cleanup_swank_fakes
+}
+
 test_activation_staging_then_production_order() {
     make_profile modelbank 8405 demo
     make_staging_clone
@@ -5441,6 +5844,55 @@ test_update_untouched_disabled_profiles() {
     run_cli staging update >/dev/null 2>&1 || fail "update failed"
     assert_not_contains "$(cat "$STUB/systemctl.log")" "restart dataui@asleep"
     assert_eq "$(sd_unit_state dataui@asleep)" "disabled inactive dead0000beef" "left as-is"
+}
+
+test_update_modelbank_rows_after_the_gates() {
+    # The setup of test_update_full_flow_default_private — books
+    # active, gated and restarted — with a modelbank profile (its
+    # loopback port is where the step speaks while Model Bank is
+    # quiesced). Without the credentials file the flow is today's plus
+    # one skipped line; with them, each restarted profile's model row
+    # is written once, after the last gate, before the summary — which
+    # keeps its Model Bank line: Model Bank's own row waits for the
+    # activation.
+    make_profile books 8500 demo
+    make_profile modelbank 8400 demo
+    sd_set_unit dataui@books enabled active
+    sd_set_unit dataui@modelbank disabled inactive
+    start_modelbank_fake "http://127.0.0.1:8400"
+    local out sha
+    out=$(run_cli staging update 2>&1) || fail "update failed: $out"
+    assert_contains "$out" "journal identity + loopback /health OK"
+    assert_contains "$out" "Restarted (all gates passed): books"
+    assert_contains "$out" "Model Bank:       pending activation"
+    local skipped="Model Bank: skipped — no credentials file at $H/state/modelbank-sync.env; rows not updated."
+    assert_contains "$out" "$skipped" "without the file: the skipped line"
+    assert_line_after '^Restarted \(all gates passed\)' "$skipped" "$out" "... after the last gate"
+    assert_line_before "$skipped" '^Staging update complete' "$out" "... and before the summary"
+    assert_not_contains "$out" "WARNING: Model Bank:" "and nothing warns"
+    assert_eq "$(modelbank_fake_calls | wc -l)" 0 "no /api/ call without the file"
+    # With the file: the books row holds older code.
+    modelbank_creds
+    local old version
+    old=$(modelbank_older_code books)
+    version=$(modelbank_model_field "$H/repos/staging/models/books.lisp" version)
+    modelbank_fake_row "Books" "$old"
+    sha=$(private_master_sha)
+    out=$(run_cli staging update 2>&1) || fail "update with the file failed: $out"
+    local updated="Model Bank: dataui@books — row \"Books\" updated to the deployed code (v0.0 → v${version}); old-code note \"Model code before v${version}: v0.0\"."
+    assert_contains "$out" "$updated" "the restarted profile's row, by its profile's label"
+    assert_line_after '^Restarted \(all gates passed\)' "$updated" "$out" "the row is written after the last gate"
+    assert_line_before "$updated" '^Staging update complete' "$out" "... and before the summary"
+    assert_contains "$out" "Model Bank:       pending activation" "the summary keeps its Model Bank line"
+    assert_not_contains "$out" "Model Bank: skipped" "... and the skipped line is gone"
+    assert_not_contains "$out" "WARNING: Model Bank:" "and nothing warns"
+    cmp -s <(jq -j '.[0].model' "$STUB/modelbank/models.json") \
+        <(git -C "$H/repos/staging" show "${sha}:models/books.lisp") \
+        || fail "the row holds the model file at the staging SHA, byte for byte"
+    assert_contains "$(jq -r '.[0].summary' "$STUB/modelbank/notes.json")" \
+        "staging update private/master @ ${sha:0:12}: v0.0 → v${version}." "the note's summary names the update and its SHA"
+    assert_eq "$(modelbank_fake_writes)" 2 "one note and one update, once"
+    assert_eq "$(modelbank_sync_temp_leftovers)" 0 "no temp directory left behind"
 }
 
 test_update_activating_profile_aborts() {
@@ -5778,6 +6230,11 @@ test_sbcl_two_checkout_load_contract() {
     # tests/shared-files/ is gitignored and never reaches a clone).
     mkdir -p "$H/work/load-files" "$H/work/load-temp"
     local out st
+    # stdin is /dev/null on both loads: the last --eval quits only on a
+    # mismatch, so a good load ends in `ros run`'s REPL. Headless that
+    # is an immediate EOF (exit 0); with a terminal on stdin the run
+    # sat at an invisible prompt, its `* ` captured with the rest
+    # (2026-12-28, from vterm).
     out=$(cd "$H/other" && DATA_UI_EXPECTED_CHECKOUT="$H/other" \
         DOCUMENT_ROOT="$H/work/load-files" \
         FS_TEMP_DIRECTORY="$H/work/load-temp" \
@@ -5794,7 +6251,7 @@ test_sbcl_two_checkout_load_contract() {
                   (format t "DATA-UI-PACKAGE-ROOT=~a~%" root)
                   (unless (and (equal src want) (equal root want))
                     (format *error-output* "FATAL: ~a vs ~a / ~a~%" src root want)
-                    (uiop:quit 3)))' 2>&1); st=$?
+                    (uiop:quit 3)))' 2>&1 </dev/null); st=$?
     (( st == 0 )) || fail "two-checkout load contract failed: $out"
     assert_contains "$out" "DATA-UI-ASDF-SOURCE=$H/other/"
     assert_contains "$out" "DATA-UI-PACKAGE-ROOT=$H/other/"
@@ -5818,7 +6275,7 @@ test_sbcl_two_checkout_load_contract() {
                        (root (namestring (truename data-ui::*package-root*))))
                   (unless (and (equal src want) (equal root want))
                     (format *error-output* "FATAL: isolation~%")
-                    (uiop:quit 3)))' 2>&1); st=$?
+                    (uiop:quit 3)))' 2>&1 </dev/null); st=$?
     (( st == 3 )) || fail "wrong-checkout guard must exit 3 (got $st)"
     assert_contains "$out" "FATAL: isolation"
 }
@@ -8652,6 +9109,11 @@ main() {
     t deploy_from_modelbank_site_prod2
     t deploy_from_modelbank_real_postgres
 
+    t deploy_modelbank_step_off_without_credentials
+    t deploy_modelbank_row_updated_then_current
+    t deploy_modelbank_row_created_ambiguous_down
+    t deploy_modelbank_prod2_uses_the_url
+
     t routing_preserved_and_local_defaults
     t routing_inner_arms_enter_staging_first
     t snapshot_copy_triple_and_retarget
@@ -8705,6 +9167,7 @@ main() {
     t activation_protocol_mismatch_blocks_expose
     t activation_full_cycle_and_fast_path
     t activation_stale_origin_blocks_expose
+    t activation_modelbank_own_row
     t activation_staging_then_production_order
 
     t update_full_flow_default_private
@@ -8714,6 +9177,7 @@ main() {
     t update_gate_stops_at_first_failure
     t update_no_lifecycle_verbs
     t update_untouched_disabled_profiles
+    t update_modelbank_rows_after_the_gates
     t update_activating_profile_aborts
 
     t prewarm_failure_installs_nothing

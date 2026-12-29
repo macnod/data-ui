@@ -1,0 +1,2688 @@
+#!/usr/bin/python3
+#
+# ed-import -- Ed's project importer: brings each row of Ed's Master
+# Project Register (a Google Sheet in Donnie's Drive, family/ted,
+# written by Ed's AI, WO) into Data UI Business as a journal note on
+# the item "Ed's Video", hourly, by systemd user timer
+# (ops/ed-import.timer -> ops/ed-import.service). A new register row
+# adds one note, a changed row adds one update note, and nothing
+# already written is ever edited. Ed has no computer and cannot reach
+# Business himself: Drive is his write path, and this runs the rest.
+#
+# Verbs
+#   run       one import cycle (the timer's body; safe by hand)
+#   dry-run   the same reads and none of the writes: prints every
+#             note it would file as the payload it would send
+#   selftest  the script's own tests -- no Drive, Business or openpyxl
+#   help      the usage
+#
+# Exit status: 0 only when every row was filed, unchanged or adopted
+# (a run with nothing to file says "nothing to do" and calls Business
+# not at all); 1 when any row is parked, when the register could not
+# be read, on an unclear answer left unresolved, on an unequal
+# read-back, on a read that returned no success envelope, and on a
+# refused account; 2 on a usage error. A parked row fails the run on
+# purpose: the unit then shows in `systemctl --user --failed` until
+# someone reads the log, where every run names the row again. A dry
+# run exits 1 when any row would park.
+#
+# Where things live (user state, never in the repository)
+#   ledger   ${XDG_STATE_HOME:-$HOME/.local/state}/ed-import/ledger.json
+#            -- one entry per record ID: the tab and the thirteen
+#            fields as last imported, their hash, the first note's
+#            id, title and date, the latest note's id, title and
+#            sequence, and the time of import. Written atomically
+#            after every landed note, so a run killed midway resumes
+#            with the rest an hour later.
+#   scratch  tempfile.mkdtemp(prefix="ed-import-") under the system
+#            temporary directory; holds the exported register and the
+#            payload of the note being inserted. Removed on every exit.
+#   lock     ${XDG_RUNTIME_DIR:-/tmp}/ed-import.lock -- `run` only,
+#            non-blocking: held by another run, this one says so and
+#            exits 0.
+#
+# Environment
+#   BACKLOG_CREDS         /data/data-ui/ai-creds when unset
+#   AI_IDENTITY_REGISTRY  $HOME/r/elisp/ai/agents/identity.json when
+#                         unset
+#   Both are the backlog wrapper's own defaults, so `ed-import dry-run`
+#   and `ed-import run` by hand work as they do through a launcher.
+#   The unit sets both explicitly. BACKLOG_BASE is set to
+#   https://business.demo.data-ui.com on every call and never taken
+#   from the environment: the importer files notes on Business and
+#   nowhere else. The environment is passed through to rclone, so
+#   RCLONE_CONFIG can name a throwaway configuration.
+#
+# What it never does: edit a note, retry blind, import the Start Here
+# tab or any tab beyond the seven, or write to Drive.
+#
+# The register
+#   One sheet whose name begins "Data UI — Master Project Register"
+#   (compared in Unicode NFC) and ends .xlsx, in gdrive:family/ted,
+#   listed with `rclone lsf` and exported with `rclone copyto`; the
+#   Insync mirror is not read (it holds placeholders for Sheets).
+#   Exactly one such file is required. The seven record tabs --
+#   Requirements, Decisions, Questions, Action Items, Creative, Media
+#   Assets, Revision History -- carry the ID prefixes REQ, DEC, QST,
+#   ACT, CRE, MED and CHG, and every one has the same thirteen
+#   columns. The header row of a tab is the first row holding both an
+#   ID and a Subject header (trimmed, case-insensitive) and the
+#   columns are mapped by name, so a reordered column still reads. A
+#   tab missing, a header missing or a register with no rows fails
+#   the read and nothing is inserted; any other tab is neither an
+#   error nor imported. The workbook is opened by openpyxl, imported
+#   in the one function that opens it (load_tabs); nothing else needs
+#   it, so every other step runs and is tested without it.
+#
+# A row to a note
+#   item         Ed's Video
+#   title        <ID> — <Subject>; an update is <ID> — <Subject>
+#                (updated), then (updated 2), (updated 3), ...
+#   kind         Decision for DEC rows, Note for every other prefix
+#   author       the Contributor, as an Author display name: the
+#                aliases Donnie Cameron -> Donnie and Tracy Hamer ->
+#                Tracy (case-insensitive), then an exact Author name
+#                or the only one differing by case
+#   date         the Logged date converted from Pacific to UTC, as
+#                YYYY-MM-DDTHH:MM:SS (a machine account is on UTC). A
+#                date is noon Pacific; a date and time is that
+#                instant; a wall clock in a spring-forward gap parks;
+#                of a fall-back pair the later instant is taken. An
+#                update note is dated the same way, with the Logged
+#                date as the register holds it then.
+#   summary      one line, every field present and "—" when empty:
+#                Type: <the tab in the singular> | Status: <Status> |
+#                Actions: <the Owner, as an Author name or as written>
+#                | Approved by: <Approved by> | Target: <Target date>
+#                | Related: <Related IDs> | Revision: <Revision>
+#   description  the Description / decision, then Source: and Source
+#                URL:, then Contributor: as written in the register.
+#                An update lists each changed field with Before and
+#                After values, in register column order.
+#   roles        business-team and business-support (the Business
+#                notes type's two type-roles), sent as the client's
+#                separate roles= parameter.
+#
+# Parking
+#   A row that cannot be imported is parked and named in the log; a
+#   park fails the run (exit 1) and nothing is written for that row:
+#   a missing ID or Subject, an ID not beginning with its tab's
+#   prefix, an ID met twice in one read, a Logged date that is empty
+#   or will not parse, a Contributor with no Author row, a first note
+#   that no longer exists (so an update never cites a note nobody can
+#   open), and a title held by a different note. Formats are never
+#   guessed: a register that spells a date another way parks every
+#   row, the dry run shows it, and nothing lands.
+#
+# Landing a note (nothing is edited, and nothing is retried blind)
+#   1. Look first. A first note: the notes of Ed's Video whose title
+#      begins "<ID> — " are read back in full, and one that equals
+#      the payload is recorded as adopted with no insert (a ledger
+#      that lost the entry); one that differs, or several, park. An
+#      update: the ledger's first-note id is read back; an empty
+#      answer parks the row (first note missing).
+#   2. Insert, the payload from a file (a long description meets the
+#      kernel's per-argument limit on a command line).
+#   3. Classify the answer by its envelope: a success whose result
+#      holds an id is landed, written (inserted true) or already
+#      standing (inserted false); a fail with 401 or 403 stops the run
+#      (the account cannot act); a fail with any other status below
+#      500 parks the row with the server's message; anything else --
+#      no envelope, a result of another shape, a 500 -- is unclear.
+#   4. Read a landed note back by id and compare title, item, kind,
+#      author, date, summary, description and the two roles. Equal:
+#      the ledger is written. Unequal: nothing is written to the
+#      ledger and the run stops -- one unequal note is a systematic
+#      fault.
+#   5. On an unclear answer, look for the note by its exact title
+#      before doing anything else. One that passes the comparison: it
+#      landed in an earlier attempt, and is recorded with no second
+#      insert. None: nothing landed; the run stops and the next one
+#      starts again at rule 1. One that differs, or several: park.
+#   Business notes declare no identity field, so the server refuses
+#   no repeated title: the look before each insert, and nothing else,
+#   keeps one record to one note. Every read of these rules that
+#   returns no success envelope ends the run.
+#
+# The log is stdout: a first line naming the register read
+# (`register: <sheet name> (<n> rows)`), then `tab not imported: <name>
+# (<k> rows)` for each tab beyond the seven, then one line per event,
+# each naming its record -- inserted, updated, adopted, and `parked
+# <tab> row <n> (<ID>): <reason>` -- and last `run complete: A
+# inserted, B updated, C unchanged, D parked`. A dry run prints each
+# note as INSERT, UPDATE or ADOPT with the data object it would send
+# and the roles, then its PARKED lines, then `dry run complete: A to
+# insert, B to update, C unchanged, D parked`; it writes nothing.
+# Only a refused Google token pings Operations (through the household's
+# mattermost helper; a dry run never pings); Drive unreachable or
+# Business down shows as a failed unit in the journal.
+
+import argparse
+from collections import Counter, namedtuple
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import io
+import json
+import numbers
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import unittest
+from zoneinfo import ZoneInfo
+
+ITEM_TITLE = "Ed's Video"
+AGENT = "ed-import"
+BACKLOG_BASE = "https://business.demo.data-ui.com"
+ROLES = ("business-team", "business-support")
+REMOTE_DIR = "gdrive:family/ted"
+REGISTER_STEM = unicodedata.normalize(
+    "NFC",
+    "Data UI — Master Project Register",
+)
+TABS = {                                    # tab name: (ID prefix, singular)
+    "Requirements": ("REQ", "Requirement"),
+    "Decisions": ("DEC", "Decision"),
+    "Questions": ("QST", "Question"),
+    "Action Items": ("ACT", "Action"),
+    "Creative": ("CRE", "Creative"),
+    "Media Assets": ("MED", "Media"),
+    "Revision History": ("CHG", "Change"),
+}
+HEADERS = (
+    "ID", "Logged date", "Subject", "Description / decision", "Status",
+    "Contributor", "Owner", "Approved by", "Target date",
+    "Original source / locator", "Source URL", "Related IDs", "Revision",
+)
+DESCRIPTION = "Description / decision"
+KINDS = {"DEC": "Decision"}                 # every other prefix files a Note
+ALIASES = {"Donnie Cameron": "Donnie", "Tracy Hamer": "Tracy"}
+PACIFIC = ZoneInfo("America/Los_Angeles")
+UTC = datetime.timezone.utc
+EMPTY = "—"
+COMPARED = ("title", "item", "kind", "author", "date", "summary",
+            "description")
+TIMEOUT = 120                               # seconds, per external program
+HOME = Path.home()
+CLIENT = HOME / "r/data-ui-skills/data-ui-api.py"
+RCLONE = shutil.which("rclone") or "rclone"
+MATTERMOST = HOME / "r/elisp/ai/agents/mattermost"
+MATTERMOST_ENV = HOME / ".config/mattermost-operations.env"
+LEDGER = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") \
+    / "ed-import" / "ledger.json"
+LOCK = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "ed-import.lock"
+SCRATCH_PARENT = None                       # the system temporary directory
+
+
+class Park(Exception):
+    """A row that cannot be imported; `reason` says why."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class ReadFailure(Exception):
+    """The register could not be read. `kind` is "token" when Google
+    refused the rclone token, "other" for anything else; `stderr`
+    holds the lines of rclone's error output that said so."""
+
+    def __init__(self, message, kind="other", stderr=""):
+        super().__init__(message)
+        self.kind = kind
+        self.stderr = stderr
+
+
+class Failure(Exception):
+    """Anything else that ends the run with exit 1."""
+
+
+class Stop(Exception):
+    """A read or an answer that ended the run; `reason` says why."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+Landed = namedtuple("Landed", "id how")     # how: inserted or adopted
+Parked = namedtuple("Parked", "reason")
+Row = namedtuple("Row", "id tab fields logged number")
+UNCLEAR = object()                          # the client printed no envelope
+
+
+# ---------------------------------------------------------------------------
+# The pure row-to-note layer: nothing here touches a file, the network
+# or openpyxl.
+# ---------------------------------------------------------------------------
+
+DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+STAMP_RE = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?",
+)
+
+
+def cell_text(value, keep=False):
+    """One cell as text: None is empty, text is trimmed and its internal
+    whitespace collapsed to one space, an integral number is its digits,
+    a date or datetime is ISO. `keep` preserves a description's
+    paragraphs, with line endings normalised to \\n."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime.datetime):
+        return value.isoformat()
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real) and float(value).is_integer():
+        return str(int(value))
+    if isinstance(value, numbers.Number):
+        return str(value)
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip() if keep else " ".join(text.split())
+
+
+def pacific_instant(wall, label):
+    """A naive Pacific wall clock as an aware UTC datetime. Of a
+    fall-back pair the later instant is taken (fold=1); a wall clock
+    in a spring-forward gap does not survive the round trip and parks."""
+    try:
+        early = wall.replace(tzinfo=PACIFIC)
+        late = wall.replace(tzinfo=PACIFIC, fold=1)
+        instant = max(early.astimezone(UTC), late.astimezone(UTC))
+        back = instant.astimezone(PACIFIC).replace(tzinfo=None)
+    except OverflowError:                   # the day the zone rolls over
+        raise Park(f"Logged date names no real Pacific time: {label}")
+    if back != wall:
+        raise Park(f"Logged date names no real Pacific time: {label}")
+    return instant
+
+
+def logged_instant(cell):
+    """The Logged date as an aware UTC datetime, or Park (D6)."""
+    if cell is None or (isinstance(cell, str) and not cell.strip()):
+        raise Park("missing Logged date")
+    if isinstance(cell, datetime.datetime) and cell.tzinfo is not None:
+        return cell.astimezone(UTC)
+    if isinstance(cell, datetime.datetime) and cell.time() != datetime.time():
+        return pacific_instant(cell.replace(tzinfo=None), cell.isoformat())
+    if isinstance(cell, (datetime.datetime, datetime.date)):
+        day = cell.date() if isinstance(cell, datetime.datetime) else cell
+        return pacific_instant(
+            datetime.datetime.combine(day, datetime.time(12)),
+            cell.isoformat(),
+        )
+    text = cell_text(cell)
+    match = DATE_RE.fullmatch(text)          # a date: noon Pacific
+    if match:
+        parts = match.groups() + ("12",)
+    else:
+        match = STAMP_RE.fullmatch(text)     # a date and time: that instant
+        if not match:
+            raise Park(f"Logged date does not parse: {text}")
+        parts = match.groups(default="0")
+    try:
+        wall = datetime.datetime(*(int(part) for part in parts))
+    except ValueError:                  # a day that names no calendar date
+        raise Park(f"Logged date does not parse: {text}")
+    return pacific_instant(wall, text)
+
+
+def wire_date(instant):
+    """The wire shape, YYYY-MM-DDTHH:MM:SS in UTC (docs/rest.md)."""
+    return instant.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def now_wire():
+    return wire_date(datetime.datetime.now(UTC))
+
+
+def target_date(cell):
+    """The Target date: the date part of a date cell, text as written."""
+    if isinstance(cell, datetime.datetime):
+        return cell.date().isoformat()
+    if isinstance(cell, datetime.date):
+        return cell.isoformat()
+    return cell_text(cell)
+
+
+def author_name(raw, authors):
+    """An Author display name for a register cell (D5): the alias, then
+    an exact match, or the only one differing by case. Anything else
+    parks: the row's Contributor has no Author row."""
+    name = raw.strip()
+    folded = name.casefold()
+    for alias, display in ALIASES.items():
+        if alias.casefold() == folded:
+            name = display
+            break
+    if name in authors:
+        return name
+    matches = [author for author in authors
+               if author.casefold() == name.casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    raise Park(f'no Author row for contributor "{name}"')
+
+
+def kind_of(row):
+    return KINDS.get(TABS[row.tab][0], "Note")
+
+
+def note_title(record_id, subject, sequence):
+    """0: <ID> — <Subject>; 1: <ID> — <Subject> (updated);
+    n: <ID> — <Subject> (updated n)."""
+    if sequence == 0:
+        return f"{record_id} — {subject}"
+    if sequence == 1:
+        return f"{record_id} — {subject} (updated)"
+    return f"{record_id} — {subject} (updated {sequence})"
+
+
+def summary_line(row, authors):
+    """D7: one line, every field present, "—" when empty. The Owner is
+    mapped like the Contributor but never parks the row."""
+    fields = row.fields
+    try:
+        owner = author_name(fields["Owner"], authors)
+    except Park:
+        owner = fields["Owner"]
+    values = (TABS[row.tab][1], fields["Status"], owner, fields["Approved by"],
+              fields["Target date"], fields["Related IDs"], fields["Revision"])
+    labels = ("Type", "Status", "Actions", "Approved by", "Target", "Related",
+              "Revision")
+    return " | ".join(f"{label}: {value or EMPTY}"
+                      for label, value in zip(labels, values))
+
+
+def row_hash(row):
+    """The tab and the thirteen normalised fields: a re-saved but
+    unaltered sheet changes nothing."""
+    text = json.dumps([row.tab] + [row.fields[h] for h in HEADERS],
+                      ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def first_payload(row, authors):
+    """The data= object of a row's first note (D7). Park for an
+    unresolved Contributor."""
+    fields = row.fields
+    parts = ([fields[DESCRIPTION]] if fields[DESCRIPTION] else []) + [
+        f"Source: {fields['Original source / locator'] or EMPTY}\n"
+        f"Source URL: {fields['Source URL'] or EMPTY}",
+        f"Contributor: {fields['Contributor']}",
+    ]
+    return {
+        "title": note_title(row.id, fields["Subject"], 0),
+        "item": ITEM_TITLE,
+        "kind": kind_of(row),
+        "author": author_name(fields["Contributor"], authors),
+        "date": wire_date(row.logged),
+        "summary": summary_line(row, authors),
+        "description": "\n\n".join(parts),
+    }
+
+
+def changed_fields(entry, row):
+    """Each field whose text differs, named by the register's header
+    (Tab when the row moved tabs), in register column order, as
+    (label, old, new)."""
+    changes = []
+    if entry.get("tab") != row.tab:
+        changes.append(("Tab", entry.get("tab"), row.tab))
+    for header in HEADERS:
+        old, new = entry["fields"].get(header, ""), row.fields[header]
+        if old != new:
+            changes.append((header, old, new))
+    return changes
+
+
+def update_payload(row, entry, authors):
+    """The data= object of a row's update note (D8), dated like its
+    first note: the row's Logged date, never the run's clock."""
+    fields = row.fields
+    first = entry["first"]
+    lines = [f'Changes to {row.id} since the note "{first["title"]}" '
+             f'({first["date"]}):']
+    for label, old, new in changed_fields(entry, row):
+        lines += ["", f"- {label}", f"  - Before: {old or EMPTY}",
+                  f"  - After: {new or EMPTY}"]
+    lines += ["", f"Source: {fields['Original source / locator'] or EMPTY}",
+              f"Source URL: {fields['Source URL'] or EMPTY}", "",
+              f"Contributor: {fields['Contributor']}"]
+    return {
+        "title": note_title(row.id, fields["Subject"],
+                            entry["latest"]["sequence"] + 1),
+        "item": ITEM_TITLE,
+        "kind": kind_of(row),
+        "author": author_name(fields["Contributor"], authors),
+        "date": wire_date(row.logged),
+        "summary": summary_line(row, authors),
+        "description": "\n".join(lines),
+    }
+
+
+def ledger_entry(row, payload, note_id, previous):
+    """The ledger entry after PAYLOAD landed as NOTE_ID: a first note
+    when PREVIOUS is None, else the update of it."""
+    sequence = 0 if previous is None else previous["latest"]["sequence"] + 1
+    return {
+        "tab": row.tab,
+        "fields": dict(row.fields),
+        "hash": row_hash(row),
+        "first": previous["first"] if previous is not None else {
+            "id": note_id, "title": payload["title"], "date": payload["date"]},
+        "latest": {"id": note_id, "title": payload["title"],
+                   "sequence": sequence},
+        "imported": now_wire(),
+    }
+
+
+def header_index(tab, sheet):
+    """The tab's header row: the first row holding both an ID and a
+    Subject header (trimmed, case-insensitive), with its thirteen
+    columns mapped by name. Returns ({header: column}, row index)."""
+    for number, cells in enumerate(sheet):
+        texts = [cell_text(cell).casefold() for cell in cells]
+        if "id" in texts and "subject" in texts:
+            found = {text: column for column, text in enumerate(texts)}
+            for header in HEADERS:
+                if header.casefold() not in found:
+                    raise ReadFailure(
+                        f'tab "{tab}": header "{header}" is missing')
+            return ({header: found[header.casefold()] for header in HEADERS},
+                    number)
+    raise ReadFailure(f'tab "{tab}": no header row (no row holds both '
+                      'an ID and a Subject header)')
+
+
+def cell_of(cells, column):
+    """The cell at COLUMN, or None when the row is shorter: a row of
+    openpyxl's read-only mode ends at its last populated cell."""
+    return cells[column] if column < len(cells) else None
+
+
+def parse_register(tabs):
+    """D4 and D6. `tabs` is {tab name: [rows of cells]}. Returns the
+    rows, the rows that park (each as tab, row number, ID and reason)
+    and the tabs not imported (each as name and row count), or raises
+    ReadFailure: a tab missing, a header missing, no rows at all."""
+    rows, parked, skipped = [], [], []
+    for tab, (prefix, _) in TABS.items():
+        if tab not in tabs:
+            raise ReadFailure(f'tab "{tab}" is missing from the register')
+        index, header_row = header_index(tab, tabs[tab])
+        first_data_row = header_row + 1
+        for number, cells in enumerate(tabs[tab][first_data_row:],
+                                       start=first_data_row + 1):
+            if all(cell_text(cell) == "" for cell in cells):
+                continue                   # a row with every cell empty
+            raw = {header: cell_of(cells, index[header]) for header in HEADERS}
+            fields = {header: cell_text(raw[header], header == DESCRIPTION)
+                      for header in HEADERS}
+            record_id = fields["ID"]
+            reason = None
+            if not record_id:
+                reason = "missing ID"
+            elif not fields["Subject"]:
+                reason = "missing Subject"
+            elif not record_id.startswith(prefix):
+                reason = "ID prefix does not match its tab"
+            else:
+                try:
+                    instant = logged_instant(raw["Logged date"])
+                except Park as park:
+                    reason = park.reason
+            if reason is not None:
+                parked.append((tab, number, record_id or EMPTY, reason))
+                continue
+            fields["Target date"] = target_date(raw["Target date"])
+            rows.append(Row(record_id, tab, fields, instant, number))
+    for tab, sheet in tabs.items():
+        if tab not in TABS:
+            count = sum(
+                (1 for cells in sheet if any(cell_text(c) for c in cells)),
+            )
+            skipped.append((tab, count))
+    counts = Counter(row.id for row in rows)
+    repeated = {record_id for record_id, n in counts.items() if n > 1}
+    if repeated:                          # the ledger is keyed by the ID alone
+        kept = []
+        for row in rows:
+            if row.id in repeated:
+                parked.append((row.tab, row.number, row.id,
+                               "ID appears twice in the register"))
+            else:
+                kept.append(row)
+        rows = kept
+    if not rows and not parked:
+        raise ReadFailure("the register holds no rows")
+    return rows, parked, skipped
+
+
+def plan_run(rows, ledger):
+    """The rows sorted into firsts (IDs the ledger does not hold),
+    updates (a changed hash) and unchanged, each in register order."""
+    firsts, updates, unchanged = [], [], []
+    for row in rows:
+        entry = ledger.get(row.id)
+        if entry is None:
+            firsts.append(row)
+        elif entry.get("hash") != row_hash(row):
+            updates.append(row)
+        else:
+            unchanged.append(row)
+    return firsts, updates, unchanged
+
+
+# ---------------------------------------------------------------------------
+# The ledger: user state, written atomically after every landed note.
+# ---------------------------------------------------------------------------
+
+class Ledger:
+
+    def __init__(self, path, entries):
+        self.path = Path(path)
+        self.entries = entries
+
+    @classmethod
+    def load(cls, path):
+        """D9: an absent file is an empty ledger; one that cannot be
+        read, or that holds a malformed entry, fails the run rather
+        than passing as empty."""
+        path = Path(path)
+        if not path.exists():
+            return cls(path, {})
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Failure(f"the ledger {path} cannot be read: {exc}")
+        if not isinstance(entries, dict):
+            raise Failure(f"the ledger {path} is not a JSON object")
+        for record_id, entry in entries.items():
+            first = entry.get("first") if isinstance(entry, dict) else None
+            latest = entry.get("latest") if isinstance(entry, dict) else None
+            if not (isinstance(entry, dict)
+                    and isinstance(entry.get("hash"), str)
+                    and isinstance(entry.get("fields"), dict)
+                    and isinstance(first, dict)
+                    and isinstance(first.get("id"), str)
+                    and isinstance(first.get("title"), str)
+                    and isinstance(first.get("date"), str)
+                    and isinstance(latest, dict)
+                    and isinstance(latest.get("sequence"), int)):
+                raise Failure(f"the ledger {path} holds a malformed entry "
+                              f'for "{record_id}"')
+        return cls(path, entries)
+
+    def get(self, record_id):
+        return self.entries.get(record_id)
+
+    def record(self, record_id, entry):
+        self.entries[record_id] = entry
+
+    def save(self):
+        """Atomic: a temporary file in the same directory, then os.replace."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle, temporary = tempfile.mkstemp(dir=self.path.parent,
+                                             prefix=".ledger-", suffix=".json")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump(self.entries, stream, ensure_ascii=False, indent=1,
+                          sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+
+
+# ---------------------------------------------------------------------------
+# The readers: one seam for every external program.
+# ---------------------------------------------------------------------------
+
+def run_program(argv, env=None, timeout=TIMEOUT):
+    """D15: one external program as (exit code, stdout, stderr). A
+    program that cannot start is 127 and one that times out is 124,
+    each with nothing on stdout."""
+    try:
+        done = subprocess.run(
+            argv,
+            env=env,
+            timeout=timeout,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{argv[0]}: no answer in {timeout} seconds"
+    except OSError as exc:
+        return 127, "", f"{argv[0]}: {exc}"
+    return done.returncode, done.stdout, done.stderr
+
+
+def read_failure(stderr, what):
+    """rclone failed while WHAT: a refused token is its own kind."""
+    lines = [line.strip() for line in stderr.splitlines()
+             if "couldn't fetch token" in line or "invalid_grant" in line]
+    if lines:
+        return ReadFailure(f"Google refused the rclone token while {what}. "
+                           "Nothing was imported.",
+                           kind="token", stderr="\n".join(lines))
+    last = stderr.strip().splitlines()
+    return ReadFailure(f"rclone failed while {what}: "
+                       f"{last[-1].strip() if last else 'no error output'}")
+
+
+def fetch_register(scratch):
+    """D3: list the folder, choose in Python the one sheet whose NFC name
+    begins REGISTER_STEM and ends .xlsx, export it into the scratch
+    directory as register.xlsx, and return its name."""
+    code, out, err = run_program([RCLONE, "lsf", REMOTE_DIR, "--files-only"])
+    if code != 0:
+        raise read_failure(err, f"listing {REMOTE_DIR}")
+    names = [unicodedata.normalize("NFC", line) for line in out.splitlines()
+             if line.strip()]
+    matches = [name for name in names
+               if name.startswith(REGISTER_STEM) and name.endswith(".xlsx")]
+    if len(matches) != 1:
+        raise ReadFailure(
+            f'{len(matches)} files in {REMOTE_DIR} are named '
+            f'"{REGISTER_STEM}….xlsx" (found: {matches or "none"})')
+    name = matches[0]
+    code, out, err = run_program(
+        [RCLONE, "copyto", f"{REMOTE_DIR}/{name}",
+         str(Path(scratch) / "register.xlsx")])
+    if code != 0:
+        raise read_failure(err, f"exporting {name}")
+    return name
+
+
+def load_tabs(path):
+    """The one openpyxl call: each sheet as a list of rows of cell values."""
+    import openpyxl  # outside the standard library, here alone
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        tabs = {}
+        for sheet in workbook.worksheets:
+            # A read-only sheet trusts its dimension tag; a writer that gets
+            # it wrong would cut rows off, so the tag is ignored and the
+            # rows are read to the end of the sheet.
+            sheet.reset_dimensions()
+            tabs[sheet.title] = [list(row)
+                                 for row in sheet.iter_rows(values_only=True)]
+        return tabs
+    finally:
+        workbook.close()
+
+
+def read_register(scratch):
+    """Fetch, open and parse: the register's name, its rows, the rows
+    that park and the tabs not imported. ReadFailure ends the run."""
+    name = fetch_register(scratch)
+    rows, parked, skipped = parse_register(
+        load_tabs(Path(scratch) / "register.xlsx"))
+    return name, rows, parked, skipped
+
+
+# ---------------------------------------------------------------------------
+# The Business client and the landing rules.
+# ---------------------------------------------------------------------------
+
+def client_env():
+    """D14: the environment of every client call."""
+    env = dict(os.environ)
+    env["BACKLOG_BASE"] = BACKLOG_BASE
+    env.setdefault("BACKLOG_CREDS", "/data/data-ui/ai-creds")
+    env.setdefault("AI_IDENTITY_REGISTRY",
+                   str(HOME / "r/elisp/ai/agents/identity.json"))
+    return env
+
+
+def parse_envelope(text):
+    """The JSON object the client printed, or UNCLEAR."""
+    try:
+        envelope = json.loads(text)
+    except ValueError:
+        return UNCLEAR
+    return envelope if isinstance(envelope, dict) else UNCLEAR
+
+
+def answer_text(envelope):
+    if envelope is UNCLEAR or not isinstance(envelope, dict):
+        return "the client printed no envelope"
+    return (f"status-code {envelope.get('status-code')}: "
+            f"{envelope.get('error')}")
+
+
+def ok(envelope, what):
+    """A success envelope, or Stop: a read that returned anything else
+    ends the run (D10 rule 1)."""
+    if isinstance(envelope, dict) and envelope.get("status") == "success":
+        return envelope
+    raise Stop(f"{what}: {answer_text(envelope)}")
+
+
+class Client:
+    """Every call is `sys.executable -B <CLIENT> --name ed-import <verb>
+    ...`: the interpreter the importer itself runs under, so the
+    client resolves ed-import from the registry D14 names."""
+
+    def __init__(self, scratch):
+        self.scratch = Path(scratch)
+
+    def call(self, verb, *parameters):
+        argv = [sys.executable, "-B", str(CLIENT), "--name", AGENT, verb,
+                *parameters]
+        code, out, err = run_program(argv, env=client_env())
+        return parse_envelope(out)
+
+    def authors(self):
+        """The Author palette, as display names (D5)."""
+        result = ok(self.call("list", "type=authors", "limit=200"),
+                    "reading the Author palette").get("result")
+        records = result.get("records") if isinstance(result, dict) else None
+        if not isinstance(records, list) or not all(
+                isinstance(record, dict)
+                and isinstance(record.get("name"), str)
+                for record in records):
+            raise Stop("reading the Author palette: "
+                       "the answer holds no records")
+        return [record["name"] for record in records]
+
+    def insert(self, payload):
+        """The insert's envelope, or UNCLEAR. The payload goes in a file:
+        a long description on a command line meets the kernel's
+        per-argument limit."""
+        path = self.scratch / "payload.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+        return self.call("insert", "type=notes", f"data=@{path}",
+                         "roles=" + json.dumps(list(ROLES)))
+
+    def get_note(self, note_id):
+        """The note with NOTE_ID in full, or None when nothing stands
+        under that id (the server answers an empty result)."""
+        result = ok(self.call("item", "type=notes", f"id={note_id}"),
+                    f"reading the note {note_id}").get("result")
+        if result in ([], None):
+            return None
+        record = result.get("record") if isinstance(result, dict) else None
+        if not isinstance(record, dict):
+            raise Stop(f"reading the note {note_id}: "
+                       "the answer holds no record")
+        return record
+
+    def _find(self, parameters, what):
+        # form=update-form: the full record, with description and roles,
+        # which the comparison needs; the default list-form has neither.
+        result = ok(self.call("list", "type=notes", "form=update-form",
+                              "limit=200", *parameters), what).get("result")
+        records = result.get("records") if isinstance(result, dict) else None
+        if not isinstance(records, list) or not all(
+                isinstance(record, dict) for record in records):
+            raise Stop(f"{what}: the answer holds no records")
+        return records
+
+    def find_by_title(self, title):
+        """Every note titled exactly TITLE, in full (D10 rule 5)."""
+        filters = json.dumps([["notes", "title", "in", [title]]],
+                             ensure_ascii=False)
+        return self._find(("filters=" + filters,),
+                          f'looking for the note titled "{title}"')
+
+    def find_by_id_prefix(self, record_id):
+        """The notes a search for "<ID> — " answers, in full (D11)."""
+        return self._find((f"search={record_id} — ",),
+                          f'looking for notes titled "{record_id} — …"')
+
+
+def verify_note(record, payload):
+    """D10 rule 4's comparison: None when RECORD is the note PAYLOAD
+    describes, else the first difference as (field, read back, sent)."""
+    if not isinstance(record, dict):
+        return "record", type(record).__name__, "a record"
+    for field in COMPARED:
+        if record.get(field) != payload.get(field):
+            return field, record.get(field), payload.get(field)
+    roles = record.get("roles")
+    if not isinstance(roles, list) or not set(ROLES) <= set(roles):
+        return "roles", roles, list(ROLES)
+    return None
+
+
+def classify(envelope):
+    """D10 rule 3, by status and status-code and never by the order of
+    the bullets: ("landed", id, how), ("parked", reason, None),
+    ("stopped", reason, None) or ("unclear", None, None). A 500 is
+    never parked: a hook that fails after the write leaves the row
+    landed and the answer lost, and only the look can tell."""
+    if isinstance(envelope, dict):
+        status = envelope.get("status")
+        if status == "success":
+            result = envelope.get("result")
+            if (isinstance(result, dict) and isinstance(result.get("id"), str)
+                    and result["id"]
+                    and isinstance(result.get("inserted"), bool)):
+                return "landed", result["id"], \
+                    "inserted" if result["inserted"] else "adopted"
+        elif status == "fail":
+            code = envelope.get("status-code")
+            if isinstance(code, str) and code.isdigit():
+                code = int(code)
+            if isinstance(code, int) and not isinstance(code, bool):
+                error = envelope.get("error")
+                if code in (401, 403):
+                    return "stopped", (f"Business refused the {AGENT} account "
+                                       f"(HTTP {code}): {error}"), None
+                if code < 500:
+                    return "parked", (f"Business refused the note "
+                                      f"(HTTP {code}): {error}"), None
+    return "unclear", None, None
+
+
+def look_first(client, payload, record_id):
+    """D11: None when the ID is genuinely new, the one standing note
+    that equals the payload (to be adopted), or Parked. Costs one read
+    per new ID, which after the first run is rare."""
+    prefix = f"{record_id} — "
+    candidates = [record for record in client.find_by_id_prefix(record_id)
+                  if record.get("item") == ITEM_TITLE
+                  and str(record.get("title") or "").startswith(prefix)]
+    if not candidates:
+        return None
+    if len(candidates) == 1 and verify_note(candidates[0], payload) is None:
+        return candidates[0]
+    return Parked(f'ledger has no entry, but {len(candidates)} note(s) titled '
+                  f'"{prefix}…" stand and differ from this row')
+
+
+def land_note(client, ledger, payload, record_id, first):
+    """D10 rules 1 to 5: Landed(id, how), Parked(reason) or Stop(reason).
+    The caller writes the ledger only on Landed, and ends the run on
+    Stop."""
+    try:
+        if first:
+            found = look_first(client, payload, record_id)
+            if isinstance(found, Parked):
+                return found
+            if found is not None:
+                return Landed(found["id"], "adopted")
+        elif client.get_note(ledger.get(record_id)["first"]["id"]) is None:
+            return Parked("first note missing")        # rule 1, an update
+    except Stop as stop:
+        return stop
+    outcome, value, how = classify(client.insert(payload))    # rules 2 and 3
+    if outcome == "parked":
+        return Parked(value)
+    if outcome == "stopped":
+        return Stop(value)
+    if outcome == "landed":                                 # rule 4: read back
+        try:
+            record = client.get_note(value)
+        except Stop as stop:
+            return stop
+        difference = (verify_note(record, payload) if record is not None
+                      else ("record", "[]", "the note"))
+        if difference is not None:
+            field, read_back, sent = difference
+            return Stop(f"read back unequal on {payload['title']} ({value}): "
+                        f"{field}: sent {sent!r}, read back {read_back!r}")
+        return Landed(value, how)
+    try:                                                    # rule 5: the look
+        candidates = [record
+                      for record in client.find_by_title(payload["title"])
+                      if record.get("item") == ITEM_TITLE]
+    except Stop as stop:
+        return stop
+    equal = [record for record in candidates
+             if verify_note(record, payload) is None]
+    if len(equal) == 1:                 # landed in an earlier attempt or run
+        return Landed(equal[0]["id"], "adopted")
+    if not candidates:             # nothing landed: the next run starts anew
+        return Stop(f'an unclear answer to the insert of "{payload["title"]}" '
+                    "and no such note stands: nothing landed")
+    return Parked("title held by a different note")
+
+
+# ---------------------------------------------------------------------------
+# The verbs.
+# ---------------------------------------------------------------------------
+
+def token_message(stderr):
+    """The ping's text when Google refused the token: what happened,
+    that nothing was imported, the fix, and the lines that said so."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    text = ("ed-import: Google refused the rclone token, so Ed's Master "
+            "Project Register could not be read and nothing was imported. "
+            "The fix, run as macnod: `rclone config reconnect gdrive:`")
+    return text + ("\n" + "\n".join(lines) if lines else "")
+
+
+def ping_operations(text):
+    """Post TEXT to Operations through the household's one sender. A
+    failure is one stderr line and nothing more."""
+    code, out, err = run_program(
+        [str(MATTERMOST), "--env", str(MATTERMOST_ENV), text], timeout=30)
+    if code != 0:
+        lines = err.strip().splitlines()
+        print(
+            f"ed-import: Operations not pinged: "
+                  f"{lines[-1].strip() if lines else f'exit {code}'}",
+            file=sys.stderr,
+        )
+
+
+def take_lock(path):
+    """A non-blocking flock on PATH: the descriptor, or None when
+    another run holds it."""
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def park_line(park, dry):
+    tab, number, record_id, reason = park
+    return (f"{'PARKED' if dry else 'parked'} {tab} row {number} "
+            f"({record_id}): {reason}")
+
+
+def counts_line(label, counts, dry):
+    if dry:
+        return (f"{label} complete: {counts['inserted']} to insert, "
+                f"{counts['updated']} to update, "
+                f"{counts['unchanged']} unchanged, {counts['parked']} parked")
+    return (f"{label} complete: {counts['inserted']} inserted, "
+            f"{counts['updated']} updated, {counts['unchanged']} unchanged, "
+            f"{counts['parked']} parked")
+
+
+def file_notes(scratch, dry):
+    """The body of `run` and of `dry-run`: the same reads, and only
+    `run`'s writes. Returns the exit status (D12)."""
+    label = "dry run" if dry else "run"
+    try:
+        name, rows, parked, skipped = read_register(scratch)
+    except ReadFailure as exc:
+        print(f"{label}: the register could not be read: {exc}")
+        if exc.kind == "token":
+            if dry:
+                print("dry run: Operations is not pinged from a dry run; "
+                      "`run` pings")
+            else:
+                ping_operations(token_message(exc.stderr))
+        return 1
+    print(f"register: {name} ({len(rows)} rows)")
+    for tab, count in skipped:
+        print(f"tab not imported: {tab} ({count} rows)")
+    if not dry:
+        for park in parked:
+            print(park_line(park, dry))
+    try:
+        ledger = Ledger.load(LEDGER)
+    except Failure as exc:
+        print(f"{label}: {exc}")
+        return 1
+    firsts, updates, unchanged = plan_run(rows, ledger)
+    counts = {"inserted": 0, "updated": 0, "unchanged": len(unchanged),
+              "parked": len(parked)}
+    if not firsts and not updates:
+        if not parked:
+            print("nothing to do")
+            return 0
+        if dry:
+            for park in parked:
+                print(park_line(park, dry))
+        print(counts_line(label, counts, dry))
+        return 1
+    client = Client(scratch)
+    try:
+        authors = client.authors()
+    except Stop as stop:
+        print(f"stop: {stop}")
+        return 1
+    stop = None
+    for row, first in ([(r, True) for r in firsts]
+                       + [(r, False) for r in updates]):
+        entry = ledger.get(row.id)
+        try:
+            payload = (first_payload(row, authors) if first
+                       else update_payload(row, entry, authors))
+        except Park as park:                 # an unresolved Contributor
+            parked.append((row.tab, row.number, row.id, park.reason))
+            if not dry:
+                print(park_line(parked[-1], dry))
+            continue
+        if dry:
+            try:
+                if first:
+                    found = look_first(client, payload, row.id)
+                    if isinstance(found, Parked):
+                        parked.append(
+                            (row.tab, row.number, row.id, found.reason),
+                        )
+                        continue
+                    verb = "ADOPT" if found is not None else "INSERT"
+                else:
+                    if client.get_note(entry["first"]["id"]) is None:
+                        parked.append((row.tab, row.number, row.id,
+                                       "first note missing"))
+                        continue
+                    verb = "UPDATE"
+            except Stop as stop:
+                break
+            print(f"{verb} {payload['title']}")
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            print("roles: " + json.dumps(list(ROLES)))
+            counts["inserted" if first else "updated"] += 1
+            continue
+        try:
+            result = land_note(client, ledger, payload, row.id, first)
+        except Stop as stop:
+            break
+        if isinstance(result, Landed):
+            ledger.record(row.id, ledger_entry(row, payload, result.id, entry))
+            ledger.save()
+            event = (result.how if first
+                     else "updated" if result.how == "inserted" else "adopted")
+            print(f"{event} {payload['title']} ({result.id})")
+            counts["inserted" if first else "updated"] += 1
+        elif isinstance(result, Parked):
+            parked.append((row.tab, row.number, row.id, result.reason))
+            print(park_line(parked[-1], dry))
+        else:
+            stop = result
+            break
+    if stop is not None:
+        print(f"stop: {stop}")
+    if dry:
+        for park in parked:
+            print(park_line(park, dry))
+    counts["parked"] = len(parked)
+    print(counts_line(label, counts, dry))
+    return 1 if stop is not None or counts["parked"] else 0
+
+
+def do_run(dry):
+    """`run` and `dry-run` without the lock: the scratch directory is
+    made here and removed on every exit."""
+    scratch = tempfile.mkdtemp(prefix="ed-import-", dir=SCRATCH_PARENT)
+    try:
+        return file_notes(Path(scratch), dry)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def cmd_run():
+    lock = take_lock(LOCK)
+    if lock is None:
+        print("ed-import: another run holds the lock; nothing done.")
+        return 0
+    try:
+        return do_run(dry=False)
+    finally:
+        os.close(lock)
+
+
+# ---------------------------------------------------------------------------
+# The selftest: the pure layer, and the readers and the landing rules
+# through the seam of D15. No Drive, Business, Mattermost or openpyxl.
+# ---------------------------------------------------------------------------
+
+NOON = datetime.datetime(2026, 12, 27)  # a date cell as openpyxl reads it
+AUTHORS = ["Charlie", "Donnie", "Donnie (P)", "Ed", "Ed-import", "Sofia",
+           "Tracy", "WO"]
+REGISTER_NAME = "Data UI — Master Project Register [PENDING APPROVAL].xlsx"
+FIRST_ID = "11111111-1111-4111-8111-111111111111"
+UPDATE_ID = "22222222-2222-4222-8222-222222222222"
+CLIENT_PROGRAM = CLIENT.name
+
+
+def cells(rid="", logged=None, subject="", description="", status="",
+          contributor="", owner="", approved="", target=None, locator="",
+          url="", related="", revision=""):
+    """One register row, its cells in register column order."""
+    return [rid, logged, subject, description, status, contributor, owner,
+            approved, target, locator, url, related, revision]
+
+
+def act_row(**changes):
+    """ACT-001 as the plan's D7 writes it up."""
+    values = dict(rid="ACT-001", logged=NOON, subject="Send the logo brief",
+                  description="Donnie sends the brief.",
+                  status="Awaiting response", contributor="Donnie Cameron",
+                  owner="Donnie", related="DEC-014", revision="v1")
+    values.update(changes)
+    return cells(**values)
+
+
+def register(**sheets):
+    """The seven tabs, each holding only its header, overridden by name."""
+    tabs = {tab: [list(HEADERS)] for tab in TABS}
+    tabs.update(sheets)
+    return tabs
+
+
+def seven_tabs():
+    """Start Here and the seven record tabs, one row each."""
+    tabs = {"Start Here": [["Ed's register"], ["Records", 7]]}
+    for tab, (prefix, _) in TABS.items():
+        record_id = f"{prefix}-001"
+        tabs[tab] = [list(HEADERS),
+                     cells(record_id, NOON, f"{record_id} subject",
+                           f"{record_id} description.", "Approved", "WO", "Ed",
+                           related="DEC-014", revision="v1")]
+    return tabs
+
+
+def one_row(row, tab="Action Items"):
+    """The one row of a one-row register, parsed."""
+    rows, parked, skipped = parse_register(
+        register(**{tab: [list(HEADERS), row]}))
+    assert not parked and not skipped
+    return rows[0]
+
+
+def reply(envelope):
+    return 0, json.dumps(envelope), ""
+
+
+def success(result):
+    return reply({"status": "success", "result": result})
+
+
+def fail(code, error):
+    return reply({"status": "fail", "status-code": code, "error": error})
+
+
+def landed_replies(count):
+    """COUNT insert replies, each a landed note under its own id."""
+    return [(success({"id": f"{n:08x}-0000-4000-8000-000000000000",
+                      "inserted": True}), "payload")
+            for n in range(1, count + 1)]
+
+
+def value(parameters, key):
+    """The value of `key=value` among a call's parameters."""
+    for parameter in parameters:
+        if parameter.startswith(key + "="):
+            return parameter.partition("=")[2]
+    return None
+
+
+def record_of(payload, note_id=FIRST_ID, **overrides):
+    """The record Business would answer for a landed PAYLOAD."""
+    record = dict(payload, id=note_id, roles=list(ROLES))
+    record.update(overrides)
+    return record
+
+
+def seam(**replacements):
+    """Patch module globals for one test (a context manager)."""
+    from unittest import mock
+    return mock.patch.dict(globals(), replacements)
+
+
+def stored_id(script):
+    """The note id a scripted insert reply names, or a fresh one."""
+    try:
+        result = json.loads(script[1]).get("result")
+        if isinstance(result, dict) and isinstance(result.get("id"), str):
+            return result["id"]
+    except ValueError:
+        pass
+    return UPDATE_ID
+
+
+class FakeBusiness:
+    """The seam of D15 standing in for run_program: answers rclone and
+    the client from scripts, counts its calls and remembers the
+    parameters of each, and holds the notes that landed as Business
+    would. A list without form=update-form answers the default
+    list-form record, which carries neither description nor roles."""
+
+    def __init__(self):
+        self.calls = []            # (program, verb, parameters) in order
+        self.notes = {}            # note id -> the record `item` answers
+        self.inserts = []          # queue of (reply, what the server stored)
+        self.rclone = {"lsf": (0, REGISTER_NAME + "\n", ""),
+                       "copyto": (0, "", "")}
+        self.answers = None        # hook: (program, verb, parameters) -> reply
+        self.pings = []            # the texts posted to Operations
+
+    def __call__(self, argv, env=None, timeout=None):
+        if Path(argv[0]).name == "rclone":
+            program, verb, parameters = "rclone", argv[1], tuple(argv[2:])
+        elif str(CLIENT) in argv[:3]:
+            program, verb, parameters = (CLIENT_PROGRAM, argv[5],
+                                         tuple(argv[6:]))
+        else:
+            raise AssertionError(f"unexpected program {argv[0]}")
+        self.calls.append((program, verb, parameters))
+        if self.answers is not None:
+            answer = self.answers(program, verb, parameters)
+            if answer is not None:
+                return answer
+        if program == "rclone":
+            return self.rclone.get(
+                verb,
+                (1, "", f"unknown rclone verb {verb}"),
+            )
+        if verb == "list":
+            return success({"records": self.listed(parameters)})
+        if verb == "item":
+            record = self.notes.get(value(parameters, "id"))
+            return success({"record": record} if record else [])
+        if verb == "insert":
+            payload = json.loads(
+                Path(value(parameters, "data")[1:]).read_text(
+                    encoding="utf-8"),
+            )
+            script, stored = self.inserts.pop(0)
+            if stored == "payload":        # the server wrote what was sent
+                note_id = stored_id(script)
+                self.notes[note_id] = record_of(payload, note_id)
+            elif stored is not None:       # the server wrote something else
+                self.notes[stored["id"]] = stored
+            return script
+        raise AssertionError(f"unexpected call {program} {verb}")
+
+    def listed(self, parameters):
+        if value(parameters, "type") == "authors":
+            return [{"name": name} for name in AUTHORS]
+        records = [dict(record) for record in self.notes.values()]
+        filters = value(parameters, "filters")
+        if filters is not None:
+            for _, field, operator, wanted in json.loads(filters):
+                if field == "title" and operator == "in":
+                    records = [r for r in records if r["title"] in wanted]
+        search = value(parameters, "search")
+        if search is not None:
+            records = [r for r in records
+                       if search.casefold() in r["title"].casefold()
+                       or search.casefold()
+                       in (r.get("summary") or "").casefold()]
+        if value(parameters, "form") != "update-form":
+            records = [{k: v for k, v in r.items()
+                        if k not in ("description", "roles")} for r in records]
+        return records
+
+    def ping(self, text):
+        self.pings.append(text)
+        return 0, "post-id", ""
+
+    def verbs(self, program):
+        return [verb for prog, verb, _ in self.calls if prog == program]
+
+    def inserts_made(self):
+        return self.verbs(CLIENT_PROGRAM).count("insert")
+
+
+class RowsAndParking(unittest.TestCase):
+    """D4."""
+
+    def test_permuted_columns_map_by_header(self):
+        header = list(HEADERS)
+        row = act_row()
+        order = [12, 0, 6, 1, 11, 2, 7, 3, 10, 4, 9, 5, 8]
+        tabs = register(**{"Action Items": [[header[i] for i in order],
+                                            [row[i] for i in order]]})
+        (parsed,), parked, _ = parse_register(tabs)
+        self.assertEqual(parked, [])
+        self.assertEqual((parsed.id, parsed.number), ("ACT-001", 2))
+        self.assertEqual(parsed.fields["Subject"], "Send the logo brief")
+        self.assertEqual(parsed.fields["Owner"], "Donnie")
+        self.assertEqual(parsed.fields["Revision"], "v1")
+
+    def test_a_header_is_found_below_title_rows(self):
+        header = list(HEADERS)
+        row = act_row()
+        tabs = register(**{"Action Items": [["Ed's register"], [None, None],
+                                            header, row]})
+        rows, _, _ = parse_register(tabs)
+        self.assertEqual([(r.id, r.number) for r in rows], [("ACT-001", 4)])
+
+    def test_a_blank_row_is_skipped(self):
+        tabs = register(
+            **{"Action Items": [list(HEADERS), [None] * 13, act_row()]},
+        )
+        rows, parked, _ = parse_register(tabs)
+        self.assertEqual([(r.id, r.number) for r in rows], [("ACT-001", 3)])
+        self.assertEqual(parked, [])
+
+    def test_a_short_row_reads_its_missing_cells_as_empty(self):
+        row = act_row()[:8]                 # cells past the last are empty
+        parsed = one_row(row)
+        self.assertEqual(parsed.fields["Source URL"], "")
+        self.assertEqual(parsed.fields["Target date"], "")
+
+    def test_each_park_names_its_reason(self):
+        cases = [
+            (cells(rid="", logged=NOON, subject="No ID"), EMPTY, "missing ID"),
+            (act_row(subject="   "), "ACT-001", "missing Subject"),
+            (act_row(rid="DEC-009"), "DEC-009",
+             "ID prefix does not match its tab"),
+        ]
+        for row, record_id, reason in cases:
+            _, parked, _ = parse_register(
+                register(**{"Action Items": [list(HEADERS), row]}),
+            )
+            self.assertEqual(parked, [("Action Items", 2, record_id, reason)])
+
+    def test_an_id_met_twice_parks_both_rows(self):
+        again = act_row(subject="Another subject")
+        tabs = register(**{"Action Items": [list(HEADERS), act_row(), again]})
+        rows, parked, _ = parse_register(tabs)
+        self.assertEqual(rows, [])
+        self.assertEqual(
+            parked,
+            [("Action Items", 2, "ACT-001",
+              "ID appears twice in the register"),
+             ("Action Items", 3, "ACT-001",
+              "ID appears twice in the register")],
+        )
+
+    def test_a_missing_tab_or_header_raises(self):
+        tabs = register()
+        del tabs["Decisions"]
+        with self.assertRaises(ReadFailure) as caught:
+            parse_register(tabs)
+        self.assertIn(
+            '"Decisions" is missing from the register',
+            str(caught.exception),
+        )
+        header = list(HEADERS)
+        header[6] = " Boss "
+        with self.assertRaises(ReadFailure) as caught:
+            parse_register(register(**{"Action Items": [header, act_row()]}))
+        self.assertIn('header "Owner" is missing', str(caught.exception))
+        with self.assertRaises(ReadFailure) as caught:
+            parse_register(register(**{"Action Items": [["ID", "Subject"]]}))
+        self.assertIn("header", str(caught.exception))
+        with self.assertRaises(ReadFailure) as caught:
+            parse_register(register(**{"Action Items": [["Ed's register"]]}))
+        self.assertIn("no header row", str(caught.exception))
+        with self.assertRaises(ReadFailure) as caught:
+            parse_register(register())
+        self.assertIn("the register holds no rows", str(caught.exception))
+
+    def test_an_extra_tab_is_skipped_and_named(self):
+        tabs = register(
+            **{"Action Items": [list(HEADERS), act_row()],
+                    "Start Here": [["Ed's register"], ["Records", 1], [None]],
+                    "WO & Charlie — Collaboration Log": [["line"]]},
+        )
+        rows, _, skipped = parse_register(tabs)
+        self.assertEqual([r.id for r in rows], ["ACT-001"])
+        self.assertEqual(skipped, [("Start Here", 2),
+                                   ("WO & Charlie — Collaboration Log", 1)])
+        self.assertNotIn("Start Here", TABS)
+
+
+class Names(unittest.TestCase):
+    """D5."""
+
+    def test_aliases_and_exact_names(self):
+        for raw, want in [("Donnie Cameron", "Donnie"),
+                          ("donnie cameron", "Donnie"),
+                          ("Tracy Hamer", "Tracy"), ("Ed", "Ed"), ("WO", "WO"),
+                          ("Charlie", "Charlie"), ("wo", "WO"),
+                          ("Donnie (P)", "Donnie (P)")]:
+            self.assertEqual(author_name(raw, AUTHORS), want, raw)
+
+    def test_an_unknown_or_ambiguous_name_parks(self):
+        with self.assertRaises(Park) as caught:
+            author_name("Nobody", AUTHORS)
+        self.assertEqual(str(caught.exception),
+                         'no Author row for contributor "Nobody"')
+        with self.assertRaises(Park) as caught:
+            author_name("ed", ["Ed", "ED"])
+        self.assertEqual(
+            str(caught.exception),
+            'no Author row for contributor "ed"',
+        )
+        self.assertEqual(author_name("ED", ["Ed", "ED"]), "ED")
+
+
+class Dates(unittest.TestCase):
+    """D6."""
+
+    def test_the_plan_s_fixtures(self):
+        self.assertEqual(
+            wire_date(logged_instant(datetime.datetime(2026, 12, 27))),
+            "2026-12-27T20:00:00",
+        )                                             # noon, PST
+        self.assertEqual(wire_date(logged_instant(datetime.date(2026, 7, 1))),
+                         "2026-07-01T19:00:00")            # noon, PDT
+        self.assertEqual(
+            wire_date(logged_instant(datetime.datetime(2026, 12, 27, 14, 30))),
+            "2026-12-27T22:30:00")
+
+    def test_text_dates(self):
+        self.assertEqual(
+            wire_date(logged_instant("2026-12-27")),
+            "2026-12-27T20:00:00",
+        )
+        self.assertEqual(wire_date(logged_instant(" 2026-12-27 14:30 ")),
+                         "2026-12-27T22:30:00")
+        self.assertEqual(wire_date(logged_instant("2026-12-27T14:30:45")),
+                         "2026-12-27T22:30:45")
+
+    def test_a_gap_parks_and_a_fold_takes_the_later_instant(self):
+        with self.assertRaises(Park) as caught:
+            logged_instant("2026-03-08 02:30")
+        self.assertEqual(
+            str(caught.exception),
+            "Logged date names no real Pacific time: 2026-03-08 02:30",
+        )
+        self.assertEqual(wire_date(logged_instant("2026-11-01 01:30")),
+                         "2026-11-01T09:30:00")
+
+    def test_an_empty_or_unparseable_date_parks(self):
+        for cell, reason in [
+                (None, "missing Logged date"), ("  ", "missing Logged date"),
+                ("12/27/2026", "Logged date does not parse: 12/27/2026"),
+                ("2026-02-30", "Logged date does not parse: 2026-02-30"),
+                ("Dec 27 2026", "Logged date does not parse: Dec 27 2026")]:
+            with self.assertRaises(Park) as caught:
+                logged_instant(cell)
+            self.assertEqual(str(caught.exception), reason, repr(cell))
+
+    def test_a_date_that_will_not_parse_parks_the_row(self):
+        tabs = register(**{"Action Items": [list(HEADERS),
+                                            act_row(logged="12/27/2026")]})
+        rows, parked, _ = parse_register(tabs)
+        self.assertEqual((rows, parked),
+                         ([], [("Action Items", 2, "ACT-001",
+                                "Logged date does not parse: 12/27/2026")]))
+
+    def test_target_date(self):
+        self.assertEqual(
+            target_date(datetime.datetime(2027, 1, 5)),
+            "2027-01-05",
+        )
+        self.assertEqual(target_date(datetime.date(2027, 1, 5)), "2027-01-05")
+        self.assertEqual(target_date("2027-01-05"), "2027-01-05")
+        self.assertEqual(target_date(None), "")
+
+
+class Cells(unittest.TestCase):
+    """D7: cell_text."""
+
+    def test_numbers_dates_and_text(self):
+        self.assertEqual(cell_text(None), "")
+        self.assertEqual(cell_text(5), "5")
+        self.assertEqual(cell_text(2027.0), "2027")
+        self.assertEqual(cell_text(1.5), "1.5")
+        self.assertEqual(cell_text(datetime.date(2026, 12, 27)), "2026-12-27")
+        self.assertEqual(
+            cell_text(datetime.datetime(2026, 12, 27)),
+            "2026-12-27T00:00:00",
+        )
+        self.assertEqual(cell_text("  Two\r\nlines  "), "Two lines")
+        self.assertEqual(
+            cell_text("  One.\r\nTwo.\r\n\r\nThree.  ", keep=True),
+            "One.\nTwo.\n\nThree.",
+        )
+
+
+class SummaryAndBody(unittest.TestCase):
+    """D7."""
+
+    def test_the_summary_line_byte_for_byte(self):
+        row = one_row(act_row())
+        self.assertEqual(summary_line(row, AUTHORS),
+                         "Type: Action | Status: Awaiting response | "
+                         "Actions: Donnie | Approved by: — | Target: — | "
+                         "Related: DEC-014 | Revision: v1")
+
+    def test_every_field_is_present_with_a_dash_when_empty(self):
+        row = one_row(cells(rid="QST-002", logged="2026-12-27", subject="Why?",
+                            contributor="WO"), tab="Questions")
+        self.assertEqual(
+            summary_line(row, AUTHORS),
+            "Type: Question | Status: — | Actions: — | Approved by: — "
+            "| Target: — | Related: — | Revision: —",
+        )
+
+    def test_an_unresolved_owner_is_written_as_it_stands(self):
+        row = one_row(act_row(owner="Nobody"))
+        self.assertIn("Actions: Nobody |", summary_line(row, AUTHORS))
+        row = one_row(
+            act_row(owner="tracy hamer", target=datetime.date(2027, 1, 5)),
+        )
+        self.assertIn("Actions: Tracy | Approved by: — | Target: 2027-01-05 |",
+                      summary_line(row, AUTHORS))
+
+    def test_the_first_note_s_description_layout(self):
+        row = one_row(
+            act_row(locator="Chat, 2026-12-20", url="https://x.org/t"),
+        )
+        self.assertEqual(
+            first_payload(row, AUTHORS)["description"],
+            "Donnie sends the brief.\n\n"
+            "Source: Chat, 2026-12-20\nSource URL: https://x.org/t\n\n"
+            "Contributor: Donnie Cameron",
+        )
+        row = one_row(act_row())
+        self.assertEqual(
+            first_payload(row, AUTHORS)["description"],
+            "Donnie sends the brief.\n\n"
+            "Source: —\nSource URL: —\n\nContributor: Donnie Cameron",
+        )
+        row = one_row(act_row(description=""))
+        self.assertTrue(first_payload(row, AUTHORS)["description"]
+                        .startswith("Source: —\n"))
+
+    def test_the_first_note_s_whole_payload(self):
+        row = one_row(act_row())
+        self.assertEqual(
+            first_payload(row, AUTHORS),
+            {
+                "title": "ACT-001 — Send the logo brief",
+                "item": "Ed's Video",
+                "kind": "Note",
+                "author": "Donnie",
+                "date": "2026-12-27T20:00:00",
+                "summary": "Type: Action | Status: Awaiting response | "
+                           "Actions: Donnie | Approved by: — | Target: — | "
+                           "Related: DEC-014 | Revision: v1",
+                "description": "Donnie sends the brief.\n\n"
+                               "Source: —\nSource URL: —\n\n"
+                               "Contributor: Donnie Cameron",
+            },
+        )
+
+    def test_line_endings_are_normalised(self):
+        row = one_row(act_row(subject="Two\r\nlines",
+                              description="One.\r\nTwo.\r\n\r\nThree."))
+        self.assertEqual(row.fields["Subject"], "Two lines")
+        self.assertEqual(row.fields[DESCRIPTION], "One.\nTwo.\n\nThree.")
+        payload = first_payload(row, AUTHORS)
+        self.assertEqual(payload["title"], "ACT-001 — Two lines")
+        self.assertNotIn("\r", json.dumps(payload))
+
+
+class KindsAndTitles(unittest.TestCase):
+    """D8."""
+
+    def test_kind_and_type_follow_the_prefix(self):
+        for tab, (prefix, singular) in TABS.items():
+            row = one_row(cells(rid=f"{prefix}-001", logged=NOON, subject="s",
+                                contributor="WO"), tab=tab)
+            payload = first_payload(row, AUTHORS)
+            self.assertEqual(
+                payload["kind"],
+                "Decision" if prefix == "DEC" else "Note",
+                tab,
+            )
+            self.assertEqual(payload["title"], f"{prefix}-001 — s")
+            self.assertTrue(
+                summary_line(row, AUTHORS).startswith(f"Type: {singular} |"),
+                tab,
+            )
+
+    def test_note_title_at_sequences_0_1_and_2(self):
+        self.assertEqual(note_title("DEC-001", "Offer", 0), "DEC-001 — Offer")
+        self.assertEqual(
+            note_title("DEC-001", "Offer", 1),
+            "DEC-001 — Offer (updated)",
+        )
+        self.assertEqual(
+            note_title("DEC-001", "Offer", 2),
+            "DEC-001 — Offer (updated 2)",
+        )
+        self.assertEqual(
+            note_title("DEC-001", "Offer", 3),
+            "DEC-001 — Offer (updated 3)",
+        )
+
+
+class LedgerDiff(unittest.TestCase):
+    """D8, D9."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.path = (Path(self.directory) / "state" / "ed-import"
+                     / "ledger.json")
+        self.row = one_row(act_row())
+        self.payload = first_payload(self.row, AUTHORS)
+
+    def test_an_empty_ledger_plans_every_row_as_a_first(self):
+        rows, _, _ = parse_register(seven_tabs())
+        firsts, updates, unchanged = plan_run(rows, Ledger.load(self.path))
+        self.assertEqual([r.id for r in firsts], [r.id for r in rows])
+        self.assertEqual((updates, unchanged), ([], []))
+
+    def test_an_identical_row_plans_nothing(self):
+        ledger = Ledger.load(self.path)
+        ledger.record(
+            "ACT-001",
+            ledger_entry(self.row, self.payload, FIRST_ID, None),
+        )
+        firsts, updates, unchanged = plan_run([self.row], ledger)
+        self.assertEqual((firsts, updates), ([], []))
+        self.assertEqual([r.id for r in unchanged], ["ACT-001"])
+
+    def test_a_whitespace_only_change_is_unchanged(self):
+        ledger = Ledger.load(self.path)
+        ledger.record(
+            "ACT-001",
+            ledger_entry(self.row, self.payload, FIRST_ID, None),
+        )
+        row = one_row(act_row(subject="Send  the logo brief ",
+                              description="Donnie sends the brief.\n\n"))
+        self.assertEqual(row_hash(row), row_hash(self.row))
+        self.assertEqual(plan_run([row], ledger), ([], [], [row]))
+
+    def test_a_changed_row_plans_one_update_listing_the_changed_fields(self):
+        ledger = Ledger.load(self.path)
+        entry = ledger_entry(self.row, self.payload, FIRST_ID, None)
+        ledger.record("ACT-001", entry)
+        row = one_row(act_row(status="Approved", approved="Tracy Hamer"))
+        firsts, updates, unchanged = plan_run([row], ledger)
+        self.assertEqual(
+            (len(firsts), len(updates), len(unchanged)),
+            (0, 1, 0),
+        )
+        self.assertEqual(changed_fields(entry, row), [
+            ("Status", "Awaiting response", "Approved"),
+            ("Approved by", "", "Tracy Hamer"),
+        ])
+        payload = update_payload(row, entry, AUTHORS)
+        self.assertEqual(
+            payload["title"],
+            "ACT-001 — Send the logo brief (updated)",
+        )
+        self.assertEqual(payload["kind"], "Note")
+        self.assertEqual(payload["date"], "2026-12-27T20:00:00")
+        self.assertIn("Status: Approved | Actions: Donnie", payload["summary"])
+        self.assertEqual(
+            payload["description"],
+            'Changes to ACT-001 since the note "ACT-001 — Send the logo '
+            'brief" (2026-12-27T20:00:00):\n\n'
+            '- Status\n  - Before: Awaiting response\n  - After: Approved\n\n'
+            '- Approved by\n  - Before: —\n  - After: Tracy Hamer\n\n'
+            'Source: —\nSource URL: —\n\nContributor: Donnie Cameron',
+        )
+
+    def test_an_update_note_is_dated_with_the_logged_date(self):
+        entry = ledger_entry(self.row, self.payload, FIRST_ID, None)
+        # a date cell: noon Pacific, the first note's own date
+        changed = one_row(act_row(status="Approved"))
+        payload = update_payload(changed, entry, AUTHORS)
+        self.assertEqual(payload["date"], "2026-12-27T20:00:00")
+        self.assertEqual(payload["date"], self.payload["date"])
+        # a date and time: that instant
+        stamped = one_row(act_row(
+            status="Approved",
+            logged=datetime.datetime(2026, 12, 28, 14, 30)))
+        self.assertEqual(update_payload(stamped, entry, AUTHORS)["date"],
+                         "2026-12-28T22:30:00")
+        # a date typed as text: noon Pacific again
+        typed = one_row(act_row(status="Approved", logged="2026-12-28"))
+        self.assertEqual(update_payload(typed, entry, AUTHORS)["date"],
+                         "2026-12-28T20:00:00")
+
+    def test_a_second_change_is_updated_2(self):
+        first = ledger_entry(self.row, self.payload, FIRST_ID, None)
+        changed = one_row(act_row(status="Approved"))
+        second = ledger_entry(
+            changed,
+            update_payload(changed, first, AUTHORS),
+            UPDATE_ID,
+            first,
+        )
+        self.assertEqual(
+            second["latest"],
+            {"id": UPDATE_ID,
+             "title": "ACT-001 — Send the logo brief (updated)",
+             "sequence": 1},
+        )
+        self.assertEqual(second["first"], first["first"])
+        again = one_row(act_row(status="Approved", owner="Ed"))
+        payload = update_payload(again, second, AUTHORS)
+        self.assertEqual(
+            payload["title"],
+            "ACT-001 — Send the logo brief (updated 2)",
+        )
+        self.assertEqual(payload["description"].splitlines()[2:5],
+                         ["- Owner", "  - Before: Donnie", "  - After: Ed"])
+
+    def test_a_moved_tab_is_listed_first(self):
+        entry = dict(
+            ledger_entry(self.row, self.payload, FIRST_ID, None),
+            tab="Questions",
+        )
+        moved = self.row                             # still in Action Items
+        self.assertEqual(changed_fields(entry, moved),
+                         [("Tab", "Questions", "Action Items")])
+
+    def test_a_save_is_atomic_and_reloads_equal(self):
+        ledger = Ledger.load(self.path)
+        ledger.record(
+            "ACT-001",
+            ledger_entry(self.row, self.payload, FIRST_ID, None),
+        )
+        ledger.save()
+        self.assertEqual(os.listdir(self.path.parent), ["ledger.json"])
+        self.assertEqual(Ledger.load(self.path).entries, ledger.entries)
+        self.assertEqual(
+            json.loads(self.path.read_text(encoding="utf-8")),
+            ledger.entries,
+        )
+
+    def test_an_unreadable_ledger_fails_closed(self):
+        self.path.parent.mkdir(parents=True)
+        for text in ("{not json", "[]", '{"ACT-001": {"hash": "x"}}'):
+            self.path.write_text(text, encoding="utf-8")
+            with self.assertRaises(Failure):
+                Ledger.load(self.path)
+        self.path.unlink()
+        self.assertEqual(Ledger.load(self.path).entries, {})
+
+
+class ClientAnswers(unittest.TestCase):
+    """D10 rule 3, through the seam: each envelope in the shape the
+    server sends -- a success nested under result, a failure flat."""
+
+    def setUp(self):
+        self.scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.scratch)
+        self.box = []
+        patcher = seam(
+            run_program=lambda argv, env=None, timeout=None: self.box.pop(0),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = Client(self.scratch)
+
+    def classified(self, raw):
+        self.box.append(raw)
+        return classify(self.client.insert({"title": "T"}))
+
+    def test_a_success_is_nested_under_result(self):
+        self.assertEqual(
+            self.classified(success({"id": FIRST_ID, "inserted": True})),
+            ("landed", FIRST_ID, "inserted"),
+        )
+        self.assertEqual(
+            self.classified(success({"id": FIRST_ID, "inserted": False})),
+            ("landed", FIRST_ID, "adopted"),
+        )
+
+    def test_a_failure_is_flat(self):
+        outcome, reason, _ = self.classified(
+            fail(400, "Unknown value for reference field kind"),
+        )
+        self.assertEqual(outcome, "parked")
+        self.assertIn("Unknown value for reference field kind", reason)
+        for code in (401, 403):
+            outcome, reason, _ = self.classified(fail(code, "not allowed"))
+            self.assertEqual(outcome, "stopped")
+            self.assertIn(f"HTTP {code}", reason)
+
+    def test_both_500s_are_unclear(self):
+        self.assertEqual(
+            self.classified(fail(500, "Database error 23505: duplicate key")),
+            ("unclear", None, None),
+        )
+        self.assertEqual(
+            self.classified(fail(500, "hook failed after the write")),
+            ("unclear", None, None),
+        )
+        self.assertEqual(
+            self.classified(reply({"status": "fail", "error": "no code"})),
+            ("unclear", None, None),
+        )
+
+    def test_a_result_of_another_shape_is_unclear(self):
+        for result in (None, [], {"id": FIRST_ID}, {"inserted": True},
+                       {"id": "", "inserted": True},
+                       {"id": FIRST_ID, "inserted": "yes"}):
+            self.assertEqual(
+                self.classified(success(result)),
+                ("unclear", None, None),
+                result,
+            )
+        self.assertEqual(
+            self.classified(reply({"status": "success"})),
+            ("unclear", None, None),
+        )
+
+    def test_no_envelope_at_all(self):
+        self.box.append(
+            (1, "", "Request to business.demo.data-ui.com failed: Timeout"),
+        )
+        self.assertIs(self.client.insert({"title": "T"}), UNCLEAR)
+        for stdout in ("<html>maintenance</html>", "[1, 2]", ""):
+            self.box.append((0, stdout, ""))
+            self.assertIs(self.client.insert({"title": "T"}), UNCLEAR, stdout)
+
+    def test_item_answering_nothing(self):
+        self.box.append(success([]))
+        self.assertIsNone(self.client.get_note(FIRST_ID))
+        self.box.append(success({"record": {"id": FIRST_ID, "title": "T"}}))
+        self.assertEqual(self.client.get_note(FIRST_ID)["title"], "T")
+        self.box.append(fail(403, "denied"))
+        with self.assertRaises(Stop):
+            self.client.get_note(FIRST_ID)
+        self.box.append((1, "", "timeout"))
+        with self.assertRaises(Stop):
+            self.client.get_note(FIRST_ID)
+
+    def test_every_call_is_made_as_the_plan_names(self):
+        seen = []
+
+        def record(argv, env=None, timeout=None):
+            seen.append((argv, env))
+            if argv[5] == "item":
+                return success({"record": {"id": FIRST_ID, "title": "T"}})
+            return success({"records": [{"name": "Donnie"}]})
+        with seam(run_program=record):
+            client = Client(self.scratch)
+            client.find_by_title('DEC-001 — "Offer"')
+            client.find_by_id_prefix("DEC-001")
+            client.get_note(FIRST_ID)
+            client.authors()
+        self.assertEqual([argv[1:6] for argv, _ in seen],
+                         [["-B", str(CLIENT), "--name", AGENT, verb]
+                          for verb in ("list", "list", "item", "list")])
+        self.assertEqual(
+            value(seen[0][0][6:], "filters"),
+            json.dumps(
+                [["notes", "title", "in", ['DEC-001 — "Offer"']]],
+                ensure_ascii=False),
+        )
+        self.assertEqual(value(seen[1][0][6:], "search"), "DEC-001 — ")
+        self.assertEqual(value(seen[2][0][6:], "id"), FIRST_ID)
+        self.assertEqual(value(seen[3][0][6:], "type"), "authors")
+        self.assertEqual(value(seen[3][0][6:], "limit"), "200")
+        for argv, env in seen[:2]:
+            self.assertIn("form=update-form", argv)
+            self.assertIn("limit=200", argv)
+            self.assertIn("type=notes", argv)
+        self.assertNotIn("form=update-form", seen[2][0])
+        for _, env in seen:
+            self.assertEqual(env["BACKLOG_BASE"], BACKLOG_BASE)
+            # D14's defaults, each yielded to a value the environment sets.
+            for key, default in (
+                    ("BACKLOG_CREDS", "/data/data-ui/ai-creds"),
+                    ("AI_IDENTITY_REGISTRY",
+                     str(HOME / "r/elisp/ai/agents/identity.json"))):
+                self.assertEqual(
+                    env.get(key),
+                    os.environ.get(key) or default,
+                    key,
+                )
+
+    def test_backlog_base_is_never_taken_from_the_environment(self):
+        from unittest import mock
+        with mock.patch.dict(
+                os.environ,
+                {"BACKLOG_BASE": "https://elsewhere.example",
+                 "BACKLOG_CREDS": "/tmp/other-creds"}):
+            env = client_env()
+        self.assertEqual(env["BACKLOG_BASE"], BACKLOG_BASE)
+        self.assertEqual(env["BACKLOG_CREDS"], "/tmp/other-creds")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BACKLOG_CREDS", None)
+            os.environ.pop("AI_IDENTITY_REGISTRY", None)
+            env = client_env()
+        self.assertEqual(env["BACKLOG_CREDS"], "/data/data-ui/ai-creds")
+        self.assertEqual(env["AI_IDENTITY_REGISTRY"],
+                         str(HOME / "r/elisp/ai/agents/identity.json"))
+
+    def test_an_insert_reads_its_payload_from_a_file(self):
+        seen = []
+
+        def record(argv, env=None, timeout=None):
+            seen.append(argv)
+            return success({"id": FIRST_ID, "inserted": True})
+        payload = first_payload(one_row(act_row()), AUTHORS)
+        with seam(run_program=record):
+            outcome, note_id, how = classify(
+                Client(self.scratch).insert(payload),
+            )
+        self.assertEqual(
+            (outcome, note_id, how),
+            ("landed", FIRST_ID, "inserted"),
+        )
+        parameters = seen[0][6:]
+        self.assertEqual(seen[0][5], "insert")
+        data = value(parameters, "data")
+        self.assertTrue(data.startswith("@" + self.scratch))
+        self.assertEqual(
+            json.loads(Path(data[1:]).read_text(encoding="utf-8")),
+            payload,
+        )
+        self.assertEqual(
+            value(parameters, "roles"),
+            '["business-team", "business-support"]',
+        )
+        self.assertNotIn("roles", payload)
+
+
+class Landing(unittest.TestCase):
+    """D10 rules 1, 4 and 5, and D11, against an in-memory fake."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.fake = FakeBusiness()
+        patcher = seam(run_program=self.fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = Client(self.directory)
+        self.ledger = Ledger.load(Path(self.directory) / "ledger.json")
+        self.row = one_row(act_row())
+        self.payload = first_payload(self.row, AUTHORS)
+
+    def land(self, payload=None, first=True, record_id="ACT-001"):
+        return land_note(self.client, self.ledger, payload or self.payload,
+                         record_id, first)
+
+    def note_calls(self):
+        return [(verb, parameters)
+                for program, verb, parameters in self.fake.calls]
+
+    def test_an_insert_followed_by_an_equal_read_back_lands(self):
+        self.fake.inserts.append(
+            (success({"id": FIRST_ID, "inserted": True}), "payload"),
+        )
+        landed = self.land()
+        self.assertEqual(landed, Landed(FIRST_ID, "inserted"))
+        self.assertEqual(
+            [verb for verb, _ in self.note_calls()],
+            ["list", "insert", "item"],
+        )
+        self.assertEqual(
+            self.fake.notes[FIRST_ID]["description"],
+            self.payload["description"],
+        )
+
+    def test_an_unequal_read_back_stops_and_writes_nothing(self):
+        stored = record_of(self.payload, author="Someone else")
+        self.fake.inserts.append(
+            (success({"id": FIRST_ID, "inserted": True}), stored),
+        )
+        landed = self.land()
+        self.assertIsInstance(landed, Stop)
+        self.assertIn(
+            "read back unequal on ACT-001 — Send the logo brief",
+            str(landed),
+        )
+        self.assertIn(
+            "author: sent 'Donnie', read back 'Someone else'",
+            str(landed),
+        )
+        self.assertIsNone(self.ledger.get("ACT-001"))
+        self.assertEqual(self.fake.inserts_made(), 1)
+
+    def test_a_missing_read_back_stops(self):
+        self.fake.inserts.append(
+            (success({"id": FIRST_ID, "inserted": True}), None),
+        )
+        landed = self.land()
+        self.assertIsInstance(landed, Stop)
+        self.assertIn("read back unequal", str(landed))
+
+    def test_inserted_false_adopts(self):
+        self.fake.notes[FIRST_ID] = record_of(self.payload)
+        self.fake.inserts.append(
+            (success({"id": FIRST_ID, "inserted": False}), None),
+        )
+        self.assertEqual(self.land(), Landed(FIRST_ID, "adopted"))
+
+    def test_a_first_note_s_500_is_decided_by_the_looks_alone(self):
+        # D11's look runs before a first note's insert and finds any note
+        # of the same title, so a first note never reaches rule 5 with a
+        # standing note: an equal one is adopted and a differing one parks,
+        # and the 500 is never sent. Rule 5 with a standing note is an
+        # update's case (below).
+        self.fake.notes[FIRST_ID] = record_of(self.payload)
+        self.fake.inserts.append((fail(500, "Database error 23505"), None))
+        self.assertEqual(self.land(), Landed(FIRST_ID, "adopted"))
+        self.assertEqual(self.fake.inserts_made(), 0)
+        self.fake.notes[FIRST_ID] = record_of(self.payload, summary="other")
+        self.assertIsInstance(self.land(), Parked)
+        self.assertEqual(self.fake.inserts_made(), 0)
+
+    def test_first_note_unclear_answer_that_landed_adopts_once(self):
+        self.fake.inserts.append(
+            ((1, "", "Request failed: Timeout"), "payload"),
+        )
+        landed = self.land()
+        self.assertEqual(
+            (landed.how, self.fake.inserts_made()),
+            ("adopted", 1),
+        )
+        self.assertIn(landed.id, self.fake.notes)
+
+    def test_an_unclear_answer_that_did_not_land_makes_no_second_attempt(self):
+        self.fake.inserts.append(((1, "", "Request failed: Timeout"), None))
+        landed = self.land()
+        self.assertIsInstance(landed, Stop)
+        self.assertIn("nothing landed", str(landed))
+        self.assertEqual(self.fake.inserts_made(), 1)
+
+    def test_a_400_parks_with_the_server_s_message(self):
+        self.fake.inserts.append(
+            (fail(400, "Unknown value for reference field kind"), None),
+        )
+        landed = self.land()
+        self.assertEqual(
+            landed,
+            Parked("Business refused the note (HTTP 400): "
+            "Unknown value for reference field kind"),
+        )
+        self.assertEqual(self.fake.inserts_made(), 1)
+
+    def test_a_refused_account_stops(self):
+        for code in (401, 403):
+            self.fake.inserts.append((fail(code, "not allowed"), None))
+            landed = self.land()
+            self.assertIsInstance(landed, Stop)
+            self.assertIn(
+                f"refused the {AGENT} account (HTTP {code})",
+                str(landed),
+            )
+
+    def test_d11_adopts_a_standing_equal_note_with_no_insert(self):
+        self.fake.notes[FIRST_ID] = record_of(self.payload)
+        self.assertEqual(self.land(), Landed(FIRST_ID, "adopted"))
+        self.assertEqual(self.fake.inserts_made(), 0)
+
+    def test_d11_parks_a_standing_differing_note_or_several(self):
+        self.fake.notes[FIRST_ID] = record_of(self.payload, summary="other")
+        landed = self.land()
+        self.assertIsInstance(landed, Parked)
+        self.assertIn(
+            'ledger has no entry, but 1 note(s) titled "ACT-001 — …" '
+            "stand and differ from this row",
+            landed.reason,
+        )
+        self.assertEqual(self.fake.inserts_made(), 0)
+        self.fake.notes[UPDATE_ID] = record_of(self.payload, UPDATE_ID)
+        landed = self.land()
+        self.assertIn("2 note(s) titled", landed.reason)
+
+    def test_d11_ignores_another_item_and_another_prefix(self):
+        self.fake.notes[UPDATE_ID] = record_of(
+            self.payload,
+            UPDATE_ID,
+            item="Other item",
+        )
+        self.fake.notes["33333333-3333-4333-8333-333333333333"] = record_of(
+            dict(self.payload, title="ACT-0010 — Ten"),
+            "33333333-3333-4333-8333-333333333333")
+        self.fake.inserts.append(
+            (success({"id": FIRST_ID, "inserted": True}), "payload"),
+        )
+        self.assertEqual(self.land(), Landed(FIRST_ID, "inserted"))
+
+    def test_the_finds_are_made_in_full_every_time(self):
+        self.fake.inserts.append(
+            (success({"id": FIRST_ID, "inserted": True}), "payload"),
+        )
+        # D11's look, the insert, the read-back
+        self.land()
+        # an update: the first-note read, an unclear insert, rule 5's look
+        payload = self.update_fixture()
+        self.fake.inserts.append(((1, "", "timeout"), None))
+        self.assertIsInstance(self.land(payload, first=False), Stop)
+        self.assertEqual([verb for verb, _ in self.note_calls()],
+                         ["list", "insert", "item", "item", "insert", "list"])
+        lists = [parameters for verb, parameters in self.note_calls()
+                 if verb == "list"]
+        self.assertEqual(len(lists), 2)
+        for parameters in lists:
+            self.assertIn("form=update-form", parameters)
+            self.assertIn("limit=200", parameters)
+            self.assertIn("type=notes", parameters)
+
+    def test_a_stripped_record_never_passes_verify_note(self):
+        self.assertIsNone(verify_note(record_of(self.payload), self.payload))
+        stripped = {k: v for k, v in record_of(self.payload).items()
+                    if k not in ("description", "roles")}
+        self.assertEqual(verify_note(stripped, self.payload)[0], "description")
+        self.assertEqual(
+            verify_note(
+                record_of(self.payload, roles=["business-team"]),
+                self.payload,
+            )[0],
+            "roles",
+        )
+        self.assertEqual(
+            verify_note(
+                record_of(self.payload, kind="Decision"),
+                self.payload,
+            )[0],
+            "kind",
+        )
+        self.assertEqual(verify_note([], self.payload)[0], "record")
+
+    def update_fixture(self):
+        """The ledger and Business as they stand before an update of the
+        row: its first note recorded and standing. Returns the update's
+        payload."""
+        entry = ledger_entry(self.row, self.payload, FIRST_ID, None)
+        self.ledger.record("ACT-001", entry)
+        self.fake.notes[FIRST_ID] = record_of(self.payload)
+        return update_payload(
+            one_row(act_row(status="Approved")),
+            entry,
+            AUTHORS,
+        )
+
+    def test_an_update_whose_first_note_is_gone_parks(self):
+        payload = self.update_fixture()
+        del self.fake.notes[FIRST_ID]
+        self.assertEqual(
+            self.land(payload, first=False),
+            Parked("first note missing"),
+        )
+        self.assertEqual(self.fake.inserts_made(), 0)
+
+    def test_an_update_reads_its_first_note_before_the_insert(self):
+        payload = self.update_fixture()
+        self.fake.notes[UPDATE_ID] = record_of(payload, UPDATE_ID)
+        self.fake.inserts.append(
+            (success({"id": UPDATE_ID, "inserted": True}), None),
+        )
+        self.assertEqual(
+            self.land(payload, first=False),
+            Landed(UPDATE_ID, "inserted"),
+        )
+        calls = self.note_calls()
+        self.assertEqual(
+            [verb for verb, _ in calls],
+            ["item", "insert", "item"],
+        )
+        self.assertIn(f"id={FIRST_ID}", calls[0][1])
+        self.assertIn(f"id={UPDATE_ID}", calls[2][1])
+
+    def test_an_update_whose_read_is_refused_or_unclear_stops(self):
+        payload = self.update_fixture()
+        for answer in (fail(403, "denied"), fail(500, "boom"),
+                       (1, "", "timeout"), (0, "not json", "")):
+            self.fake.answers = (
+                lambda program, verb, parameters, answer=answer:
+                answer if verb == "item" else None)
+            landed = self.land(payload, first=False)
+            self.assertIsInstance(landed, Stop, answer)
+        self.assertEqual(self.fake.inserts_made(), 0)
+
+    def test_an_update_s_500_with_an_equal_standing_note_adopts(self):
+        payload = self.update_fixture()
+        self.fake.notes[UPDATE_ID] = record_of(payload, UPDATE_ID)
+        for error in ("Database error 23505: duplicate key", "hook failed"):
+            before = self.fake.inserts_made()
+            self.fake.inserts.append((fail(500, error), None))
+            self.assertEqual(self.land(payload, first=False),
+                             Landed(UPDATE_ID, "adopted"), error)
+            self.assertEqual(self.fake.inserts_made(), before + 1)
+
+    def test_an_update_s_500_with_a_differing_note_parks(self):
+        payload = self.update_fixture()
+        self.fake.notes[UPDATE_ID] = record_of(
+            payload,
+            UPDATE_ID,
+            summary="other",
+        )
+        self.fake.inserts.append((fail(500, "Database error 23505"), None))
+        self.assertEqual(self.land(payload, first=False),
+                         Parked("title held by a different note"))
+
+    def test_update_unclear_answer_that_landed_adopts_once(self):
+        payload = self.update_fixture()
+        self.fake.inserts.append(
+            ((1, "", "Request failed: Timeout"), "payload"),
+        )
+        landed = self.land(payload, first=False)
+        self.assertEqual(
+            (landed.how, self.fake.inserts_made()),
+            ("adopted", 1),
+        )
+
+    def test_an_update_s_unclear_answer_that_did_not_land_stops(self):
+        payload = self.update_fixture()
+        self.fake.inserts.append(((1, "", "Request failed: Timeout"), None))
+        landed = self.land(payload, first=False)
+        self.assertIsInstance(landed, Stop)
+        self.assertIn("nothing landed", str(landed))
+        self.assertEqual(self.fake.inserts_made(), 1)
+
+    def test_a_refused_look_stops_before_any_insert(self):
+        for answer in (fail(500, "boom"), (1, "", "timeout")):
+            self.fake.answers = (
+                lambda program, verb, parameters, answer=answer:
+                answer if verb == "list" else None)
+            self.assertIsInstance(self.land(), Stop)
+        self.assertEqual(self.fake.inserts_made(), 0)
+
+    def test_a_refused_read_back_stops(self):
+        self.fake.inserts.append(
+            (success({"id": FIRST_ID, "inserted": True}), "payload"),
+        )
+        self.fake.answers = lambda program, verb, parameters: (
+            fail(403, "denied") if verb == "item" else None)
+        self.assertIsInstance(self.land(), Stop)
+
+
+class Runs(unittest.TestCase):
+    """The verbs through the seam: `run`, `dry-run` and the refused
+    token (D12, D13, D14)."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.ledger_path = (self.directory / "state" / "ed-import"
+                            / "ledger.json")
+        self.scratch_parent = self.directory / "scratch"
+        self.scratch_parent.mkdir()
+        self.lock = self.directory / "ed-import.lock"
+        self.fake = FakeBusiness()
+        patcher = seam(run_program=self.fake, LEDGER=self.ledger_path,
+                       SCRATCH_PARENT=str(self.scratch_parent), LOCK=self.lock,
+                       ping_operations=self.fake.ping,
+                       load_tabs=lambda path: seven_tabs())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.output = io.StringIO()
+
+    def go(self, *argv, dry=None, tabs=None):
+        """Run one verb and return (exit status, output)."""
+        with contextlib.ExitStack() as stack:
+            if tabs is not None:
+                stack.enter_context(seam(load_tabs=lambda path: tabs))
+            stack.enter_context(contextlib.redirect_stdout(self.output))
+            code = do_run(dry) if dry is not None else main(list(argv))
+        return code, self.output.getvalue()
+
+    def test_a_run_inserts_every_row_and_writes_the_ledger(self):
+        self.fake.inserts += landed_replies(7)
+        code, out = self.go(dry=False)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            out.splitlines()[-1],
+            "run complete: 7 inserted, 0 updated, 0 unchanged, 0 parked",
+        )
+        self.assertEqual(
+            out.splitlines()[0],
+            f"register: {REGISTER_NAME} (7 rows)",
+        )
+        self.assertIn("inserted DEC-001 — DEC-001 subject "
+                      "(00000002-0000-4000-8000-000000000000)", out)
+        self.assertEqual(len(self.fake.notes), 7)
+        self.assertEqual(
+            sorted(Ledger.load(self.ledger_path).entries),
+            sorted(f"{prefix}-001" for prefix, _ in TABS.values()),
+        )
+        self.assertEqual(os.listdir(self.scratch_parent), [])
+
+    def test_a_second_run_has_nothing_to_do_and_calls_nothing(self):
+        self.fake.inserts += landed_replies(7)
+        self.go(dry=False)
+        self.fake.calls.clear()
+        code, out = self.go(dry=False)
+        self.assertEqual((code, out.splitlines()[-1]), (0, "nothing to do"))
+        self.assertEqual(self.fake.verbs(CLIENT_PROGRAM), [])
+
+    def test_a_changed_row_files_exactly_one_update(self):
+        self.fake.inserts += landed_replies(7)
+        self.go(dry=False)
+        tabs = seven_tabs()
+        tabs["Action Items"][1][4] = "Done"              # the Status column
+        self.fake.calls.clear()
+        self.fake.inserts.append(
+            (success({"id": UPDATE_ID, "inserted": True}), "payload"),
+        )
+        code, out = self.go(dry=False, tabs=tabs)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            out.splitlines()[-1],
+            "run complete: 0 inserted, 1 updated, 6 unchanged, 0 parked",
+        )
+        self.assertIn("updated ACT-001 — ACT-001 subject (updated) "
+                      f"({UPDATE_ID})", out)
+        self.assertEqual(self.fake.inserts_made(), 1)
+        # dated with the register's Logged date, not with the run's clock
+        self.assertEqual(self.fake.notes[UPDATE_ID]["date"],
+                         "2026-12-27T20:00:00")
+        entry = Ledger.load(self.ledger_path).get("ACT-001")
+        self.assertEqual(entry["latest"]["sequence"], 1)
+        self.assertEqual(
+            entry["first"]["id"],
+            "00000004-0000-4000-8000-000000000000",
+        )
+        self.fake.calls.clear()
+        code, out = self.go(dry=False, tabs=tabs)  # and nothing again
+        self.assertEqual((code, out.splitlines()[-1]), (0, "nothing to do"))
+        self.assertEqual(self.fake.inserts_made(), 0)
+
+    def test_a_parked_row_fails_the_run(self):
+        tabs = seven_tabs()
+        tabs["Action Items"][1] = act_row(contributor="Nobody")
+        self.fake.inserts += landed_replies(6)
+        code, out = self.go(dry=False, tabs=tabs)
+        self.assertEqual(code, 1)
+        self.assertIn('parked Action Items row 2 (ACT-001): '
+                      'no Author row for contributor "Nobody"', out)
+        self.assertEqual(
+            out.splitlines()[-1],
+            "run complete: 6 inserted, 0 updated, 0 unchanged, 1 parked",
+        )
+        self.assertNotIn("ACT-001", Ledger.load(self.ledger_path).entries)
+
+    def test_a_stop_ends_the_run_and_keeps_what_landed(self):
+        self.fake.inserts += landed_replies(2)
+        self.fake.inserts.append(((1, "", "Request failed: Timeout"), None))
+        self.fake.inserts += landed_replies(4)
+        code, out = self.go(dry=False)
+        self.assertEqual(code, 1)
+        self.assertIn("stop: an unclear answer to the insert of", out)
+        self.assertEqual(
+            out.splitlines()[-1],
+            "run complete: 2 inserted, 0 updated, 0 unchanged, 0 parked",
+        )
+        self.assertEqual(self.fake.inserts_made(), 3)
+        self.assertEqual(len(Ledger.load(self.ledger_path).entries), 2)
+
+    def test_a_refused_account_stops_the_run(self):
+        self.fake.inserts.append((fail(403, "Roles not held"), None))
+        code, out = self.go(dry=False)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "stop: Business refused the ed-import account (HTTP 403)",
+            out,
+        )
+        self.assertEqual(self.fake.inserts_made(), 1)
+        self.assertFalse(self.ledger_path.exists())
+
+    def test_the_start_here_tab_is_named_and_not_imported(self):
+        self.fake.inserts += landed_replies(7)
+        code, out = self.go(dry=False)
+        self.assertEqual(code, 0)
+        self.assertIn("tab not imported: Start Here (2 rows)", out)
+
+    def test_a_dry_run_writes_nothing(self):
+        code, out = self.go(dry=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.fake.inserts_made(), 0)
+        self.assertFalse(self.ledger_path.exists())
+        self.assertEqual(out.count("\nINSERT "), 7)
+        self.assertIn("INSERT ACT-001 — ACT-001 subject\n", out)
+        self.assertIn('"author": "WO"', out)
+        self.assertIn('roles: ["business-team", "business-support"]', out)
+        self.assertEqual(
+            out.splitlines()[-1],
+            "dry run complete: 7 to insert, 0 to update, "
+            "0 unchanged, 0 parked",
+        )
+        self.assertEqual(self.fake.verbs(CLIENT_PROGRAM), ["list"] * 8)
+        self.assertEqual(os.listdir(self.scratch_parent), [])
+
+    def test_dry_run_shows_update_adopt_and_park_and_never_inserts(self):
+        self.fake.inserts += landed_replies(7)
+        self.go(dry=False)
+        tabs = seven_tabs()
+        tabs["Action Items"][1][4] = "Done"              # a changed row
+        # a row whose Logged date will not parse
+        tabs["Decisions"][1] = cells(
+            rid="DEC-001", logged="20 Dec 2026", subject="s",
+            contributor="Charlie")
+        ledger = Ledger.load(self.ledger_path)
+        del ledger.entries["CRE-001"]        # an entry the ledger lost
+        ledger.save()
+        before = self.ledger_path.read_bytes()
+        self.fake.calls.clear()
+        code, out = self.go(dry=True, tabs=tabs)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.fake.inserts_made(), 0)
+        self.assertNotIn("\nINSERT ", out)                 # every row is known
+        self.assertIn("\nUPDATE ACT-001 — ACT-001 subject (updated)\n", out)
+        self.assertIn("\nADOPT CRE-001 — CRE-001 subject\n", out)
+        self.assertIn("PARKED Decisions row 2 (DEC-001): "
+                      "Logged date does not parse: 20 Dec 2026", out)
+        self.assertEqual(
+            out.splitlines()[-1],
+            "dry run complete: 1 to insert, 1 to update, "
+            "4 unchanged, 1 parked",
+        )
+        self.assertEqual(self.ledger_path.read_bytes(), before)
+        self.assertEqual(
+            sorted(self.fake.verbs(CLIENT_PROGRAM)),
+            ["item", "list", "list"],
+        )
+
+    def test_dry_run_shows_update_with_a_missing_first_note_as_a_park(self):
+        self.fake.inserts += landed_replies(7)
+        self.go(dry=False)
+        tabs = seven_tabs()
+        tabs["Action Items"][1][4] = "Done"
+        del self.fake.notes["00000004-0000-4000-8000-000000000000"]
+        self.fake.calls.clear()
+        code, out = self.go(dry=True, tabs=tabs)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "PARKED Action Items row 2 (ACT-001): first note missing",
+            out,
+        )
+        self.assertEqual(self.fake.inserts_made(), 0)
+
+    def test_a_dry_run_with_nothing_to_do_says_so(self):
+        self.fake.inserts += landed_replies(7)
+        self.go(dry=False)
+        self.fake.calls.clear()
+        code, out = self.go(dry=True)
+        self.assertEqual((code, out.splitlines()[-1]), (0, "nothing to do"))
+        self.assertEqual(self.fake.verbs(CLIENT_PROGRAM), [])
+
+    def test_a_dry_run_with_only_parked_rows_prints_them_and_exits_1(self):
+        tabs = register(**{"Action Items": [list(HEADERS),
+                                            act_row(logged="yesterday")]})
+        code, out = self.go(dry=True, tabs=tabs)
+        self.assertEqual(code, 1)
+        self.assertIn("PARKED Action Items row 2 (ACT-001): "
+                      "Logged date does not parse: yesterday", out)
+        self.assertEqual(
+            out.splitlines()[-1],
+            "dry run complete: 0 to insert, 0 to update, "
+            "0 unchanged, 1 parked",
+        )
+        # nothing to file: no palette read, no call at all
+        self.assertEqual(self.fake.verbs(CLIENT_PROGRAM), [])
+        code, out = self.go("run", tabs=tabs)
+        self.assertEqual(code, 1)
+        self.assertIn("parked Action Items row 2 (ACT-001): "
+                      "Logged date does not parse: yesterday", out)
+        self.assertEqual(
+            out.splitlines()[-1],
+            "run complete: 0 inserted, 0 updated, 0 unchanged, 1 parked",
+        )
+        self.assertEqual(self.fake.verbs(CLIENT_PROGRAM), [])
+
+    def test_a_dry_run_does_not_ping_on_a_refused_token(self):
+        self.fake.rclone["lsf"] = (1, "",
+                                   "couldn't fetch token: invalid_grant")
+        code, out = self.go(dry=True)
+        self.assertEqual((code, self.fake.pings), (1, []))
+        self.assertIn("Google refused the rclone token", out)
+        self.assertIn("not pinged from a dry run", out)
+
+    def test_refused_token_pings_once_and_leaves_everything_as_it_was(self):
+        self.fake.rclone["lsf"] = (
+            1, "",
+            "2026/12/28 10:00:00 couldn't fetch token: "
+            "invalid_grant 400\nMaybe the token expired")
+        self.ledger_path.parent.mkdir(parents=True)
+        self.ledger_path.write_text('{"ACT-001": {}}', encoding="utf-8")
+        code, out = self.go("run")
+        self.assertEqual((code, self.fake.verbs(CLIENT_PROGRAM)), (1, []))
+        self.assertEqual(len(self.fake.pings), 1)
+        ping = self.fake.pings[0]
+        for wanted in ("Google refused the rclone token",
+                       "nothing was imported",
+                       "rclone config reconnect gdrive:", "macnod",
+                       "couldn't fetch token: invalid_grant 400"):
+            self.assertIn(wanted, ping)
+        self.assertNotIn("Maybe the token expired", ping)
+        self.assertEqual(
+            self.ledger_path.read_text(encoding="utf-8"),
+            '{"ACT-001": {}}',
+        )
+        self.assertEqual(os.listdir(self.scratch_parent), [])
+        self.assertIn(
+            "the register could not be read: Google refused the rclone token "
+            "while listing gdrive:family/ted. Nothing was imported.",
+            out,
+        )
+
+    def test_any_other_rclone_failure_is_kind_other_and_pings_nothing(self):
+        self.fake.rclone["copyto"] = (7, "",
+                                      "transfer failed: connection reset")
+        code, out = self.go("run")
+        self.assertEqual((code, self.fake.pings), (1, []))
+        self.assertIn("rclone failed while exporting", out)
+        self.assertIn("transfer failed: connection reset", out)
+        self.fake.rclone["lsf"] = (1, "", "connection refused")
+        with self.assertRaises(ReadFailure) as caught:
+            fetch_register(self.scratch_parent)
+        self.assertEqual(
+            (caught.exception.kind, caught.exception.stderr),
+            ("other", ""),
+        )
+
+    def test_the_register_is_chosen_by_its_stem(self):
+        old = "Data UI — Master Project Register [old].xlsx"
+        for names, found in ((["Other sheet.xlsx"], 0),
+                             ([REGISTER_NAME, old], 2), ([], 0)):
+            self.fake.rclone["lsf"] = (0, "\n".join(names) + "\n", "")
+            with self.assertRaises(ReadFailure) as caught:
+                fetch_register(self.scratch_parent)
+            self.assertTrue(str(caught.exception).startswith(
+                f"{found} files in {REMOTE_DIR} are named"), names)
+        self.fake.rclone["lsf"] = (
+            0, "notes.docx\nArt\n" + REGISTER_NAME + "\n", "")
+        self.assertEqual(fetch_register(self.scratch_parent), REGISTER_NAME)
+        self.assertIn(
+            ("rclone", "copyto", (f"{REMOTE_DIR}/{REGISTER_NAME}",
+                    str(self.scratch_parent / "register.xlsx"))),
+            self.fake.calls,
+        )
+
+    def test_a_title_without_the_stem_does_not_match(self):
+        self.fake.rclone["lsf"] = (
+            0, "Copy of Data UI — Master Project Register.xlsx\n", "")
+        with self.assertRaises(ReadFailure):
+            fetch_register(self.scratch_parent)
+
+    def test_the_lock_is_non_blocking(self):
+        held = take_lock(self.lock)
+        self.assertIsNotNone(held)
+        try:
+            code, out = self.go("run")
+            self.assertEqual(
+                (code, out),
+                (0, "ed-import: another run holds the lock; nothing done.\n"),
+            )
+            self.assertEqual(self.fake.calls, [])
+        finally:
+            os.close(held)
+        self.fake.rclone["lsf"] = (1, "", "connection refused")   # free again
+        self.assertEqual(self.go("run")[0], 1)
+
+    def test_a_usage_error_exits_2(self):
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as caught:
+            main(["frobnicate"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_the_scratch_directory_is_removed_on_every_exit(self):
+        self.fake.rclone["lsf"] = (1, "", "connection refused")
+        code, out = self.go("run")
+        self.assertEqual(code, 1)
+        self.assertEqual(os.listdir(self.scratch_parent), [])
+
+
+class Seams(unittest.TestCase):
+    """D1, D13, D15."""
+
+    def test_openpyxl_is_not_imported_at_module_level(self):
+        self.assertNotIn("openpyxl", sys.modules)
+
+    def test_run_program_reports_a_program_that_cannot_start(self):
+        code, out, err = run_program(
+            [str(Path(tempfile.gettempdir()) / "no-such-program-xyz")])
+        self.assertEqual((code, out), (127, ""))
+        self.assertTrue(err)
+
+    def test_the_header_comment_is_the_reference(self):
+        text = Path(__file__).read_text(encoding="utf-8")
+        header = text.split("import argparse")[0]
+        for wanted in ("What it never does", "BACKLOG_CREDS",
+                       "AI_IDENTITY_REGISTRY",
+                       "ledger.json", "ed-import.lock", "selftest", "dry-run"):
+            self.assertIn(wanted, header)
+
+
+def selftest():
+    """The script's own tests: exit 0 when they pass."""
+    suite = unittest.defaultTestLoader.loadTestsFromModule(
+        sys.modules[__name__],
+    )
+    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
+    print(
+        f"selftest: {result.testsRun} tests, {len(result.failures)} failures, "
+              f"{len(result.errors)} errors",
+    )
+    return 0 if result.wasSuccessful() else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="ed-import",
+        description="Bring each row of Ed's Master Project Register into "
+                    "Data UI Business as a journal note on the item "
+                    f"{ITEM_TITLE}. The header comment of this script is "
+                    "its reference.",
+        epilog="Exit 0 when every row was filed, unchanged or adopted; 1 when "
+               "any row is parked, the register could not be read, or an "
+               "answer was unclear; 2 on a usage error.")
+    parser.add_argument("verb", choices=("run", "dry-run", "selftest", "help"),
+                        help="run: one import cycle; dry-run: the same reads "
+                             "and none of the writes; selftest: the script's "
+                             "own tests; help: this text")
+    args = parser.parse_args(argv)
+    if args.verb == "help":
+        parser.print_help()
+        return 0
+    if args.verb == "selftest":
+        return selftest()
+    if args.verb == "dry-run":
+        return do_run(dry=True)
+    return cmd_run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

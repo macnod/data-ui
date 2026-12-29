@@ -89,6 +89,15 @@ SCRIPT_CANONICAL_ROOT="$(dirname "$(dirname "$(readlink -f "$0")")")"
 source "${SCRIPT_CANONICAL_ROOT}/scripts/lib/checkout.sh" \
     || { echo "ERROR: cannot source ${SCRIPT_CANONICAL_ROOT}/scripts/lib/checkout.sh" >&2; exit 1; }
 
+# The deployment's Model Bank client and row sync (modelbank_sync_rows
+# and its two callers' helpers), sourced the same way: after every
+# deployment of a canonical model its Model Bank row is brought to the
+# deployed code, from the call sites in deploy_selected,
+# staging_update_child and staging_activate_modelbank.
+# shellcheck source=scripts/lib/modelbank.sh
+source "${SCRIPT_CANONICAL_ROOT}/scripts/lib/modelbank.sh" \
+    || { echo "ERROR: cannot source scripts/lib/modelbank.sh" >&2; exit 1; }
+
 function profile_dir {
     echo "${HOST_STATE_DIR}/${1}"
 }
@@ -387,7 +396,13 @@ deploy <model-name> [--from REMOTE/BRANCH]
     runs and Model Bank workers. Deployment state (manifests,
     ports.lock, secrets, orphaned candidates, recovery records) lives
     in \$DEPLOY_STATE_DIR (default \$DATA_UI_STATE/deploy), outside
-    every repository.
+    every repository. After both health gates a deploy of a canonical
+    model (models/<name>.lisp, no MODEL_FILE) brings its Model Bank
+    row to the deployed code through Model Bank's REST API as the
+    account in \$DATA_UI_STATE/modelbank-sync.env — the old-code note
+    first, the row created when there is none — and prints the
+    outcome before the closing summary without changing the deploy's
+    result; without that file the step is skipped.
 
 deploy-bootstrap
     Bootstrap-only production mode: create/validate the production
@@ -463,8 +478,11 @@ staging modelbank-running
     activates separately via activate-modelbank, which takes both
     locks itself, restarts the unit, verifies journal/loopback/Swank
     identity, and with --expose restores the originally recorded
-    exposure. modelbank-orphans is a read-only report;
-    modelbank-running is the private drain query. Routine profile /
+    exposure. update then does the same for every restarted profile's
+    model and activate-modelbank for Model Bank's own row after its
+    restart verifies: each brings the model's Model Bank row to the
+    deployed code, as deploy does. modelbank-orphans is a read-only
+    report; modelbank-running is the private drain query. Routine profile /
     e-demo / demo / named repl/db/psql commands route to the staging
     checkout automatically and never fetch; snapshot stg: addresses
     route too; dev: and prd: never do.
@@ -4626,6 +4644,23 @@ function deploy_selected {
         write_release_record
     fi
     report_recovery_records
+    if [[ "$DEPLOY_HANDOFF_KIND" == "none" ]]; then
+        # A deploy of a canonical model (models/<name>.lisp at the
+        # deployed SHA) is a writer in Model Bank: the model's row is
+        # brought to the deployed code — the old-code note first, the
+        # row created when there is none — and the outcome prints here,
+        # beside the publication verdict, after both gates and the
+        # promotion. The step never fails the deploy and skips itself
+        # without its credentials file. A handoff deploy (MODEL_FILE)
+        # takes its code from a row, which is the source, not a
+        # target; a dry run returned above.
+        local origin="the deployment of ${NAME} from"
+        origin+=" ${ENVELOPE_REMOTE}/${ENVELOPE_BRANCH}"
+        origin+=" @ ${DEPLOY_FULL_SHA:0:12}"
+        modelbank_sync_rows "$(printf '%s\t%s\t%s\t%s\t%s\t%s' \
+            "$NAME" "$DEPLOY_CHECKOUT" "$DEPLOY_FULL_SHA" \
+            "models/${MODEL_NAME}.lisp" "$origin" "https://${DOMAIN}")" || true
+    fi
     site_report_publication
     echo
     echo "Deployed ${RELEASE_NAME}."
@@ -9352,9 +9387,14 @@ function staging_restart_profiles {
     # `sudo systemctl restart` (never enable --now, never lifecycle
     # stop/start, never reset/delete verbs). Disabled and stopped
     # profiles stay as they are. Gate each restart before the next: the
-    # first profile is the canary and there is no second pass.
+    # first profile is the canary and there is no second pass. The
+    # profiles that passed their gate are left in
+    # STAGING_RESTARTED_PROFILES for the caller: a staging update
+    # brings each one's model row in Model Bank to the deployed code,
+    # once every gate has passed.
     local -a units=()
     local line unit state name
+    STAGING_RESTARTED_PROFILES=()
     while read -r line; do
         [[ "$line" == dataui@*.service* ]] || continue
         unit=$(awk '{print $1}' <<<"$line")
@@ -9380,6 +9420,7 @@ function staging_restart_profiles {
         staging_gate_profile_restart "$name"
         restarted+=("$name")
     done
+    STAGING_RESTARTED_PROFILES=("${restarted[@]}")
     echo "Restarted (all gates passed): ${restarted[*]}"
 }
 
@@ -9496,6 +9537,16 @@ function staging_update_child {
     echo "Pre-warm complete in $(( SECONDS - warm_start ))s."
     staging_install_ops
     staging_restart_profiles
+    # Every restarted profile's model row in Model Bank is brought to
+    # the deployed code — once, after the last gate, so a failed gate
+    # (which ends the update above) leaves no outcome unreported. Model
+    # Bank itself is quiesced, still on its previous code, and is
+    # spoken to at its loopback port; its own row waits for
+    # activate-modelbank. Without the credentials file this is one
+    # skipped line, and the flow is what it was.
+    modelbank_sync_staging_profiles "${remote}/${branch}" "$sha" \
+        ${STAGING_RESTARTED_PROFILES[@]+"${STAGING_RESTARTED_PROFILES[@]}"} \
+        || true
     echo
     echo "Staging update complete."
     echo "  staging SHA:      ${sha}"
@@ -9732,6 +9783,14 @@ function staging_activate_modelbank {
         write_modelbank_activation_state \
             "$original" activated "${MB_STATE_target:--}" "$head"
         echo "modelbank activated at ${head} (phase=activated)."
+        # Model Bank's own row is brought to the code its restarted
+        # unit now runs — the staging HEAD, verified above — the way
+        # every restarted profile's row is after a staging update. It
+        # is reached at its loopback port: the unit is up and the
+        # exposure below has not run yet. Never fails the activation.
+        modelbank_sync_rows "$(printf 'modelbank\t%s\t%s\t%s\t%s\t' \
+            "$STAGING_CHECKOUT" "$head" "models/modelbank.lisp" \
+            "staging activate-modelbank @ ${head:0:12}")" || true
     fi
     trap - EXIT INT TERM
     if [[ "$mode" == "expose" ]]; then

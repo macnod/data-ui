@@ -1518,6 +1518,20 @@ tests/fk-eq-tests.lisp — load it first)."
     (explain! results)
     (when collect results)))
 
+(defun run-filter-reach-tests (&optional collect)
+  "Filter reachability tests: a cross-type filter row naming a type
+outside the listed type's :main view :tables is a validation error
+naming the spelling that stands in for it — through valid-filters,
+be-list and be-id — on the filter-reach-test fixture (seeded by
+seed-filter-reach-fixture, defined in tests/filter-reach-tests.lisp —
+load it first)."
+  (load (u:join-paths *package-root* "tests" "filter-reach-tests.lisp"))
+  (let ((results
+          (with-model "filter-reach-test" #'seed-filter-reach-fixture
+            (run 'filter-reach-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-children-tests (&optional collect)
   "Embedded child region tests (plan 02). Compile probes run bare
 (against returned models, never set-model); the DB / RBAC / wire
@@ -1693,6 +1707,20 @@ already loaded) so in-image runs see the suite."
     (explain! results)
     (when collect results)))
 
+(defun run-cascade-delete-tests (&optional collect)
+  "Cascade-delete row-resource removal tests on the
+  cascade-delete-test fixture: a row taken by a foreign-key cascade
+  loses its resources row in the same DELETE statement, and the
+  dui_delete_row_resource trigger stands on every owner table.
+  cascade-delete-tests.lisp is loaded first (harmless when already
+  loaded) so in-image runs see the suite."
+  (load (u:join-paths *package-root* "tests" "cascade-delete-tests.lisp"))
+  (let ((results
+          (with-model "cascade-delete-test" nil
+            (run 'cascade-delete-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-request-serialization-tests (&optional collect)
   "Interim request-serialization gate tests (todo \"Interim request
 serialization\" in the Data UI Backlog): at most one dispatched
@@ -1864,6 +1892,22 @@ tests/modelbank-notes-tests.lisp - load it first)."
     (explain! results)
     (when collect results)))
 
+(defun run-modelbank-canonical-tests (&optional collect)
+  "The Canonical checkbox on a Model Bank model row
+(modelbank-canonical-tests.lisp). The pure suite reads
+models/modelbank.lisp — compiled bare, and the wire under a
+*compiled-model* binding of that compile — so it needs no fixture and
+no database; the deploy suite runs on schema-evolution-test and reuses
+the se- helpers of schema-evolution-tests.lisp, loaded earlier by
+data-ui.asd."
+  (let ((results
+          (append
+            (run 'modelbank-canonical-pure)
+            (with-model "schema-evolution-test" nil
+              (run 'modelbank-canonical-deploy)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-time-zone-tests (&optional collect)
   "Caller time zones (backlog item \"Time zone\"; tests/time-zone-tests.lisp).
   The conversion core runs bare, against the system zone repository the
@@ -1984,6 +2028,7 @@ groups."
                    ("public-metadata" . run-public-metadata-tests)
                    ("app-shell"      . run-app-shell-tests)
                    ("fk-eq"          . run-fk-eq-tests)
+                   ("filter-reach"   . run-filter-reach-tests)
                    ("children"       . run-children-tests)
                    ("action-log"     . run-action-log-tests)
                    ("api-type-roles-access" . run-api-type-roles-access-tests)
@@ -1996,6 +2041,7 @@ groups."
                    ("render-cost"   . run-render-cost-tests)
                    ("rest"          . run-rest-tests)
                    ("reset-tables"  . run-reset-tables-tests)
+                   ("cascade-delete" . run-cascade-delete-tests)
                    ("request-serialization" . run-request-serialization-tests)
                    ("id-array"      . run-id-array-tests)
                    ("insert-unknown-key" . run-insert-unknown-key-tests)
@@ -2013,7 +2059,8 @@ groups."
                    ("time-zone"     . run-time-zone-tests)
                    ("model-fault"   . run-model-fault-tests)
                    ("settings-row"  . run-settings-row-tests)
-                   ("log-severity"  . run-log-severity-tests))
+                   ("log-severity"  . run-log-severity-tests)
+                   ("modelbank-canonical" . run-modelbank-canonical-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

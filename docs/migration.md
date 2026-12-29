@@ -22,8 +22,8 @@ The reason each step is there, the staging and restore notes, and what a `:defau
 Every recipe on this page rests on four engine facts, verified in `lisp/model.lisp` and `lisp/database.lisp`:
 
 - `set-model` compiles the file on disk, and when a model is already loaded it first runs `reset-tables`, dropping every user table of the loaded model. The drop is guarded by `(when *compiled-model* …)` — a fresh process (no model compiled yet) skips it. The reset also deletes the dropped tables' row resources first — one pre-drop statement over the row-resourced set derived from the compiled model (the same `:id` → `:resources` fields that generated the FKs), so a warm `set-model` no longer orphans them. Resources orphaned before this fix are not cleaned here: the sweep items own those.
-- `heal-model` re-runs `set-model`'s idempotent tail against the already-compiled model: create missing tables, re-create missing indexes, add missing nullable columns and report the rest of the drift, ensure roles, add resources. It never drops or rewrites a table, a row, a row's roles or a membership, with one removal besides: on a type's resource, a role the model no longer declares in `:type-roles` is detached (`add-type-roles`; never `admin`, never a row's roles). And it cannot load a different model file — it has no argument. Same model only.
-- `create-tables` probes `information_schema` per table. A missing table is created whole, with its triggers and indexes. A table that already stands is reconciled with the compiled model in two add-only steps: each column the model declares and the table lacks is added (`alter table … add column` — nullable, with its default and, for a `:target` field, its foreign key) and every row stays; then each index the model declares and the table lacks — the identity index and the sort indexes — is created (`create [unique] index if not exists`, `ensure-indexes`), once the column adds are done. Nothing else about an existing table is changed: a changed column type or nullability, a leftover column, a missing unique or foreign-key constraint, and an identity index that stands shaped differently from the model's are reported, never applied (the list is in [What the reload adds, and what it reports](#what-the-reload-adds-and-what-it-reports)). An index that exists under its name is never rewritten: `create index if not exists` skips it even when its column list changed. An index statement that fails — its column is absent, or a unique index meets duplicate rows — is logged at debug level (`ensure-indexes`, state `index skipped`) and the pass goes on. The seven rbac-owned base tables — `users`, `roles`, `permissions`, `resources` and their three join tables — are neither added to nor reported: rbac initializes them, and they intentionally differ from the base model; only their missing indexes are created. `settings` and the other built-ins are Data UI's own and are reconciled like any other table.
+- `heal-model` re-runs `set-model`'s idempotent tail against the already-compiled model: create missing tables, re-create missing indexes, add missing nullable columns and report the rest of the drift, restore the row-resource delete trigger on the tables that lack it, ensure roles, add resources. It never drops or rewrites a table, a row, a row's roles or a membership, with one removal besides: on a type's resource, a role the model no longer declares in `:type-roles` is detached (`add-type-roles`; never `admin`, never a row's roles). And it cannot load a different model file — it has no argument. Same model only.
+- `create-tables` probes `information_schema` per table. A missing table is created whole, with its triggers and indexes. A table that already stands is reconciled with the compiled model in two add-only steps: each column the model declares and the table lacks is added (`alter table … add column` — nullable, with its default and, for a `:target` field, its foreign key) and every row stays; then each index the model declares and the table lacks — the identity index and the sort indexes — is created (`create [unique] index if not exists`, `ensure-indexes`), once the column adds are done. Last, the row-resource delete trigger: its function is created or replaced once per pass, and the `dui_delete_row_resource` trigger is created on every table whose rows own a resources row and that lacks it ([Row-resource delete triggers](#row-resource-delete-triggers)) — the one other change an existing table takes. Nothing else about an existing table is changed: a changed column type or nullability, a leftover column, a missing unique or foreign-key constraint, and an identity index that stands shaped differently from the model's are reported, never applied (the list is in [What the reload adds, and what it reports](#what-the-reload-adds-and-what-it-reports)). An index that exists under its name is never rewritten: `create index if not exists` skips it even when its column list changed. An index statement that fails — its column is absent, or a unique index meets duplicate rows — is logged at debug level (`ensure-indexes`, state `index skipped`) and the pass goes on. The seven rbac-owned base tables — `users`, `roles`, `permissions`, `resources` and their three join tables — are neither added to nor reported: rbac initializes them, and they intentionally differ from the base model; only their missing indexes are created. `settings` and the other built-ins are Data UI's own and are reconciled like any other table.
 - A snapshot restore replaces the entire `public` schema (`DROP SCHEMA public CASCADE; CREATE SCHEMA public`), then `pg_restore`s the dump, re-stamps the destination's admin password, and runs the automatic post-restore orphan sweep (deleting restore-carried orphan `resources` rows; a NOT-SAFE verdict exits nonzero with the database still the dump — see `docs/snapshots.md` → the orphan-sweep section). Snapshots carry data and files, never code. Each restore saves the destination's pre-restore state to the `<name>-prerestore` slot and can be undone by restoring that.
 
 Consequences:
@@ -42,7 +42,7 @@ Consequences:
 
 A third key, `:removed`, rides the report when — and only when — the pass detached a role from a type resource. `add-type-roles`, which runs after `create-tables` in the same tail, reconciles each type resource to the model's `:type-roles`: a declared role the resource lacks is attached, and a role the type neither declares nor is `admin` is detached. Each detachment is one entry, `(:kind :type-role :type-key … :resource-name … :role …)`, and needs no hand SQL — the removal is the work. Each is logged once as a **warning** under `in=add-type-roles`, state `removed type role`, naming the type and the role: in the log's jsonl `"in":"add-type-roles","state":"removed type role",…` at severity `warn`. No such line means nothing was detached, which is what a database that matches its model says.
 
-**Added, no SQL needed.** On a table that already stands (any Data UI-managed table: user types, joiners, `:settings` and the other built-ins), every model field whose column the table lacks, provided the field is nullable, is not the primary key, and has one of the six column types (`text`, `integer`, `real`, `boolean`, `uuid`, `timestamp`). The column arrives nullable: existing rows read the declared default, or NULL when there is none. A nullable `:target` field arrives as column and foreign key in one statement, with its declared `ON DELETE` action, and its target type may be declared anywhere — `type-ddl-order` creates a new target table before the table that references it. A missing table (a new type, a new joiner) is still created whole with its triggers and indexes. So is a missing index, on any table that stands — the rbac-owned base tables included: `ensure-indexes` runs the model's identity index and sort indexes after the column adds, so the sort index of a field added in the same pass is built with it. The first pass that finds an index missing builds it, and a build holds a `SHARE` lock on its table — writes to that table wait, reads do not — for as long as it takes: a longer start-up, which runs before the web server listens, or a pause in that table's writes when `heal-model` runs on a live image.
+**Added, no SQL needed.** On a table that already stands (any Data UI-managed table: user types, joiners, `:settings` and the other built-ins), every model field whose column the table lacks, provided the field is nullable, is not the primary key, and has one of the six column types (`text`, `integer`, `real`, `boolean`, `uuid`, `timestamp`). The column arrives nullable: existing rows read the declared default, or NULL when there is none. A nullable `:target` field arrives as column and foreign key in one statement, with its declared `ON DELETE` action, and its target type may be declared anywhere — `type-ddl-order` creates a new target table before the table that references it. A missing table (a new type, a new joiner) is still created whole with its triggers and indexes. So is a missing index, on any table that stands — the rbac-owned base tables included: `ensure-indexes` runs the model's identity index and sort indexes after the column adds, so the sort index of a field added in the same pass is built with it. The first pass that finds an index missing builds it, and a build holds a `SHARE` lock on its table — writes to that table wait, reads do not — for as long as it takes: a longer start-up, which runs before the web server listens, or a pause in that table's writes when `heal-model` runs on a live image. The row-resource delete trigger is added in the same pass and the same way — on every table whose rows own a resources row, with its function — a short catalog write per table that rewrites no row ([Row-resource delete triggers](#row-resource-delete-triggers)).
 
 **Reported, left for hand SQL.** Each entry carries `:type-key`, `:table`, and `:field` / `:column` where they apply, expected and actual values, and a `:hint`.
 
@@ -80,12 +80,72 @@ which keeps every row's wall-clock value: the old text was already a zone-less U
     ALTER TABLE usage ALTER COLUMN usage_when TYPE text
       USING to_char(usage_when, 'YYYY-MM-DD"T"HH24:MI:SS')
 
+## Row-resource delete triggers
+
+A row of an ordinary table owns a `resources` row: its `id` is `references resources(id) on delete cascade`, and `resource_roles` cascades from the resource. A `DELETE` that took such a row by a foreign-key cascade — an item whose notes and plans reference it — used to take the row and leave that resource standing with its role links, one orphan per cascaded row: `be-delete` with `:delete :auto` removes only the deleted record's own resource, and nothing walked the cascade. Since backlog item "Fix cascade deletes leaving orphan resources" the database does it itself, in the same statement.
+
+`create-tables` creates or replaces one function, once per pass, before its table loop — a trigger can be created only on a function that exists:
+
+```sql
+create or replace function public.dui_delete_row_resource()
+returns trigger language plpgsql as $$
+begin
+    delete from public.resources where id = old.id;
+    return old;
+end;
+$$;
+```
+
+Then, after each type's new-table or standing-table branch, it creates one `AFTER DELETE` row trigger named `dui_delete_row_resource` on that type's table when the type's `:id` targets `:resources` — every ordinary `rt_` table and the built-ins `secrets`, `saved_views`, `tokens`, `usage` and `styling` — and `pg_trigger` lacks the trigger on that relation. No trigger goes on `users`, `settings`, the RBAC tables or a joiner: none owns a resource. PostgreSQL decides which rows a statement removes, at any cascade depth and along any number of paths, so the trigger runs once per deleted row, whichever way the row went — `be-delete`'s `:auto` arm, a custom `:delete` function (`:users`: a user's secrets and saved views go with the user), a usage purge, `delete-by-id`, direct SQL. A resource deleted first finds its row already gone and a row deleted first finds its resource already gone; neither order errors.
+
+Four things it does not do:
+
+- **`SET NULL` is not a cascade.** A row kept by `on delete set null` — a reminder that outlives its item, the `:usage` actor reference — is not deleted, so no trigger fires for it, and it keeps its resource and its role links.
+- **`DROP` and `TRUNCATE` fire no row triggers.** `reset-tables` deletes the dropped tables' row resources before its drops for that reason; neither is this trigger's work.
+- **It sweeps nothing.** An orphan that predates the trigger stands until `orphan-sweep` removes it. The trigger stops new orphans; it does not remove old ones.
+- **It repairs absence only.** The pass checks that a trigger named `dui_delete_row_resource` stands on the relation. One disabled or reshaped by hand is left exactly as it is, and the check below reads that owner uncovered.
+
+The installation reaches existing tables because it is idempotent DDL the pass runs every time. A database that predates the trigger — every deployed app at the upgrade, and a dump taken before it once restored — gains the function and every trigger at its next pass: a fresh process's `set-model` at every start (the restart a deploy is), or `heal-model` on a live image. Never `set-model` on a live image for this — its `reset-tables` drops the loaded model's tables. Neither the function nor a trigger is an entry in the report, and a warm pass returns `(:added nil :drift nil)`: the report does not say whether the triggers stand — the per-database check below does.
+
+**The per-database check.** One statement — the same text the test suite runs, in `tests/cascade-delete-tests.lisp` — reads every owner table and whether its trigger stands: by name, on that relation, not internal, enabled, a row `AFTER DELETE` trigger, on the one function. Run it through `scripts/data-ui psql` on each app after the restart that deploys the item; every owner must read `t`:
+
+```sql
+select c.conrelid::regclass as owner,
+       exists (select 1 from pg_trigger t
+               where t.tgrelid = c.conrelid
+                 and t.tgname = 'dui_delete_row_resource'
+                 and not t.tgisinternal and t.tgenabled = 'O'
+                 and t.tgtype = 9
+                 and t.tgfoid = to_regprocedure(
+                       'public.dui_delete_row_resource()')) as covered
+from pg_constraint c
+join pg_attribute a  on a.attrelid  = c.conrelid  and a.attnum  = c.conkey[1]
+join pg_attribute fa on fa.attrelid = c.confrelid and fa.attnum = c.confkey[1]
+where c.contype = 'f' and c.connamespace = 'public'::regnamespace
+  and c.confrelid = 'public.resources'::regclass
+  and array_length(c.conkey, 1) = 1
+  and a.attname = 'id' and fa.attname = 'id' and c.confdeltype = 'c'
+order by 1;
+```
+
+The function is read with `to_regprocedure`, never a `::regprocedure` cast. On a database without the function the cast raises an error instead of answering, and a missing function is one of the states this check exists to find — an app not yet restarted, an older dump restored onto a live image. `to_regprocedure` answers NULL there, and every owner reads `f`. `f` on a database that has the function names a table without its trigger: one left standing by a type the model no longer declares, which no pass visits because `create-tables` walks the compiled model's types, until hand SQL drops it or gives it the trigger — or a trigger disabled by hand.
+
+"Exactly one per owner, and none elsewhere" is a second statement; its rows must be the first statement's owners and no others:
+
+```sql
+select t.tgrelid::regclass as owner, count(*) as triggers
+from pg_trigger t
+where t.tgname = 'dui_delete_row_resource' and not t.tgisinternal
+group by t.tgrelid
+order by 1;
+```
+
 ## Which reload call, when
 
 Situation → call:
 
 - **Fresh process, changed model file** (the migration path): `(set-model "backlog")`. No model is compiled, so the drop is skipped; `create-tables` creates the missing tables, adds the missing nullable columns and creates the missing indexes, and its report is `set-model`'s second value; hand SQL finishes what the report names.
-- **Live image, same model, drift to heal** (after a restore onto a running image, or engine code gained a new system table): `(heal-model)`. Catches the schema up to the compiled model without dropping anything — missing tables created, missing nullable columns re-added, missing indexes re-created — and returns the same report.
+- **Live image, same model, drift to heal** (after a restore onto a running image, or engine code gained a new system table): `(heal-model)`. Catches the schema up to the compiled model without dropping anything — missing tables created, missing nullable columns re-added, missing indexes re-created, the row-resource delete triggers restored — and returns the same report.
 - **Live image, changed model file**: restart the process, then `set-model` (the fresh-process case). There is no one-call path today: `heal-model` takes no file argument. A second `set-model` in the live image drops the loaded model's tables, restored rows included.
 - **Just re-reading the same file after an edit that keeps all tables and columns**: a restart is still the safe answer. `heal-model` alone does not re-read the file; a bare `set-model` on a live image drops the tables.
 
@@ -161,7 +221,7 @@ A `prd:` restore ends in a fresh process as well, so no `heal-model` follows it.
 
 `snapshots.md` says "Postgres up, REPL down — never drop `public` under a live REPL connection pool". In practice (verified by repeated use on the dev image), restoring into a running Slime-connected REPL works: the restore drops and rebuilds `public` under the app's connection pool, and the image carries on. The documented caution dates from before that was exercised. Two real effects to plan around:
 
-- **Everything the dump predates vanishes** — tables and RBAC rows introduced by newer engine code (the `usage` table after the action-log work, for example). A dump taken before backlog item "Time zone" also brings `usage_when` back as `text`, which the same call converts again. That is what `(heal-model)` is for; run it after any restore onto a live image. Never `set-model` there — its `reset-tables` drops the loaded model's user tables, the just-restored rows included. (A fresh process needs neither: the nil guard skips the drop at startup.) `heal-model` returns the same report as a fresh `set-model`: the tables and columns it had to re-create are under `:added`, and anything else it found out of step — a column the dump predates that is NOT NULL, say — is under `:drift`, for hand SQL.
+- **Everything the dump predates vanishes** — tables and RBAC rows introduced by newer engine code (the `usage` table after the action-log work, for example). A dump taken before backlog item "Time zone" also brings `usage_when` back as `text`, which the same call converts again. A dump taken before backlog item "Fix cascade deletes leaving orphan resources" brings back no `dui_delete_row_resource` function and no trigger of that name — the restore replaced the schema — so until the same call runs, a cascade delete leaves orphan resources again ([Row-resource delete triggers](#row-resource-delete-triggers)). That is what `(heal-model)` is for; run it after any restore onto a live image. Never `set-model` there — its `reset-tables` drops the loaded model's user tables, the just-restored rows included. (A fresh process needs neither: the nil guard skips the drop at startup.) `heal-model` returns the same report as a fresh `set-model`: the tables and columns it had to re-create are under `:added`, and anything else it found out of step — a column the dump predates that is NOT NULL, say — is under `:drift`, for hand SQL.
 - **The live image is now serving the old compiled model against the restored schema.** Restoring does not recompile anything. Same-model drift → `heal-model`; changed model file → restart into the dev recipe above.
 
 Also note the shape `snapshots.md` recommends for dev restores — "quit the REPL, keep Postgres up via `scripts/data-ui db`, restore" — cannot hand the data to a REPL afterwards: `repl` refuses to start while `db`'s Postgres holds 5444, and `db` removes the volume on exit. Either restore onto the live REPL (as above) or use the fresh-REPL order of the dev recipe (start `repl` first, then restore into it).

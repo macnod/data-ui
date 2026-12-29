@@ -2862,12 +2862,53 @@ Expected a value of type ~s~a."
                       type-key field-key field-type got))))
         (report-ve "valid-filter" err)))))
 
+(defun filter-tuple-type-joinable (type-key tuple-type-key)
+  ":private: T when a cross-type filter row naming TUPLE-TYPE-KEY can
+be compared on a list of TYPE-KEY: the tuple type is a member of the
+listed type's :main view :tables, the set phase-a-join-sql joins. The
+mirror of filters-require-join-p, which forces the join SQL on any
+cross-type row: add-where-clause qualifies the row's column with the
+tuple type's table whether or not the view joined it, so a NIL here
+means PostgreSQL raises 42P01 (missing FROM-clause entry). The set
+holds the listed type itself (enrich-views defaults a type's view to
+(:main (:tables (<type-key>))), so a same-type row is a member by
+construction."
+  (member tuple-type-key
+    (u:tree-get *compiled-model* type-key :views :main :tables)
+    :test #'eq))
+
+(defun filter-supported-spelling (type-key unjoined-type-key)
+  ":private: The hop from a list of TYPE-KEY to UNJOINED-TYPE-KEY, as
+(intermediate-type-key . field-key): the first type in the listed
+type's :main view :tables — the listed type itself included, in
+declared order — carrying a singular-target field
+(singular-target-field-p) whose :target is UNJOINED-TYPE-KEY. The row
+(intermediate-type-key field-key ...) is the spelling that stands in
+for a target-keyed row the view cannot join: the intermediate type is
+joined, and a row on a singular reference field compares the FK
+storage column. NIL when no view table references the type."
+  (loop with model = *compiled-model*
+    for hop-type-key in (u:tree-get model type-key :views :main :tables)
+    thereis
+    (loop with fields = (u:tree-get model hop-type-key :fields)
+      for field-key in fields by #'cddr
+      for field-def in (cdr fields) by #'cddr
+      when (and (singular-target-field-p field-def)
+              (eq (getf field-def :target) unjoined-type-key))
+      do (return (cons hop-type-key field-key)))))
+
 (defun valid-filters (filters &key required (type-key nil type-key-p))
   ":private: Checks that FILTERS is valid. TYPE-KEY, when supplied,
-is the queried (listed) type: an :fk-eq row whose tuple type differs
-from it is field-scoped to the wrong type and is rejected (the
-tuple-local valid-filter cannot see the queried type; ordinary
-operators keep their cross-type rows)."
+is the queried (listed) type, which the tuple-local valid-filter
+cannot see, so the cross-type rules live here: an :fk-eq row whose
+tuple type differs from it is field-scoped to the wrong type and is
+rejected, and any other cross-type row must name a type the listed
+type's :main view joins (filter-tuple-type-joinable) — the list view
+selects from no other, so the row is rejected with the spelling that
+stands in for it (filter-supported-spelling) instead of reaching SQL
+that cannot compare it. The second rule waits on the first (the :fk-eq
+message is its own) and stands down on a rollup, whose request-time
+filters answer on the grain rule (measure-request-grain-filters)."
   (when (and required (null filters))
     (report-ve "valid-filters" "FILTERS cannot be NIL."))
   (loop for filter in filters
@@ -2878,7 +2919,44 @@ operators keep their cross-type rows)."
     unless (equal tuple-type-key type-key)
     do (report-ve "valid-filters"
          ":fk-eq is field-scoped to the listed type: tuple names ~s ~
-          but the listed type is ~s." ~tuple-type-key ~type-key)))
+          but the listed type is ~s." ~tuple-type-key ~type-key)
+    ;; A cross-type row on any other operator must name a type the
+    ;; listed type's list view joins. filters-require-join-p forces
+    ;; the join SQL on it, but that SQL joins only the view's :tables
+    ;; and add-where-clause emits the tuple type's qualified column
+    ;; regardless, so a row naming anything else reaches PostgreSQL
+    ;; and 500s with 42P01 — a type reached only through a joined
+    ;; table's own reference (notes → items.status → states) used to
+    ;; die here. Refuse it before SQL, naming the row that stands in
+    ;; for it; the :fk-eq arm above keeps its own message, and a
+    ;; rollup keeps its grain rule (measure-be-list's) or the
+    ;; read-only rejection its path already gives.
+    when (and type-key-p
+              (not (eq tuple-op-key :fk-eq))
+              (not (equal tuple-type-key type-key))
+              (not (eq (u:tree-get *compiled-model* type-key
+                                   :phase-a-shape)
+                       :measure)))
+    unless (filter-tuple-type-joinable type-key tuple-type-key)
+    do (let* ((hop (filter-supported-spelling type-key tuple-type-key))
+              (hop-type-key (car hop))
+              (hop-field-key (cdr hop)))
+         ;; Each message takes only the specs it formats: a spec is
+         ;; a positional format argument, so an unused one would hand
+         ;; the next directive a NIL.
+         (if hop
+           (report-ve "valid-filters"
+             "Filter row names ~s, a type the list view of ~s does ~
+              not join, so it cannot be compared. Filter through a ~
+              joined type's singular reference field to it instead: ~
+              (~s ~s ...)."
+             ~tuple-type-key ~type-key ~hop-type-key ~hop-field-key)
+           (report-ve "valid-filters"
+             "Filter row names ~s, a type the list view of ~s does ~
+              not join, so it cannot be compared, and no type in ~
+              that view carries a singular reference field to it: ~
+              this filter cannot be expressed against the listed type."
+             ~tuple-type-key ~type-key)))))
 
 (defun valid-type-key (type-key)
   ":private: Checks that TYPE-KEY is a valid type key in the model."
