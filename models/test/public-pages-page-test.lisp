@@ -112,8 +112,10 @@
 
    :colophon
     (:page t
+      :hide-tab t
       :of :pages
-      :filter ((:pages :slug :eq "colophon"))
+      :filter ((:pages :slug :eq "colophon")
+               (:pages :published :eq t))
       :type-roles ("public")
       :view-form (:fields (:title :rating :notes :body :snippet :level
                            :published))

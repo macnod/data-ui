@@ -55,7 +55,7 @@ ok('closed: one icon trigger, named for the field, with no panel', () => {
   assert.doesNotMatch(html, /Today|From|Last 7 days/)
 })
 
-ok('open: five presets and two typed boxes, with no grid or footer', () => {
+ok('open: seven presets and two typed boxes, with no grid or footer', () => {
   const html = render({
     open: true,
     value: { from: '2026-12-01', to: '2026-12-31' }
@@ -63,7 +63,8 @@ ok('open: five presets and two typed boxes, with no grid or footer', () => {
   assert.match(html, /role="dialog"/)
   assert.match(html, /aria-label="Starts At date range"/)
   for (const label of [
-    'Today', 'Last 7 days', 'Last 30 days', 'This month', 'Last month'
+    'Today', 'This week', 'Next 7 days', 'Last 7 days', 'Last 30 days',
+    'This month', 'Last month'
   ]) assert.match(html, new RegExp(`>${label}<`))
   assert.match(html, /aria-label="Starts At From"[^>]*value="2026-12-01"/)
   assert.match(html, /aria-label="Starts At To"[^>]*value="2026-12-31"/)

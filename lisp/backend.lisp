@@ -5499,18 +5499,22 @@ valid-visible-only-to rejects one at compile time."
               ;; so every existing types payload stays
               ;; byte-identical. rest-types keyword-encodes it.
               (when (eq (getf type-def :phase-a-shape) :page)
-                (list :page-type t)))))
+                (if (getf type-def :hide-tab)
+                  (list :page-type t :hide-tab t)
+                  (list :page-type t))))))
 
 (defun be-landing-page (user)
   ":public: Effective landing type-key for USER, or NIL.
-Uses model :landing-page when allowed; else the first non-built-in
-type from be-types (author types only — :base is the RBAC storage
-scheme, not authorship; :secrets is :built-in t :base nil and must
-not win the fallback); else first be-types entry; else NIL. A
-:visible-only-to type the user fails is absent from be-types, so a
-configured landing page of that kind falls back like any other
-invisible type."
-  (let* ((allowed (mapcar (lambda (e) (getf e :name)) (be-types user)))
+Pages with :hide-tab remain addressable in be-types but never land
+automatically. Among the remaining entries use model :landing-page
+when allowed; else the first non-built-in type; else the first
+remaining entry; else NIL. Test :built-in for authorship because
+:secrets has :built-in t but :base nil and must not win over an
+author type. A configured landing excluded by :visible-only-to
+is already absent from be-types and falls back the same way."
+  (let* ((allowed (loop for entry in (be-types user)
+                    unless (getf entry :hide-tab)
+                    collect (getf entry :name)))
          (configured (model-landing-page)))
     (cond
       ((and configured (member configured allowed :test #'eq))

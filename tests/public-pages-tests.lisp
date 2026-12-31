@@ -2343,6 +2343,54 @@ plist of inserted ids."
   (is (null (guest-page-record :script)))
   (is (null (guest-page-record :posts))))
 
+(test pp-page-hidden-tab-published
+  "The hidden Colophon has a guest projection and a public permalink."
+  (is-true (public-page-type-p :colophon))
+  (is (equal '(:home :about :colophon) (written-public-pages)))
+  (let* ((*public-origin* *pp-origin*)
+         (page (be-list :colophon *guest-user*))
+         (record (first (getf page :records))))
+    (is (= 1 (getf page :total)))
+    (is (equal (getf *fixture* :colophon) (getf record :id)))
+    (is (equal "How this site is made" (getf record :title)))
+    (is (equal "http://public-pages.test/p/colophon/"
+          (getf record :public-url)))
+    (is (equal "Built with *Data UI*."
+          (u:tree-get (guest-page-record :colophon) :record :body))))
+  (let ((response (pp-route :get "/p/colophon/")))
+    (is (= 200 (first response)))
+    (is (search "<a href=\"/#/app?type=colophon\">Open in app</a>"
+          (third response))))
+  (is (search "<li><a href=\"/p/colophon/\">Colophon</a></li>"
+        (render-root-index :origin *pp-origin*))))
+
+(test pp-page-hidden-tab-unpublished
+  "Unpublishing removes the document and its links. The app can
+still open the authorized page in its empty state."
+  (let ((id (getf *fixture* :colophon)))
+    (unwind-protect
+        (progn
+          (be-update :pages id '(:published :false) "admin")
+          (let ((entry (find :colophon (be-types *guest-user*)
+                         :key (lambda (e) (getf e :name))))
+                (page (be-list :colophon *guest-user*)))
+            (is (eq t (getf entry :hide-tab)))
+            (is (eq t (getf entry :page-type)))
+            (is (eq :true (getf page :page-type)))
+            (is (= 0 (getf page :total)))
+            (is (null (getf page :records))))
+          (is-true (public-page-type-p :colophon))
+          (is (null (guest-page-record :colophon)))
+          (is (= 404 (first (pp-route :get "/p/colophon/"))))
+          (is (equal '(:home :about) (written-public-pages)))
+          (dolist (doc (list (render-root-index :origin *pp-origin*)
+                         (render-type-index :posts :origin *pp-origin*)
+                         (render-sitemap :origin *pp-origin*)))
+            (is (search "/p/about/" doc))
+            (is (null (search "/p/colophon/" doc)))))
+      (be-update :pages id '(:published :true) "admin")))
+  (is (= 200 (first (pp-route :get "/p/colophon/")))))
+
 (defun pp-assert-code-module (response)
   "The one executable script must match the sole CSP script source,
   computed from the actual bytes between the delivered tags."
@@ -2561,6 +2609,7 @@ with no styling row."
     (when footer
       (is (search "<a href=\"/p/\">Home</a>" footer))
       (is (search "<a href=\"/p/about/\">About</a>" footer))
+      (is (search "<a href=\"/p/colophon/\">Colophon</a>" footer))
       (is (null (search "Contact" footer)))
       (is (null (search "Script" footer)))))
   (let ((sm (render-sitemap :origin *pp-origin*)))

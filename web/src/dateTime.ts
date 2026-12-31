@@ -327,6 +327,8 @@ export function todayDate(): string {
 
 export type DatePreset =
   | 'today'
+  | 'this-week'
+  | 'next-7-days'
   | 'last-7-days'
   | 'last-30-days'
   | 'this-month'
@@ -342,11 +344,14 @@ export type DateFilterState =
   | CivilDateRange
 
 export const DATE_PRESETS: DatePreset[] = [
-  'today', 'last-7-days', 'last-30-days', 'this-month', 'last-month'
+  'today', 'this-week', 'next-7-days', 'last-7-days', 'last-30-days',
+  'this-month', 'last-month'
 ]
 
 export const DATE_PRESET_LABELS: Record<DatePreset, string> = {
   today: 'Today',
+  'this-week': 'This week',
+  'next-7-days': 'Next 7 days',
   'last-7-days': 'Last 7 days',
   'last-30-days': 'Last 30 days',
   'this-month': 'This month',
@@ -453,9 +458,11 @@ export function dateRangePresets(
 ): Record<DatePreset, CivilDateRange> {
   const normalizedToday = parsePickerDate(today)
   if (!normalizedToday) throw new Error(`Invalid civil date: ${today}`)
-  const [yearText, monthText] = normalizedToday.split('-')
+  const [yearText, monthText, dayText] = normalizedToday.split('-')
   const year = Number(yearText)
   const month = Number(monthText)
+  // Match the calendar grid: Sunday is day zero.
+  const weekday = (firstWeekday(year, month) + Number(dayText) - 1) % 7
   const firstThis = `${yearText}-${monthText}-01`
   const lastThis = `${yearText}-${monthText}-${pad(
     daysInMonth(year, month))}`
@@ -467,6 +474,13 @@ export function dateRangePresets(
     daysInMonth(previous.year, previous.month))}`
   return {
     today: { from: normalizedToday, to: normalizedToday },
+    'this-week': {
+      from: subtractDays(normalizedToday, weekday),
+      to: addDays(normalizedToday, 6 - weekday)
+    },
+    'next-7-days': {
+      from: normalizedToday, to: addDays(normalizedToday, 6)
+    },
     'last-7-days': {
       from: subtractDays(normalizedToday, 6), to: normalizedToday
     },

@@ -496,11 +496,49 @@ membership — valid-children's message would not name pages."
                      :about (pt-page-def :extra '(:via :note))))))
 
 (test pt-display-nil-signals
-  ":display nil on a page is a compile error — a page is visible or
-it is not a page."
-  (signals error
-    (compile-model (pt-model
-                     :about (pt-page-def :extra '(:display nil))))))
+  ":display nil remains illegal even though a page can hide its tab."
+  (dolist (extra '((:display nil) (:display nil :hide-tab t)))
+    (signals error
+      (compile-model (pt-model :about (pt-page-def :extra extra))))))
+
+(test pt-hide-tab-invalid-values
+  (dolist (value '(:true :false 0 1 "true" (:enabled t)))
+    (let* ((page (pt-page-def :extra (list :hide-tab value)))
+           (msg (pt-signal-message
+                  (lambda () (compile-model (pt-model :about page))))))
+      (is (and msg (search "hide-tab" msg :test #'char-equal))
+        "Expected a :hide-tab error for ~s, got ~a" value msg))))
+
+(test pt-hide-tab-page-only
+  "Even an explicit nil is misplaced on a table or a rollup."
+  (let ((board '(:rollup t :grain :users :type-roles ("r")
+                 :views (:main (:tables (:users :tcomp)))
+                 :list-form (:fields t)
+                 :fields ((:n (:type :integer :ui (:label "N")
+                               :source (:view :main :table :tcomp
+                                        :column :id :agg :count)))))))
+    (finishes (compile-model (list :tcomp (pt-tcomp-type) :board board)))
+    (dolist (extra '((:hide-tab t) (:hide-tab nil)))
+      (dolist (model (list (list :pages (append (pt-pages-type) extra))
+                       (list :tcomp (pt-tcomp-type)
+                         :board (append board extra))))
+        (let ((msg (pt-signal-message (lambda () (compile-model model)))))
+          (is (and msg (search "hide-tab" msg :test #'char-equal))
+            "Expected a ~s error on ~s, got ~a" extra
+            (first (last model 2)) msg))))))
+
+(test pt-hide-tab-landing-conflict
+  "The top-level validator sees the full declaration of the landing page."
+  (let* ((path (resolve-model-path "page-type-test"))
+         (model (cadr (read-model-text (u:slurp path)))))
+    (dolist (key '(:about :guide nil))
+      (setf (getf model :landing-page) key)
+      (is (eq key (getf (top-level-settings model) :landing-page))))
+    (setf (getf model :landing-page) :other-page)
+    (let ((msg (pt-signal-message (lambda () (top-level-settings model)))))
+      (is (and msg (search "landing-page" msg :test #'char-equal)
+                   (search "hide-tab" msg :test #'char-equal))
+        "Expected the conflict to name both settings, got ~a" msg))))
 
 (test pt-user-setting-signals
   ":user-setting t on a page is a compile error — settings
@@ -726,6 +764,28 @@ markdown body and the boolean ride-along)."
     (is-false (getf about :delete))
     (is (eq t (getf about :suppress-roles)))
     (is (eq t (getf about :display)))))
+
+(test pt-hide-tab-compile-shape
+  "Only the tab flag varies. The page stays a read-only projection."
+  (flet ((page (extra)
+           (getf (compile-model (pt-model :about (pt-page-def :extra extra)))
+             :about)))
+    (let ((plain (page nil))
+          (visible (page '(:hide-tab nil)))
+          (hidden (page '(:hide-tab t))))
+      (is (eq :absent (getf plain :hide-tab :absent)))
+      (is (null (getf visible :hide-tab :absent)))
+      (is (eq t (getf hidden :hide-tab)))
+      (dolist (def (list visible hidden))
+        (is (eq :page (getf def :phase-a-shape)))
+        (is (eq t (getf def :display)))
+        (is (eq :user (getf def :category)))
+        (is (eq t (getf def :suppress-roles)))
+        (dolist (key '(:create :update :delete :table-name :views))
+          (is (null (getf def key))))
+        (dolist (key '(:type-roles :view-form :page-table :page-columns
+                       :page-where :page-params))
+          (is (equal (getf plain key) (getf def key)) "~s" key))))))
 
 (test pt-compile-success-no-phantom-sql
   "No phantom-table SQL survives compilation: no :views, no
@@ -1122,6 +1182,51 @@ the key on :pages."
     (is (eq t (getf about :page-type)))
     (is-false (getf pages :page-type))))
 
+(test ptb-hide-tab-access
+  "A hidden page remains addressable for every authorized reader."
+  (dolist (user (list *guest-user* "admin"))
+    (let* ((types (be-types user))
+           (hidden (find :other-page types :key (lambda (e) (getf e :name)))))
+      (is (eq t (getf hidden :hide-tab)) "~a" user)
+      (is (eq t (getf hidden :page-type)))
+      (is (eq :user (getf hidden :category)))
+      (is (eq :true (getf (be-list :other-page user) :page-type)))
+      (dolist (key '(:about :guide :blurb))
+        (let ((entry (find key types :key (lambda (e) (getf e :name)))))
+          (is-true entry "~a needs ~s" user key)
+          (is (eq :absent (getf entry :hide-tab :absent)))))))
+  (is-false (find :other-page (be-types "pt-outsider")
+              :key (lambda (e) (getf e :name))))
+  (signals validation-error (be-list :other-page "pt-outsider")))
+
+(test ptb-rest-hide-tab
+  "The admin JSON has exactly one hide-tab member, a boolean true."
+  (let* ((json (th-pt-call #'rest-types :render-json t))
+         (types (getf (json-to-plist json) :result))
+         (flagged (remove-if-not
+                    (lambda (e) (member :hide-tab (u:plist-keys e)))
+                    types)))
+    (is (= 1 (length flagged)))
+    (is (equal "other-page" (getf (first flagged) :name)))
+    (is (eq :true (getf (first flagged) :hide-tab)))
+    (is (eq :true (getf (first flagged) :page-type)))
+    (dolist (name '("about" "guide" "pages"))
+      (is-true (find name types :test #'equal
+                 :key (lambda (e) (getf e :name)))))))
+
+(test ptb-hide-tab-with-role-restriction
+  "Narrowing the app route still works independently of the tab."
+  (let* ((*compiled-model* (copy-tree *compiled-model*))
+         (page (getf *compiled-model* :other-page)))
+    (setf (getf page :visible-only-to) '("admin")
+          (getf *compiled-model* :other-page) page)
+    (flet ((entry (user)
+             (find :other-page (be-types user)
+               :key (lambda (e) (getf e :name)))))
+      (is-false (entry *guest-user*))
+      (is (eq t (getf (entry "admin") :hide-tab)))
+      (is-true (public-page-type-p :other-page)))))
+
 (test ptb-rest-types-encodes-true
   "rest-types encodes the flag as true in JSON — pinning the
 []-is-truthy trap explicitly (a bare nil would serialize as [], which
@@ -1239,9 +1344,30 @@ fs-path from a nil path."
 ;;; ---------------------------------------------------------------------------
 
 (test ptb-landing-page
-  "The configured :landing-page :about is the reader's effective
-landing (be-landing-page returns whatever be-types can see)."
+  "The configured visible :about is the reader's effective landing."
   (is (eq :about (be-landing-page "reader"))))
+
+(test ptb-hide-tab-landing-fallback
+  "Skip hidden pages before choosing an author type or a built-in.
+With only hidden pages, /api/info must send JSON null."
+  (let ((hidden '(:name :other-page :page-type t :hide-tab t))
+        (built-in '(:name :users))
+        (visible '(:name :guide :page-type t)))
+    (flet ((check (types expected)
+             (th-pt-with-stubs
+                 (list (list 'be-types
+                         (lambda (user) (declare (ignore user)) types)))
+               (is (eq expected (be-landing-page "admin")))
+               (is (eq (or expected :null)
+                     (getf (info-settings "admin") :landing-page))))))
+      ;; The configured :about is unavailable, so fallback applies.
+      (check (list hidden built-in visible) :guide)
+      (check (list hidden built-in) :users)
+      (check (list hidden) nil)
+      ;; Even stale settings cannot select a hidden page.
+      (let ((*top-level-settings*
+              (list* :landing-page :other-page *top-level-settings*)))
+        (check (list hidden visible) :guide)))))
 
 (test ptb-public-type-p-excludes-pages
   "public-type-p, de-vacuated: under :guest-allowed t the control

@@ -39,10 +39,14 @@ ok('civil arithmetic crosses month, year and leap day without a zone', () => {
   assert.equal(addDays('2026-01-01', -1), '2025-12-31')
 })
 
-ok('the five presets are inclusive civil-date ranges', () => {
+ok('presets are inclusive civil-date ranges', () => {
   const presets = dateRangePresets('2026-12-30')
   assert.deepEqual(presets.today,
     { from: '2026-12-30', to: '2026-12-30' })
+  assert.deepEqual(presets['this-week'],
+    { from: '2026-12-27', to: '2027-01-02' })
+  assert.deepEqual(presets['next-7-days'],
+    { from: '2026-12-30', to: '2027-01-05' })
   assert.deepEqual(presets['last-7-days'],
     { from: '2026-12-24', to: '2026-12-30' })
   assert.deepEqual(presets['last-30-days'],
@@ -53,6 +57,23 @@ ok('the five presets are inclusive civil-date ranges', () => {
     { from: '2026-11-01', to: '2026-11-30' })
   assert.deepEqual(dateRangePresets('2027-01-01')['last-month'],
     { from: '2026-12-01', to: '2026-12-31' })
+})
+
+ok('This week changes on Sunday, including across the year boundary', () => {
+  const week = { from: '2026-12-27', to: '2027-01-02' }
+  for (const day of ['2026-12-27', '2027-01-01', '2027-01-02']) {
+    assert.deepEqual(dateRangePresets(day)['this-week'], week)
+  }
+  assert.deepEqual(dateRangeBounds({ preset: 'this-week' }, '2027-01-03'),
+    ['2027-01-03T00:00:00', '2027-01-10T00:00:00'])
+})
+
+ok('Next 7 days includes today and rolls across leap day', () => {
+  const state = { preset: 'next-7-days' }
+  assert.deepEqual(dateRangeBounds(state, '2024-02-27'),
+    ['2024-02-27T00:00:00', '2024-03-05T00:00:00'])
+  assert.equal(dateRangeChipText(state, '2024-02-28'),
+    'Next 7 days: 2024-02-28 → 2024-03-05')
 })
 
 ok('typed pairs normalize padding and reject blank, invalid or reversed input', () => {

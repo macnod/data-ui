@@ -1738,7 +1738,9 @@ GET /api/types"
             ;; named "page" (pagination owns the query-param /
             ;; wire namespaces).
             (when (getf e :page-type)
-              (list :page-type :true))))
+              (list :page-type :true))
+            (when (getf e :hide-tab)
+              (list :hide-tab :true))))
         (be-types user)))))
 
 (h:define-easy-handler (rest-public-info

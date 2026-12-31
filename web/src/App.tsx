@@ -59,6 +59,7 @@ import { actionOutcome } from './actionOutcome'
 import { submitOutcome } from './submitOutcome'
 import { seedRoles } from './formRoles'
 import { labelHidden } from './hideLabel'
+import { isHomeTab, landingType, type TabType } from './typeTabs'
 import type { FieldForm } from './hideLabel'
 import { composeReply, normalizeRoles, lastOffset,
          regionFilePayload, insertOutcome, separateQuotes,
@@ -1651,9 +1652,7 @@ interface RecordCaps {
   delete?: boolean
 }
 
-interface TypeInfo {
-  name: string
-  category: 'user' | 'system' | 'settings'
+interface TypeInfo extends TabType {
   // True only on :user-setting types (e.g. settings) — one record
   // per user by nature. Multi-record settings types (secrets)
   // leave it unset.
@@ -3204,13 +3203,13 @@ function App() {
   const totalRecords = data?.result?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(totalRecords / PAGE_SIZE))
 
-  const userTypes = types.filter(t => t.category === 'user')
+  const homeTabs = types.filter(isHomeTab)
   const systemTypes = types.filter(t => t.category === 'system')
   const settingsTypes = types.filter(t => t.category === 'settings')
 
   const activeTypes = viewMode === 'admin' ? systemTypes
     : viewMode === 'settings' ? settingsTypes
-    : userTypes
+    : homeTabs
 
   const fetchList = async (): Promise<ListResponse | null> => {
     // Sequence guard: capture the sequence this request runs
@@ -3691,23 +3690,16 @@ function App() {
   }
 
   const switchViewMode = (mode: ViewMode) => {
+    const first = mode === 'app' ? homeTabs[0]
+      : mode === 'admin' ? systemTypes[0] : settingsTypes[0]
+    if (!first) return
     clearRecordTarget({ invalidateList: false })
     setViewMode(mode)
     setShowAddForm(false)
     setFormValues({})
     setPasswordConfirm({})
     resetListQuery()
-    // Select first type in the new mode
-    if (mode === 'app') {
-      const first = userTypes[0]
-      if (first) setType(first.name)
-    } else if (mode === 'admin') {
-      const first = systemTypes[0]
-      if (first) setType(first.name)
-    } else if (mode === 'settings') {
-      const first = settingsTypes[0]
-      if (first) setType(first.name)
-    }
+    setType(first.name)
   }
 
   // clearLoadedForm: the loaded-form-only half of the record
@@ -4109,6 +4101,14 @@ function App() {
     // returnToLanding itself installed, so its own assignments
     // pass while a newer navigation's do not.
     const gen = navGen.current
+    const selectLanding = (landing?: unknown) => {
+      const target = landingType(types, landing, 'home')
+      if (!target) return
+      setViewMode(target.category === 'system' ? 'admin'
+        : target.category === 'settings' ? 'settings' : 'app')
+      resetListQuery()
+      setType(target.name)
+    }
     apiFetch('/api/info')
       .then(r => r.json())
       .then(info => {
@@ -4123,24 +4123,11 @@ function App() {
         setFooter(slotFromInfo(info.result, 'footer'))
         setHeadingStyle(
           headingStyleFromInfo(slotFromInfo(info.result, 'heading')))
-        // Strict string: a user with no visible types gets a nil
-        // landing page, which an older backend sent as the truthy [].
-        const lp = info.result?.['landing-page']
-        if (typeof lp === 'string' && lp !== '') {
-          setViewMode('app')
-          // Reset query state in the same batch as the type change
-          // so one fetch lands on page 1 of the landing type.
-          resetListQuery()
-          setType(String(lp))
-        }
+        selectLanding(info.result?.['landing-page'])
       })
       .catch(() => {
         if (navRef.current.generation !== gen) return
-        // Fallback: first user type
-        setViewMode('app')
-        resetListQuery()
-        const first = userTypes[0]
-        if (first) setType(first.name)
+        selectLanding()
       })
   }
 
@@ -4890,6 +4877,7 @@ function App() {
           // byte-identical.
           pageType: typeof t === 'string'
             ? undefined : t['page-type'] === true,
+          hideTab: typeof t !== 'string' && t['hide-tab'] === true,
           // Wire presence → boolean | undefined. Not !!t[...] —
           // that would collapse an explicit false (declared
           // :page-description-open nil) into undefined-ish loss.
@@ -4937,7 +4925,7 @@ function App() {
       if (seed && seed.type && !target) {
         // Shared link naming a type this user/model does not
         // have (typo, cross-model, stale bookmark, role
-        // mismatch — /api/types returns only visible types).
+        // mismatch — /api/types returns only routable types).
         console.warn('app-state-url: unknown or invisible type',
                      seed.type)
       }
@@ -5030,29 +5018,15 @@ function App() {
         // No seed, seed with no type at all (#/app?q=x — the q
         // is discarded; a search without a type is not a view,
         // and the writer never produces such an entry), or seed
-        // dropped as invalid: existing landing-page resolution,
-        // unchanged.
-        let resolved: string | null = null
-        if (typeof lp === 'string' && lp !== '') {
-          resolved = lp
-        } else {
-          const firstUser = typeInfos.find(
-            t => t.category === 'user'
-          )
-          if (firstUser) resolved = firstUser.name
-          else if (typeInfos.length > 0)
-            resolved = typeInfos[0].name
-        }
+        // dropped as invalid: choose among visible tabs only.
+        const resolved = landingType(typeInfos, lp, 'login')
         if (resolved) {
-          const target = resolved
-          setType(target)
+          setType(resolved.name)
           // Align viewMode with the resolved type's category so a
           // fresh login never inherits the previous session's mode
           // (e.g. logging out of Admin used to leave the next user
           // on the admin tab strip).
-          const cat = typeInfos.find(
-            t => t.name.toLowerCase() === target.toLowerCase()
-          )?.category
+          const cat = resolved.category
           setViewMode(
             cat === 'system' ? 'admin'
             : cat === 'settings' ? 'settings'
@@ -5618,8 +5592,11 @@ function App() {
   // below turns that into a no-op.
   useEffect(() => {
     const onPop = () => {
-      if (!loggedIn || type === '__init__') return
+      if (!loggedIn) return
       const s = parseHash()
+      // A viewer with only hidden pages has no initial selection.
+      // Allow an explicit link once the type registry is available.
+      if (type === '__init__' && (!s?.type || !types.length)) return
       // Not ours: an out-of-app entry — the pre-login '#', a
       // bare load, an anchor someone else owns (including the
       // title <a href="#"> link on a missed
@@ -6179,6 +6156,7 @@ function App() {
             the button because a scroll container would clip an
             outset one. The click scroll keeps the active tab
             visible and centered in the bar. */}
+        {activeTypes.length > 0 &&
         <div style={{ marginBottom: '1rem', display: 'flex', gap: '0.25rem', borderBottom: '2px solid var(--border)', overflowX: 'auto' }}>
           {activeTypes.map(t => (
             <button
@@ -6203,7 +6181,7 @@ function App() {
               {t.name}
             </button>
           ))}
-        </div>
+        </div>}
         {/* List-mode shell (empty list / fetch error): the
             description block renders here too — the empty list is
             exactly the page the description exists to orient. The
@@ -6697,6 +6675,7 @@ function App() {
           the button because a scroll container would clip an
           outset one. The click scroll keeps the active tab
           visible and centered in the bar. */}
+      {activeTypes.length > 0 &&
       <div style={{ marginBottom: '1rem', display: 'flex', gap: '0.25rem', borderBottom: '2px solid var(--border)', overflowX: 'auto' }}>
         {activeTypes.map(t => (
           <button
@@ -6721,7 +6700,7 @@ function App() {
             {t.name}
           </button>
         ))}
-      </div>
+      </div>}
 
       {/* Toolbar and filter row stand down while a record
           error owns the page (the dialog is the content; an Add

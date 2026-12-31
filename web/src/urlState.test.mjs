@@ -685,6 +685,15 @@ ok('dates: parse, serialize and saved-view projection round trip', () => {
   assert.deepEqual(viewQueryOf(parsed), view)
 })
 
+ok('dates: week and forward presets stay rolling in URLs and views', () => {
+  const dates = {
+    'starts-at': { preset: 'this-week' },
+    'ends-at': { preset: 'next-7-days' }
+  }
+  const query = serializeUrlState(canonicalize({ type: 'events', dates }))
+  assert.deepEqual(viewQueryOf(parseQueryString(query)).dates, dates)
+})
+
 ok('dates: buildUrlState carries the live range object', () => {
   const b = buildUrlState({
     type: 'events', recordId: null, recordMode: 'view',

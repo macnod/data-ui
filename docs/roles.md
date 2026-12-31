@@ -8,7 +8,7 @@ The one question that prevents nearly every confusion below: for the request at 
 
 | Request | Resource consulted | Gate |
 |---|---|---|
-| Type appears in the type selector (`be-types`) | type resource | read; and, when the type declares `:visible-only-to`, a listed role or the admin role |
+| Type appears in `/api/types` (`be-types`) | type resource | read; and, when the type declares `:visible-only-to`, a listed role or the admin role. Pages with `:hide-tab t` remain in this response but have no tab |
 | `POST /api/insert`, `POST /api/upload` (a row that does not exist yet) | type resource | create |
 | `/api/validate-field`, `/api/validate-form` (pre-row validation) | type resource | type-level |
 | `/api/item`, `/api/id`, `/api/value`, `/api/value-id` | the row's own resource | read |
@@ -88,9 +88,11 @@ The recurring ask, in the exact shape it arrives: let a trusted non-admin manage
 
 ## Tab visibility is a reuse
 
-`be-types` emits a type only when the user holds read on the type resource, so the type selector happens to follow `:type-roles`. That is the same resource being consulted for a second question, not the reason the key exists. Do not treat "cannot see the tab" as "cannot read the row," or the reverse: a user can hold read on a row whose type they cannot see, and a user can see a tab and still be unable to read a particular row. `be-types` also holds a type back from a user who fails its `:visible-only-to`, which is the one case where the tab and type-level read part company.
+`be-types` emits a type only when the user holds read on the type resource and passes any `:visible-only-to` rule. A user can hold read on a row whose type they cannot see, and a user can see a tab and still be unable to read a particular row.
 
-A `:page t` type follows the same rule with nothing behind it: read on the *page's own* type resource is what puts the tab in `be-types` and what `be-list` checks — the content type's type resource and the content row's roles are never consulted (the rollup precedent; no row-level RBAC on content rows). `:type-roles` on a page type is who may read the projection; the author who wants a private page is an author who points no page at that row. Under `/p/` the same leg is the whole gate: in a `:guest-allowed` model, guest read on the page's type resource renders the projection to anyone, with no row check on the content row, and a page whose `:type-roles` lack the guest's grant has no public URL. Creating the prose itself is the ordinary rule: `:type-roles` on the *content* type gates `be-insert`, and the rows carry their own roles as usual.
+On a page, `:hide-tab t` hides the tab even for administrators. It leaves the page in `be-types` for the same viewers as before, so they can still open it by link. It grants and revokes no access and leaves public discovery intact.
+
+For a `:page t` projection, `be-list` checks read on the *page's own* type resource. The content type's type resource and the content row's roles are never consulted. `:type-roles` on a page type determines who may read the projection. Under `/p/` the same rule applies: in a `:guest-allowed` model, guest read on the page's type resource renders the projection to anyone, with no row check on the content row, and a page whose `:type-roles` lack the guest's grant has no public URL. Creating the prose itself follows the ordinary rule: `:type-roles` on the *content* type gates `be-insert`, and the rows carry their own roles as usual.
 
 ## REST entry points
 

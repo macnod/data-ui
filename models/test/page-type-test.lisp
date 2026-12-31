@@ -80,6 +80,7 @@
   ;; exists (three-valued logic, the discriminating assertion).
   :other-page
     (:page t
+      :hide-tab t
       :of :pages
       :filter ((:pages :slug :eq "other")
                (:pages :published :eq t))
@@ -105,6 +106,7 @@
   ;; maximum window (1..1825); any seeded row is inside it.
   :guide
     (:page t
+      :hide-tab nil
       :of :pages
       :filter ((:pages :slug :eq "guide")
                (:pages :created-at :last-days 1825))

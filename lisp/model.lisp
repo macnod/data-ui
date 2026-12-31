@@ -5815,6 +5815,19 @@ false — the distinction is the check)."
            got ~s."
           ~type-key ~open-key)))))
 
+(defun valid-hide-tab (type-key type-def)
+  "Only a page projection may opt out of the Home tab strip."
+  (when (u:has (u:plist-keys type-def) :hide-tab)
+    (let ((value (getf type-def :hide-tab)))
+      (unless (eq (getf type-def :page) t)
+        (report-e "valid-hide-tab"
+          ":hide-tab is page-only; type ~s is not a page."
+          ~type-key))
+      (unless (typep value 'boolean)
+        (report-e "valid-hide-tab"
+          ":hide-tab on page ~s must be t or nil, got ~s."
+          ~type-key ~value)))))
+
 (defun valid-visible-only-to (type-key type-def)
   ":private: Validate :visible-only-to on the raw author TYPE-DEF of
 TYPE-KEY. The key is optional; present, its value is a non-empty list
@@ -6883,8 +6896,8 @@ matrix's own rejection is the check that names pages."
     (when (and (member :display keys)
             (not (eq (getf type-def :display) t)))
       (report-e "valid-page-matrix"
-        ":display on page type ~s must be t or omitted; a page is ~
-         visible or it is not a page."
+        ":display on page type ~s must be t or omitted; use ~
+         :hide-tab t to hide its Home tab."
         ~type-key))
     ;; Load-bearing, not belt: the (or new old) overlay would
     ;; silently clobber an author :category with the page's :user,
@@ -7254,6 +7267,7 @@ exist even as a string. DDL / DML skips key off :phase-a-shape :measure (stage-2
 (defun compile-type-def (model type-key)
   (let ((type-def (getf model type-key)))
     (valid-visible-only-to type-key type-def)
+    (valid-hide-tab type-key type-def)
     (cond
       ;; :page t is the sole declaration (the :rollup t precedent):
       ;; a present key with any other value is a compile error, not
@@ -9373,7 +9387,12 @@ VALUE unchanged."
           :predicates (list (lambda (x) (or (null x) (keywordp x)))))
         (when value
           (unless (getf (getf model :types) value)
-            (error "~(~s~) value ~s is not a defined type." key value))))
+            (error "~(~s~) value ~s is not a defined type." key value))
+          (when (and (eq (u:tree-get model :types value :page) t)
+                     (eq (u:tree-get model :types value :hide-tab) t))
+            (report-e "valid-top-level-field"
+              ":landing-page ~s cannot declare :hide-tab t."
+              ~value))))
       (:types
         (valid-top-level-value key value nil
           :predicates (list #'u:plistp)))

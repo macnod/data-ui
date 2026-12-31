@@ -107,7 +107,8 @@
          :column t)
       :target-date
        (:type :timestamp :sortable t
-         :ui (:label "Target" :widget :date-time :filter-with :date)
+         :ui (:label "Target" :widget :date-time :filter-with :date
+              :hidden-by-default t)
          :source (:view :main :column :target-date :agg :first)
          :column t)
       :queue-slot
@@ -146,7 +147,7 @@
          :sortable t)
       :updated-at
        (:ui (:label "Updated" :widget :textbox :read-only t
-              :hidden-by-default t)
+              :hidden-by-default t :filter-with :date)
          :sortable t))
      :list-form (:fields (:title :status :agent-config :tags
                          :contributors :plans :target-date
