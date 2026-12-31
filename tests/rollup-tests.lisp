@@ -489,6 +489,38 @@ report-e."
                           :source (list :view :main :table :chores
                                     :column :points :agg :sum))))))))))
 
+(test rollup-rejects-heading-measure
+  ":widget :heading on a rollup measure is report-e naming the
+measure — a rollup has no record to headline (compile-field's first
+heading rule; before :heading opened to ordinary types the same
+probe died on its page-only message, so deleting that check alone
+would have made a heading legal here). The other measures stay
+declared so the rollup is not grain-only, which would answer first."
+  (let* ((fields (list
+                   (list :name
+                     (list :source (list :view :main :table :users
+                                 :column :name :agg :first)
+                           :ui (list :label "User" :widget :heading)))
+                   (list :total-points
+                     (list :type :integer
+                       :source (list :view :main :table :chores
+                                 :column :points :agg :sum)
+                       :ui (list :label "Points")))
+                   (list :chores-done
+                     (list :type :integer
+                       :source (list :view :main :table :chores
+                                 :column :id :agg :count)
+                       :ui (list :label "Completed")))))
+         (msg (handler-case
+                (progn
+                  (ru-compile (ru-leaderboard :fields fields))
+                  nil)
+                (error (e) (format nil "~a" e)))))
+    (is-true (and msg
+              (search ":heading is not valid on rollup :USER-LEADERBOARD field :NAME"
+                msg :test #'char-equal))
+      "the error must name the rollup and the measure: ~a" msg)))
+
 (test rollup-rejects-rollup-grain
   "A rollup cannot be a grain (no physical table). Self-grain is
 the degenerate case of the same check."

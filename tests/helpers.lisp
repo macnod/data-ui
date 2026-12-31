@@ -1296,6 +1296,23 @@ it first)."
     (explain! results)
     (when collect results)))
 
+(defun run-heading-tests (&optional collect)
+  ":widget :heading on ordinary types. Compile probes (pure
+compile-model, no DB) plus wire emission and public record page
+checks on the heading-test fixture (seeded by hd-seed, defined in
+tests/heading-tests.lisp — load it first)."
+  (load (u:join-paths *package-root* "tests" "heading-tests.lisp"))
+  (let ((results
+          (append
+            ;; Compile probes (pure compile-model, no DB)
+            (run 'heading-compile)
+            ;; Behavior (needs the fixture, a live DB, and the
+            ;; running web server with-model starts)
+            (with-model "heading-test" #'hd-seed
+              (run 'heading-behavior)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-field-help-tests (&optional collect)
   ":help tests: value / combination-rule compile probes (no model
 needed) plus fe-fields / plist-to-json wire checks on the
@@ -1350,6 +1367,17 @@ wire and write-path probes on the date-time-test fixture."
             ;; Wire + behavior (needs the fixture and a live DB)
             (with-model "date-time-test" nil
               (run 'date-time-wire)))))
+    (explain! results)
+    (when collect results)))
+
+(defun run-date-range-tests (&optional collect)
+  ":filter-with :date compile probes plus fixture-backed timestamp
+  parsing, SQL and boundary behavior."
+  (let ((results
+          (append
+            (run 'date-range-compile-suite)
+            (with-model "date-range-test" #'dr-seed
+              (run 'date-range-behavior-suite)))))
     (explain! results)
     (when collect results)))
 
@@ -1721,6 +1749,22 @@ already loaded) so in-image runs see the suite."
     (explain! results)
     (when collect results)))
 
+(defun run-cascade-file-tests (&optional collect)
+  "Cascade-file tests on the cascade-file-test fixture: the file of a
+  row a foreign-key cascade deletes goes with it when the delete is
+  made through be-delete — direct, deep, branched, diamond and self
+  edge, the SET NULL survivor, the custom :users delete, the cascade
+  through a non-leaf directory, what must stay, and the failure
+  policy. cascade-file-tests.lisp is loaded first (harmless when
+  already loaded): it registers the fixture's two delete hooks at
+  load, and they must be in the registry before the model compiles."
+  (load (u:join-paths *package-root* "tests" "cascade-file-tests.lisp"))
+  (let ((results
+          (with-model "cascade-file-test" nil
+            (run 'cascade-file-suite))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-request-serialization-tests (&optional collect)
   "Interim request-serialization gate tests (todo \"Interim request
 serialization\" in the Data UI Backlog): at most one dispatched
@@ -1908,6 +1952,22 @@ data-ui.asd."
     (explain! results)
     (when collect results)))
 
+(defun run-timestamp-format-tests (&optional collect)
+  "Timestamp display format (backlog item \"Timestamp display
+format\"; tests/timestamp-format-tests.lisp). The wire flag runs bare,
+like run-identity-wire-tests — no fixture and no database: the suite
+binds *compiled-model* itself. The :settings field, /api/css-variables
+and the reload add run on test-model, whose base model carries them;
+api-type-roles-access-tests.lisp, loaded first, supplies the handler
+harness (th-atr-call)."
+  (let ((results
+          (append
+            (run 'timestamp-format-wire)
+            (with-model "test-model" nil
+              (run 'timestamp-format-settings)))))
+    (explain! results)
+    (when collect results)))
+
 (defun run-time-zone-tests (&optional collect)
   "Caller time zones (backlog item \"Time zone\"; tests/time-zone-tests.lisp).
   The conversion core runs bare, against the system zone repository the
@@ -2009,6 +2069,7 @@ groups."
                    ("markdown"      . run-markdown-tests)
                    ("page-description" . run-page-description-tests)
                    ("page-type"      . run-page-type-tests)
+                   ("heading"        . run-heading-tests)
                    ("field-help"    . run-field-help-tests)
                    ("view-form"     . run-view-form-tests)
                    ("hide-list"     . run-hide-list-tests)
@@ -2042,6 +2103,7 @@ groups."
                    ("rest"          . run-rest-tests)
                    ("reset-tables"  . run-reset-tables-tests)
                    ("cascade-delete" . run-cascade-delete-tests)
+                   ("cascade-file"    . run-cascade-file-tests)
                    ("request-serialization" . run-request-serialization-tests)
                    ("id-array"      . run-id-array-tests)
                    ("insert-unknown-key" . run-insert-unknown-key-tests)
@@ -2050,6 +2112,7 @@ groups."
                    ("scoped-hide-label" . run-scoped-hide-label-tests)
                    ("backlog-files" . run-backlog-files-tests)
                    ("date-time"     . run-date-time-tests)
+                   ("date-range"    . run-date-range-tests)
                    ("schema-evolution" . run-schema-evolution-tests)
                    ("index-heal"    . run-index-heal-tests)
                    ("articles"      . run-articles-tests)
@@ -2060,7 +2123,8 @@ groups."
                    ("model-fault"   . run-model-fault-tests)
                    ("settings-row"  . run-settings-row-tests)
                    ("log-severity"  . run-log-severity-tests)
-                   ("modelbank-canonical" . run-modelbank-canonical-tests))
+                   ("modelbank-canonical" . run-modelbank-canonical-tests)
+                   ("timestamp-format" . run-timestamp-format-tests))
                  for t0 = (get-internal-real-time)
                  for results = (funcall fn t)
                  for elapsed = (/ (- (get-internal-real-time) t0)

@@ -52,7 +52,7 @@ The website at [data-ui.com](https://data-ui.com) is itself a Data UI applicatio
 
 These are working deployments of the engine, not the finished product. MVP target is December 31, 2026. See [Road to MVP](#road-to-mvp).
 
-Five applications are running now. All accept `guest` with no password (read-only). To watch RBAC working end to end, follow the stories in [Demo Walkthroughs](docs/demos.md).
+Six applications are running now. All accept `guest` with no password (read-only). To watch RBAC working end to end, follow the stories in [Demo Walkthroughs](docs/demos.md).
 
 - [To Do List](https://todo-stg.demo.data-ui.com/): the napkin-sized model from [Example Model](#example-model), compiled and deployed. Log in as `demos` / `TryDataUI2026!` to add, edit, and tag items. Not-done items tagged `mvp` and `frontend` stay hidden until you log in as `alice` (same password).
 - [Books & Authors](https://books-stg.demo.data-ui.com/): relationships, cover images, and a rating rollup. Same login: `demos` / `TryDataUI2026!`, but books in both genres `Nonfiction` and `Self-Help` need the `new-books` role (`alice` and `bob` have it).
@@ -62,6 +62,7 @@ All three reset to a known state every morning at 04:10 (US Pacific). Anything y
 
 - [Model Bank](https://modelbank.demo.data-ui.com/): a gallery of models, with ownership, images, and ratings. Log in as `guest` (no password); it is read-only. Write access, including the Generate and Deploy buttons, is available on request: [Contact](#contact).
 - [Second Take](https://second-take.demo.data-ui.com/): a film continuity book generated and deployed from Model Bank. Follow Barbra through *Night of the Living Dead* (1968), from the shoes she loses in scene 006 to the pair Ben brings her in scene 033. [Try the guest walkthrough](docs/demos.md#second-take).
+- [Data UI Backlog](https://backlog.demo.data-ui.com/): this project's own backlog, where people and AI agents plan, review, and implement the work. Log in as `guest` (no password); it is read-only. Guests see the items chosen for public viewing, each with its plans and journal notes; everything else stays private. [Try the guest walkthrough](docs/demos.md#data-ui-backlog).
 
 The `demos` password is public by design. The apps are sandboxed and can be taken offline in under a minute.
 
@@ -473,7 +474,7 @@ All endpoints stay **generic**, no per-type handler generation needed:
 - `POST /api/validate-field`, `/api/validate-form` → per-field and per-form validation
 - `GET /api/types`, `/api/info` → schema and metadata (`/api/types` returns a `:category` per type: `:system`, `:settings`, or `:user`; authors set `:category` or it is derived)
 - `GET /api/public-info` → unauthenticated app title + guest-login flags (login screen)
-- `GET /api/css-variables` → theme variables from the user's settings row
+- `GET /api/css-variables` → theme variables and the timestamp display format from the user's settings row
 - `POST /api/login`, `/api/refresh` → JWT auth (access + refresh tokens; `/api/login` also serves the passwordless guest path when the model sets `:guest-allowed t`)
 - `GET /api/file` → file serving (with token auth)
 - `GET /health` → health check

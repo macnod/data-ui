@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import url from 'node:url'
 import ts from 'typescript'
+import { createRequire } from 'node:module'
 
 const here = path.dirname(url.fileURLToPath(import.meta.url))
 const src = fs.readFileSync(
@@ -21,6 +22,28 @@ const mod = await import(
   + Buffer.from(out).toString('base64'))
 const { viewFromRecord, viewsForType, normalizeViewName,
         planSave } = mod
+
+// urlState imports dateTime, so load it through the same CommonJS
+// require-shim pattern as the picker tests rather than a data URL.
+const require = createRequire(import.meta.url)
+function loadUrlModule(file, shim) {
+  const out = ts.transpileModule(
+    fs.readFileSync(path.join(here, file), 'utf8'), {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2020
+      }
+    }).outputText
+  const loaded = { exports: {} }
+  new Function('require', 'module', 'exports', out)(
+    shim, loaded, loaded.exports)
+  return loaded.exports
+}
+const dateTime = loadUrlModule('dateTime.ts', require)
+const urlState = loadUrlModule('urlState.ts',
+  id => id === './dateTime' ? dateTime : require(id))
+const { canonicalize, parseQueryString, serializeUrlState,
+        viewQueryOf } = urlState
 
 let passed = 0
 function ok(name, fn) {
@@ -167,5 +190,29 @@ ok('planSave: matches only the views it is given (the current type)',
       { kind: 'update', id: '7', name: 'Working' })
     assert.equal(planSave([], 'Working').kind, 'insert')
   })
+
+ok('saved views: dates survive store, read and view projection', () => {
+  const query = serializeUrlState(canonicalize({
+    type: 'events', id: 'UUID-1', mode: 'edit', page: 3,
+    dates: {
+      'starts-at': { preset: 'last-30-days' },
+      'ends-at': { from: '2026-12-01', to: '2026-12-31' }
+    }
+  }))
+  const stored = viewFromRecord({
+    id: 'view-1', name: 'December', 'list-type': 'events', query
+  })
+  assert.notEqual(stored, null)
+  const applied = parseQueryString(stored.query)
+  const projected = viewQueryOf(applied)
+  assert.deepEqual(projected.dates, {
+    'starts-at': { preset: 'last-30-days' },
+    'ends-at': { from: '2026-12-01', to: '2026-12-31' }
+  })
+  assert.equal('id' in projected, false)
+  assert.equal('page' in projected, false)
+  assert.deepEqual(viewQueryOf(parseQueryString(
+    serializeUrlState(projected))), projected)
+})
 
 console.log(`\n${passed} tests passed`)

@@ -62,11 +62,16 @@ function ok(name, fn) {
 }
 
 // ---- closed: the trigger ----
+// The committed value reads in the user's Timestamp Format — the
+// default until a settings read says otherwise — while the panel's
+// boxes (below) stay in the wire's own terms.
 const closed = render(DateTimePicker, {
   value: '2026-08-29T15:53:37', onChange: noop, label: 'Starts At'
 })
-ok('closed: the trigger shows the committed wire value verbatim', () => {
-  assert.match(closed, /2026-08-29T15:53:37/)
+ok('closed: the trigger shows the committed value in the default '
+  + 'Timestamp Format', () => {
+  assert.match(closed, /2026-08-29 3:53 PM/)
+  assert.doesNotMatch(closed, /2026-08-29T15:53:37/)
 })
 ok('closed: no panel and no native input until opened', () => {
   assert.doesNotMatch(closed, /datetime-local/)
@@ -75,11 +80,34 @@ ok('closed: no panel and no native input until opened', () => {
   assert.match(closed, /aria-haspopup="dialog"/)
 })
 ok('closed: the trigger is named for its field, "not set" when empty', () => {
-  assert.match(closed, /aria-label="Starts At: 2026-08-29T15:53:37"/)
+  assert.match(closed, /aria-label="Starts At: 2026-08-29 3:53 PM"/)
   const empty = render(DateTimePicker, {
     value: null, onChange: noop, label: 'Starts At'
   })
   assert.match(empty, /aria-label="Starts At: not set"/)
+})
+ok('closed: the 24-hour Timestamp Format shows the committed wire value '
+  + 'verbatim, and null restores the default', () => {
+  try {
+    assert.equal(
+      dateTime.setTimestampFormat(dateTime.FORMAT_24_HOUR), true)
+    const iso = render(DateTimePicker, {
+      value: '2026-08-29T15:53:37', onChange: noop, label: 'Starts At'
+    })
+    assert.match(iso, /2026-08-29T15:53:37/)
+    assert.match(iso, /aria-label="Starts At: 2026-08-29T15:53:37"/)
+    assert.doesNotMatch(iso, /3:53 PM/)
+  } finally {
+    // The default again, for this block's last check and the blocks
+    // after it.
+    dateTime.setTimestampFormat(null)
+  }
+  assert.equal(dateTime.getTimestampFormat(),
+    dateTime.DEFAULT_TIMESTAMP_FORMAT)
+  const back = render(DateTimePicker, {
+    value: '2026-08-29T15:53:37', onChange: noop, label: 'Starts At'
+  })
+  assert.match(back, /2026-08-29 3:53 PM/)
 })
 ok('closed: null, [], undefined and "" read as unset, never "null"', () => {
   for (const unset of [null, [], undefined, '']) {

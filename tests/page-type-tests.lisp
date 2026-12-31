@@ -74,13 +74,14 @@ plus TYPES spliced as key/def pairs."
 
 (defun pt-pages-with-heading-title ()
   "The canonical :pages content type with :widget :heading on its
-:title — an ordinary (non-page) type declaring the page-only
-widget (the compile-field rejection probe: valid-widget-value is a
-pure membership check, so the field passes it and the rejection
-must fire in compile-field). Binds the field def first — setf of
-getf expands its first argument as a place, and u:tree-get has no
-setf expander; the bound variable is the legal place, and the
-shared sublist is what the mutation reaches."
+:title — an ordinary (non-page) type declaring the widget
+(pt-heading-on-ordinary-type-compiles: an ordinary heading
+compiles, and the compiled field carries the widget; the widget's
+ordinary-type rules are tests/heading-tests.lisp's). Binds the
+field def first — setf of getf expands its first argument as a
+place, and u:tree-get has no setf expander; the bound variable is
+the legal place, and the shared sublist is what the mutation
+reaches."
   (let* ((pages (copy-tree (pt-pages-type)))
          (title (u:tree-get pages :fields :title)))
     (setf (getf title :ui) '(:label "Title" :widget :heading))
@@ -660,15 +661,17 @@ The message names the second field."
     (is (and msg (search "BODY" msg))
       "the error must name the second field: ~a" msg)))
 
-(test pt-heading-on-ordinary-type-signals
-  ":widget :heading on an ordinary (non-page) field signals in
-compile-field — the page-only rejection lives there, beside the
-:search-select requires-:target check, not in valid-widget-value
-(a pure membership check: a page field must pass it to reach the
-page allowlist, and compile-field never runs on a page field)."
-  (signals error
-    (compile-model
-      (list :pages (pt-pages-with-heading-title)))))
+(test pt-heading-on-ordinary-type-compiles
+  ":widget :heading on an ordinary (non-page) field compiles — the
+widget is legal on ordinary types (a single text value of the
+record's own, one per type; tests/heading-tests.lisp holds those
+rules) — and the compiled :pages field :title carries the widget
+in its :ui. The page author still owns a page field's presentation:
+an omitted page-field :ui never inherits the content field's
+widget."
+  (let* ((m (compile-model (list :pages (pt-pages-with-heading-title))))
+         (ui (u:tree-get m :pages :fields :title :ui)))
+    (is (eq :heading (getf ui :widget)))))
 
 (test pt-heading-non-text-signals
   ":widget :heading on a non-text content column is a compile error
@@ -754,10 +757,10 @@ the body's finalized :ui routes :markdown."
 
 (test pt-heading-compiles
   "A page field with :widget :heading compiles through both
-allowlists — *widgets* carries it past valid-widget-value (the
-page-only rejection lives in compile-field, which never runs on a
-page field) and *page-widgets* admits it — and the finalized :ui
-carries the widget and :hide-label t verbatim."
+allowlists — *widgets* carries it past valid-widget-value and
+*page-widgets* admits it — and the finalized :ui carries the widget
+and :hide-label t verbatim. A page field never reaches compile-field,
+where the ordinary-type heading rules live."
   (let* ((m (compile-model
               (pt-model
                 :about (pt-page-def

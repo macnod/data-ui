@@ -193,7 +193,7 @@ An item at `20 Planning` with its `agent-config` set is driven by the planning d
 - `:ui` is the extension point, passed through verbatim — new `:widget` values need one keyword added to the `*widgets*` whitelist in `lisp/model.lisp` (plus a frontend branch); everything downstream of the whitelist is widget-agnostic. `:widget`, `:read-only`, `:not-null`, and `:table` are consumed by the React components.
 - Permission flags (`create` / `delete` / `update`) from `/api/list` control visibility of Add, Delete, and Edit controls.
 - `:widget :button` renders a button on the edit form; `onClick` posts to `/api/actions`; disabled while status is `running`.
-- `:widget :image` / `:image-list` render thumbnail grids with a modal lightbox; the `:table` key tells the frontend which type to use for `/api/file` URLs.
+- `:widget :image` / `:image-list` render thumbnail grids with a modal lightbox: the lightbox plays an MP4 — a native player, where Left / Right page the gallery and never seek. The `:table` key tells the frontend which type to use for `/api/file` URLs.
 
 ## Status Digest (September 2026)
 

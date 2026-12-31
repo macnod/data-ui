@@ -949,6 +949,38 @@ a normal field and unaffected."
                (not (member form '(:list-form :view-form))))
       t)))
 
+(defun timestamp-column-p (type-key field-key)
+  ":private: T when the compiled field FIELD-KEY of TYPE-KEY is :type
+:timestamp."
+  (eq (u:tree-get *compiled-model* type-key :fields field-key :type)
+    :timestamp))
+
+(defun timestamp-source-column-p (source)
+  ":private: T when SOURCE — a compiled :source or :source-all plist —
+names a :table and a :column whose field, on that table's type, is :type
+:timestamp: the column a reference field or a table-sourced list
+displays."
+  (let ((table (getf source :table))
+        (column (getf source :column)))
+    (and table column
+      (eq (u:tree-get *compiled-model* table :fields column :type)
+        :timestamp)
+      t)))
+
+(defun timestamp-field-p (type-key field-key)
+  ":private: T when a value of FIELD-KEY on TYPE-KEY is a timestamp cell,
+so the wire renders it in the caller's zone and input reads it in that
+zone (backlog item \"Time zone\"). A field's own :type decides first;
+otherwise its row-display :source does — a :target field declares :type
+:text though it displays another type's column, and a join-table list
+declares :type :list — so a reference field displaying a timestamp
+column is typed by the column it displays, never by the text it is
+declared as. The same predicate types the operands the backend matches
+against that column (inbound-*)."
+  (or (timestamp-column-p type-key field-key)
+    (timestamp-source-column-p
+      (u:tree-get *compiled-model* type-key :fields field-key :source))))
+
 (defun fe-fields (type-key user)
   (loop
     for form in *forms*
@@ -1007,7 +1039,27 @@ a normal field and unaffected."
                          ;; never collide with it.
                          :identity (getf field-def :identity)
                          :sortable (getf field-def :sortable)
-                         :searchable (getf field-def :searchable))
+                         :searchable (getf field-def :searchable)
+                         ;; One schema fact for the read surfaces: the
+                         ;; field's value is a timestamp cell, so the
+                         ;; frontend renders it in the user's Timestamp
+                         ;; Format where it is only read (backlog item
+                         ;; "Timestamp display format"). Typed by
+                         ;; timestamp-field-p — the same predicate the
+                         ;; wire's zone rendering uses — so a :target
+                         ;; field or a :join-table list displaying a
+                         ;; timestamp column, and a rollup's :timestamp
+                         ;; measure, are flagged beside an own column.
+                         ;; Unconditional like :identity, but an explicit
+                         ;; :true / :false (true-or-false's shape) and
+                         ;; NOT a registered JSON boolean key: the
+                         ;; registry matches every plist by key at any
+                         ;; depth, so a registered :timestamp would turn
+                         ;; a record's empty list under a field named
+                         ;; "timestamp" from [] into false.
+                         :timestamp (if (timestamp-field-p type-key
+                                                           field-key)
+                                        :true :false))
                          ;; Two relation keys ride the leading
                          ;; plist, one per field family. :column
                          ;; rides it only on :target fields (the
@@ -1382,7 +1434,16 @@ plist-to-json as {\"field\": ..., \"dir\": ...} / JSON null."
     (ensure-directories-exist fs-path)
     logical-path))
 
-(defun delete-single-file (type-key logical-path &optional resource)
+(defun delete-single-file (type-key logical-path &optional resource uuid)
+  ":private: Removes the row of TYPE-KEY at LOGICAL-PATH — through its
+  resource, RESOURCE when the caller has it, else looked up by type and
+  exact path — and then its file (a leaf) or its folder, when empty (a
+  non-leaf). The row's removal is one root of a cascade: rows a foreign
+  key takes from it lose their files too (delete-with-cascade-files).
+  UUID is that row's own when the caller has it; otherwise it is read by
+  type and exact path, and only where an edge leaves TYPE-KEY — from a
+  type no delete below reaches a file, no extra query runs. A resource
+  name is never a uuid."
   (let* ((is-leaf (u:tree-get *compiled-model* type-key :is-leaf))
           (fs-path (fs-path type-key logical-path))
           (path-field (path-field type-key))
@@ -1390,11 +1451,16 @@ plist-to-json as {\"field\": ..., \"dir\": ...} / JSON null."
                   resource
                   (find-resource-name
                     type-key
-                    `((,type-key ,path-field :eq ,logical-path))))))
+                    `((,type-key ,path-field :eq ,logical-path)))))
+          (uuid (or uuid
+                    (when (cascade-reaches-files-p type-key)
+                      (fs-row-id type-key logical-path)))))
     (pl:pdebug :in "delete-single-file" :step 1
       :is-leaf is-leaf :fs-path fs-path :path-field path-field
-      :resource name :logical-path logical-path :type-key type-key)
-    (a:remove-resource *rbac* name)
+      :resource name :logical-path logical-path :type-key type-key
+      :uuid uuid)
+    (delete-with-cascade-files type-key uuid
+      (lambda () (a:remove-resource *rbac* name)))
     (if is-leaf
       (progn
         (pl:pdebug :in "delete-single-file" :step 2
@@ -1457,13 +1523,370 @@ plist-to-json as {\"field\": ..., \"dir\": ...} / JSON null."
       :status "deleted file or directory"
       :path path)))
 
-(defun delete-file-or-directory (type-key logical-path)
+(defun delete-file-or-directory (type-key logical-path &optional uuid)
+  ":private: Deletes the record of TYPE-KEY stored at LOGICAL-PATH: a
+  leaf's own file, or a directory's whole listing, each entry through
+  delete-single-file — so every entry's cascade takes its files too.
+  UUID is the record's own, when the caller has it."
   (pl:pdebug :in "delete-file-or-directory"
     :type-key type-key :logical-path logical-path)
   (if (u:tree-get *compiled-model* type-key :is-leaf)
-    (delete-single-file type-key logical-path)
+    (delete-single-file type-key logical-path nil uuid)
     (delete-directory-recursively type-key logical-path)))
 
+;;
+;; BEGIN Cascade file functions
+;;
+;; A row with a path field that a foreign-key cascade deletes used to
+;; keep its file: delete-single-file removed the file of the record it
+;; was handed, and a row a cascade took never passed through it. The
+;; row-resource trigger (dui_delete_row_resource, lisp/model.lisp) takes
+;; the row's resources row; SQL cannot reach the file system. These
+;; functions are the file system's half, for a delete made through
+;; be-delete: the stored files of the rows a cascade will take are
+;; collected while their rows still stand, the database delete then runs
+;; exactly as before, and afterwards each file is removed — only when no
+;; surviving row names it.
+;;
+;; Not covered, by decision: rows removed outside be-delete (raw SQL,
+;; reset-tables, DROP, TRUNCATE — no Lisp runs there), a crash between
+;; the delete and the removal, and files orphaned before this existed.
+;; No sweep and no queue: /api/upload stores bytes at their final path
+;; before any row exists, so "a file no row names" is a normal state.
+;;
+
+(defun cascade-fk-column-p (field-def)
+  ":private: T when the compiled FIELD-DEF is a stored foreign key that
+a delete follows: singular-target-field-p's classification (a :target,
+no :join-table, not the injected :id), a real column, and the default
+cascade — compile-field writes `references <target>(id) on delete
+cascade` for exactly these, and `on delete set null` for a field on
+:on-delete :set-null, whose row survives its target. The injected :id is
+left out twice over: it is a base field, and its :resources target is
+the row's own resource link, not an edge between two rows."
+  (and (singular-target-field-p field-def)
+    (getf field-def :column)
+    (getf field-def :name-sql)
+    (not (equal (getf field-def :target) :resources))
+    (not (equal (getf field-def :on-delete) :set-null))
+    t))
+
+(defun cascade-references ()
+  ":private: The compiled model's cascade edges — one (parent-type
+child-type column) per stored foreign key, the column being the compiled
+:name-sql exactly as the DDL spelled it (:force-sql-name honored). An
+edge runs from the referenced row to the row that holds the key:
+deleting the parent takes the child. A type without a table (a rollup, a
+page) holds no rows and gives none. Pure: the compiled model is read and
+no SQL runs."
+  (loop for child-type in *compiled-model* by #'cddr
+    for fields = (u:tree-get *compiled-model* child-type :fields)
+    when (u:tree-get *compiled-model* child-type :table-name)
+      append (loop for field-def in (cdr fields) by #'cddr
+                   when (cascade-fk-column-p field-def)
+                     collect (list (getf field-def :target) child-type
+                               (getf field-def :name-sql)))))
+
+(defun fs-file-type-p (type-key)
+  ":private: T when TYPE-KEY is a file-system-backed tree leaf: each of
+its rows names one stored file through its path field. The rows whose
+files a cascade cleanup removes are rows of such a type. A non-leaf (a
+directory) owns a path but no file, and a cascaded directory row never
+takes its folder: the folder may hold files of rows that still stand."
+  (and (u:tree-get *compiled-model* type-key :fs-backed)
+    (u:tree-get *compiled-model* type-key :is-leaf)
+    (path-field type-key)
+    t))
+
+(defun fs-path-column (type-key)
+  ":private: The stored column of TYPE-KEY's path field — nil when the
+type has none."
+  (let ((field-key (path-field type-key)))
+    (and field-key
+      (u:tree-get *compiled-model* type-key :fields field-key :name-sql))))
+
+(defun cascade-edges-to-files ()
+  ":private: The edges a delete walks for files: cascade-references kept
+to those whose child type leads to a stored file — a file leaf, or by
+fixed point up the foreign keys any type a cascade from which reaches
+one. A self edge is kept. An edge whose child leads to no file is
+dropped, so a delete whose rows take no file with them runs no
+descendant query at all. Pure."
+  (let ((edges (cascade-references))
+        (leading (loop for type-key in *compiled-model* by #'cddr
+                       when (fs-file-type-p type-key) collect type-key)))
+    (loop
+      with settled = nil
+      until settled
+      do (setf settled t)
+         (dolist (edge edges)
+           (unless (member (first edge) leading)
+             (when (member (second edge) leading)
+               (push (first edge) leading)
+               (setf settled nil))))
+      finally
+      (return
+        (remove-if-not (lambda (edge) (member (second edge) leading))
+          edges)))))
+
+(defun cascade-reaches-files-p (type-key)
+  ":private: T when a cascade from a TYPE-KEY row can reach a file row:
+cascade-edges-to-files holds an edge leaving TYPE-KEY. NIL means a
+delete there takes no file with it, and nothing below it runs a query."
+  (and (find type-key (cascade-edges-to-files) :key #'first) t))
+
+(defun cascade-child-rows (edge ids)
+  ":private: One level of the walk down EDGE — (parent-type child-type
+column) — from the parent rows IDS: every child row whose COLUMN holds
+one of them, as (:id <uuid>) and, when the child is a file leaf, (:path
+<logical path>). One statement. The ids travel as one uuid[] bind
+parameter (uuid-array-literal) and every identifier is the compiled
+model's own — never request text. An internal read under a:with-rbac
+with no permission filter: PostgreSQL's cascade consults none, and the
+one authorization decision is the caller's, on the record it asked to
+delete. A failed statement signals, before anything has been deleted."
+  (let* ((child-type (second edge))
+         (path-column (and (fs-file-type-p child-type)
+                           (fs-path-column child-type))))
+    (a:with-rbac (*rbac*)
+      (a:rbac-query
+        (cons (format nil "select id~@[, ~a as path~] ~
+                          from ~a where ~a = any($1::uuid[])"
+                      path-column
+                      (u:tree-get *compiled-model* child-type :table-name)
+                      (third edge))
+          (list (uuid-array-literal ids)))))))
+
+(defun cascade-file-paths (type-key uuid)
+  ":private: The rows a delete of the row UUID of TYPE-KEY takes by
+foreign-key cascade — its strict descendants over
+cascade-edges-to-files — breadth first, one entry per row:
+(:type <type-key> :id <uuid> :path <logical path>). :path is the
+logical path of a file leaf's row (nil where the column reads SQL
+NULL) and nil for every other row. The root is never an entry. A row
+reached by two edges and a cycle back to a row already taken are each
+taken once: a visited set of (type uuid) pairs is seeded with the root
+and grows with every row taken, a file row that is itself a parent
+included. One statement per edge and level, and none when no edge leaves
+TYPE-KEY. A failed statement signals, before anything has been deleted."
+  (let ((edges (cascade-edges-to-files))
+        (root (list type-key uuid)))
+    (labels
+        ((ids-of-type (frontier type-key)
+           ;; a frontier row is (type-key uuid): its second element is
+           ;; the uuid itself, a string and not a one-element list
+           (mapcar #'second
+             (remove-if-not (lambda (pair) (eq (first pair) type-key))
+               frontier)))
+         (walk (frontier visited)
+           (loop
+             with taken = nil
+             with next = nil
+             for edge in edges
+             for ids = (ids-of-type frontier (first edge))
+             when ids
+               do (dolist (row (cascade-child-rows edge ids))
+                    (let* ((id (getf row :id))
+                           (pair (list (second edge) id)))
+                      (unless (member pair visited :test #'equal)
+                        (push pair next)
+                        (push pair visited)
+                        (push (list :type (second edge) :id id
+                                    :path (value-or-nil (getf row :path)))
+                          taken))))
+             finally
+             (return
+               (if next
+                 (append (nreverse taken) (walk next visited))
+                 (nreverse taken))))))
+      (walk (list root) (list root)))))
+
+(defun valid-cascade-file-path (path)
+  ":private: PATH when it is a logical path a file leaf may store under —
+absolute, longer than the root, not ending in a slash (a directory), and
+made of segments that are neither empty, `.` nor `..` and hold no
+backslash or control character — else NIL. A stored path that fails
+this is never resolved against the file system."
+  (and (stringp path)
+    (u:starts-with path "/")
+    (> (length path) 1)
+    (not (u:ends-with path "/"))
+    (every
+      (lambda (segment)
+        (and (plusp (length segment))
+          (not (member segment '("." "..") :test #'string=))
+          (not (find-if
+                 (lambda (ch)
+                   (or (char< ch #\Space) (char= ch #\Del)
+                     (char= ch #\\)))
+                 segment))))
+      (re:split "/" (subseq path 1)))
+    path))
+
+(defun cascade-file-groups (entries)
+  ":private: Two values from ENTRIES, the rows a finished delete took by
+cascade (cascade-file-paths). The first: the removal candidates, an
+alist ((scope-type (type-key id path) ...) ...) grouping them by the
+tree they are stored in (parent-type), one candidate per distinct stored
+file — deduplicated on the scoped path fs-path resolves (scoped-path),
+since two leaf types under one tree name one file by one path. The
+second: the entries of a file leaf whose stored path is no path a file
+may be removed by (valid-cascade-file-path) — reported, never resolved.
+An entry without a path, a plain row the cascade passed through, is
+neither."
+  (let ((groups nil)
+        (seen nil)
+        (invalid nil))
+    (dolist (entry entries)
+      (let ((type-key (getf entry :type))
+            (path (getf entry :path)))
+        (when path
+          (if (and (fs-file-type-p type-key)
+                   (valid-cascade-file-path path))
+            (let* ((scope (parent-type type-key))
+                   (key (scoped-path scope path))
+                   (group (assoc scope groups :test #'eq)))
+              (unless (member key seen :test #'string=)
+                (push key seen)
+                (if group
+                  (push (list type-key (getf entry :id) path) (cdr group))
+                  (push (cons scope
+                          (list (list type-key (getf entry :id) path)))
+                    groups))))
+            (push entry invalid)))))
+    (values (nreverse groups) invalid)))
+
+(defun cascade-live-paths (scope-type paths)
+  ":private: The paths among PATHS that a row still names: one statement
+per path-bearing type stored under SCOPE-TYPE (child-types — the leaves
+and the non-leaf that parent to it), each selecting its own path column
+with `= any($1::text[])`. The paths travel as one bound list, quoted by
+the driver. No permission filter: a row invisible to the deleter still
+owns its file. Signals when a statement fails."
+  (let ((live nil))
+    (dolist (type-key (child-types scope-type))
+      (let ((path-column (fs-path-column type-key)))
+        (when path-column
+          (let ((table (u:tree-get *compiled-model* type-key :table-name)))
+            (a:with-rbac (*rbac*)
+              (setf live
+                (append
+                  (a:rbac-query
+                    (list (format nil "select ~a from ~a ~
+                                      where ~a = any($1::text[])"
+                            path-column table path-column)
+                      paths)
+                    :column)
+                  live)))))))
+    (u:distinct-strings live)))
+
+(defun cascade-unlink-file (type-key path)
+  ":private: Remove the stored file PATH of the file leaf TYPE-KEY — the
+one place a cascade cleanup touches the file system. :removed when a
+file was there and is gone; nil when nothing was. Absent bytes are no
+error: a row whose file was already gone, or a path taken twice. The
+path is a valid leaf path inside the type's own tree (fs-path); a
+directory standing there is not a file and stays. A failed removal
+signals to the caller."
+  (let ((file (fs-path type-key path)))
+    (unless (eq (u:path-type file) :directory)
+      (uiop:delete-file-if-exists file)
+      :removed)))
+
+(defun remove-cascade-files (entries)
+  ":private: Remove the stored files of ENTRIES — the rows a finished
+delete took by cascade (cascade-file-paths) — and return the counts as a
+plist (:removed n :kept k :failed m). A file goes only when no surviving
+row names it: each tree's live paths are read across every leaf type
+stored under it before any file in that tree is touched (:kept). A
+statement that fails skips that whole tree, and a removal that fails
+leaves its file and its siblings' work goes on — both logged at error
+and counted :failed, with an entry whose stored path is not a removable
+path. Bytes already absent count :removed. Never signals: a delete that
+has happened is never failed on account of its files, and nothing here
+reaches a response — the counts are for the log."
+  (let ((removed 0)
+        (kept 0)
+        (failed 0))
+    (multiple-value-bind (groups invalid)
+        (cascade-file-groups entries)
+      (dolist (entry invalid)
+        (incf failed)
+        (pl:perror :in "remove-cascade-files"
+          :status "cascade file left: its stored path is not a removable path"
+          :type-key (getf entry :type) :id (getf entry :id)
+          :path (getf entry :path)))
+      (dolist (group groups)
+        (destructuring-bind (scope . candidates) group
+          (handler-case
+              (let ((live (cascade-live-paths scope
+                              (mapcar #'third candidates))))
+                (dolist (candidate candidates)
+                  (destructuring-bind (type-key id path) candidate
+                    (pl:pdebug :in "remove-cascade-files"
+                      :scope-type scope :type-key type-key :id id
+                      :path path :live (member path live :test #'string=))
+                    (cond
+                      ((member path live :test #'string=) (incf kept))
+                      (t
+                        (handler-case
+                            (when (cascade-unlink-file type-key path)
+                              (incf removed))
+                          (error (e)
+                            (incf failed)
+                            (pl:perror :in "remove-cascade-files"
+                              :status "cascade file not removed"
+                              :type-key type-key :id id :path path
+                              :error e))))))))
+            (error (e)
+              (incf failed (length candidates))
+              (pl:perror :in "remove-cascade-files"
+                :status "cascade files left: the live-name check failed"
+                :scope-type scope :candidates (length candidates)
+                :error e)))))
+      (let ((counts (list :removed removed :kept kept :failed failed)))
+        (when (or (plusp removed) (plusp kept) (plusp failed))
+          (pl:pinfo :in "remove-cascade-files" :status "cascade files"
+            :removed removed :kept kept :failed failed))
+        counts))))
+
+(defun fs-row-id (type-key logical-path)
+  ":private: The uuid of the TYPE-KEY row whose path field holds
+LOGICAL-PATH — nil when no row does. One statement on the type's own
+table, by the compiled path column. The resource name is no uuid: this
+is the id a cascade is walked from."
+  (let ((path-column (fs-path-column type-key)))
+    (and path-column
+      (a:with-rbac (*rbac*)
+        (a:rbac-query
+          (list (format nil "select id from ~a where ~a = $1"
+                  (u:tree-get *compiled-model* type-key :table-name)
+                  path-column)
+            logical-path)
+          :single)))))
+
+(defun delete-with-cascade-files (type-key uuid thunk)
+  ":private: Run THUNK — a delete of the row UUID of TYPE-KEY — with the
+files of the rows its cascade takes. In order: the doomed rows' paths
+are collected while they still stand (cascade-file-paths); THUNK runs
+and its values are returned as its own; then, on a normal return, the
+files no surviving row names are removed (remove-cascade-files). A
+collection that fails signals here, and THUNK never runs: better a
+delete refused than its files lost. A THUNK that signals propagates its
+condition untouched, and no file is removed. The removal after the
+delete is protected — an unexpected error there is logged, and the
+delete's own result stands. A NIL UUID collects nothing."
+  (let ((entries (and uuid (cascade-file-paths type-key uuid)))
+        (result (multiple-value-list (funcall thunk))))
+    (handler-case
+        (remove-cascade-files entries)
+      (error (e)
+        (pl:perror :in "delete-with-cascade-files"
+          :status "cascade file cleanup failed"
+          :type-key type-key :uuid uuid :error e)))
+    (values-list result)))
+
+;;
 ;;
 ;; END Filesystem functions
 ;;
@@ -4777,7 +5200,20 @@ FILTERS is a list of filters, where each filter contains a type key (not
 necessarily TYPE-KEY), a field key, an operator key, and a value of the
 appropriate type for the field. All filters must match in order for a record to
 be selected. Alternatively, FILTERS may be string instead, in which case it is
-treated as the UUID of the record to be deleted."
+treated as the UUID of the record to be deleted.
+
+The files of a cascade. A foreign key that takes rows with this record —
+on delete cascade, through any depth, by the :auto arm or a custom
+:delete function alike — would leave each row's file on disk: nothing
+in the database reaches the file system. So the stored files of the
+rows the cascade will take are collected first, while their rows still
+stand, and removed once the delete has returned — each only when no
+surviving row names it (cascade-file-paths, remove-cascade-files). The
+record's own file is removed as before. A collection that fails signals
+before anything is deleted; a file that cannot be removed afterwards is
+logged and left, and never fails a delete that has already happened.
+Rows taken outside this function — raw SQL, reset-tables — keep their
+files."
   (valid-compiled-model)
   (valid-type-key type-key)
   (valid-non-rollup-type-key type-key)
@@ -4826,16 +5262,19 @@ treated as the UUID of the record to be deleted."
           (case f
             (:auto
               (if logical-path
-                (delete-file-or-directory type-key logical-path)
+                (delete-file-or-directory type-key logical-path uuid)
                 (let ((resource-name (id-to-resource-name uuid)))
                   (when resource-name
-                    (a:remove-resource *rbac* resource-name)))))
+                    (delete-with-cascade-files type-key uuid
+                      (lambda ()
+                        (a:remove-resource *rbac* resource-name)))))))
             (otherwise
               (report-e "be-delete"
                 "Can't delete ~s (~a) with :delete function ~s"
                 type-key uuid f))))
         ((functionp f)
-          (funcall f type-key record user))
+          (delete-with-cascade-files type-key uuid
+            (lambda () (funcall f type-key record user))))
         (t (report-ve "be-delete"
              "Invalid delete function for type ~s: ~s" ~type-key ~f)))
       (run-lifecycle-hooks post-delete type-key nil user
@@ -5675,10 +6114,12 @@ new row's uuid."
 NAME, or nil when there is no such row, the value is blank, or the
 read fails for any reason (logged — a chrome read never takes a
 page or /api/info down). Direct SQL in the usage-recent-p shape,
-not be-list: site-chrome runs this twice per document render and
-render-record-document calls site-chrome twice (once directly,
-once inside record-json-ld) — four reads per record page — and
-the system's own authority should not route through the permission
+not be-list: a record page reads this three times — site-chrome
+runs it twice per document (the banner and footer slots;
+render-record-document calls site-chrome once, and record-json-ld
+takes that chrome plist and never calls it) and render-record-intro
+reads the heading slot once through page-heading-style — and the
+system's own authority should not route through the permission
 machinery. Column names come from the compiled field defs
 (:name-sql), so a :force-sql-name rename cannot desync the SQL
 from the type. The stored value was sanitized by the :pre-create /

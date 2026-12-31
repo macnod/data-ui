@@ -9,19 +9,30 @@ import fs from 'node:fs'
 import path from 'node:path'
 import url from 'node:url'
 import ts from 'typescript'
+import { createRequire } from 'node:module'
 
 const here = path.dirname(url.fileURLToPath(import.meta.url))
-const src = fs.readFileSync(
-  path.join(here, 'urlState.ts'), 'utf8')
-const out = ts.transpileModule(src, {
-  compilerOptions: {
-    module: ts.ModuleKind.ESNext,
-    target: ts.ScriptTarget.ES2020
-  }
-}).outputText
-const mod = await import(
-  'data:text/javascript;base64,'
-  + Buffer.from(out).toString('base64'))
+const require = createRequire(import.meta.url)
+
+// urlState now imports the civil-date helpers. Transpile both modules
+// to CommonJS and shim that one relative import, just as the picker
+// tests do; a data-URL import cannot resolve a relative module.
+function load(file, shim) {
+  const out = ts.transpileModule(
+    fs.readFileSync(path.join(here, file), 'utf8'), {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2020
+      }
+    }).outputText
+  const mod = { exports: {} }
+  new Function('require', 'module', 'exports', out)(
+    shim, mod, mod.exports)
+  return mod.exports
+}
+const dateTime = load('dateTime.ts', require)
+const mod = load('urlState.ts',
+  id => id === './dateTime' ? dateTime : require(id))
 const { canonicalize, parseHash, parseQueryString, buildUrlState,
         writeUrl, urlStatesEqual, parseScope, scopeToParam,
         serializeUrlState, hashFor, viewQueryOf } = mod
@@ -639,5 +650,63 @@ ok('view-queries: the whole state is not the view-query (page differs)',
     assert.equal(urlStatesEqual(view, viewQueryOf(live)), true)
     assert.equal(urlStatesEqual(view, live), false)
   })
+
+// ---- civil-date range state ----
+ok('dates: canonicalize pads typed pairs, sorts fields and fixes entry key order', () => {
+  const c = canonicalize({
+    type: 'events',
+    dates: {
+      'Z-Field': { from: '2026-1-2', to: '2026-1-3' },
+      'a-field': { preset: 'last-30-days' }
+    }
+  })
+  assert.deepEqual(c.dates, {
+    'a-field': { preset: 'last-30-days' },
+    'z-field': { from: '2026-01-02', to: '2026-01-03' }
+  })
+  assert.deepEqual(Object.keys(c.dates['z-field']), ['from', 'to'])
+})
+
+ok('dates: parse, serialize and saved-view projection round trip', () => {
+  const state = canonicalize({
+    type: 'events', id: UUID, mode: 'edit', page: 4,
+    dates: {
+      'starts-at': { preset: 'last-7-days' },
+      'ends-at': { from: '2026-12-01', to: '2026-12-31' }
+    }
+  })
+  const query = serializeUrlState(state)
+  const parsed = parseQueryString(query)
+  assert.deepEqual(canonicalize(parsed), state)
+  const view = viewQueryOf(state)
+  assert.deepEqual(view.dates, state.dates)
+  assert.equal('id' in view, false)
+  assert.equal('page' in view, false)
+  assert.deepEqual(viewQueryOf(parsed), view)
+})
+
+ok('dates: buildUrlState carries the live range object', () => {
+  const b = buildUrlState({
+    type: 'events', recordId: null, recordMode: 'view',
+    debouncedSearch: '', debouncedNotTerm: '', listFilters: {},
+    boolFilters: {}, dateFilters: { 'starts-at': { preset: 'today' } },
+    hideExclusive: true, sortField: null, sortDir: 'asc', currentPage: 1,
+    scope: { kind: 'none' }
+  })
+  assert.deepEqual(b.dates, { 'starts-at': { preset: 'today' } })
+})
+
+ok('dates: a malformed param warns and drops only dates', () => {
+  const quiet = console.warn
+  console.warn = () => {}
+  try {
+    const parsed = parseQueryString(
+      'type=events&q=keep&dates=%7B%22starts-at%22%3A%7B%22from%22%3A%222026-02-30%22%2C%22to%22%3A%222026-03-01%22%7D%7D')
+    assert.equal(parsed.q, 'keep')
+    assert.equal('dates' in parsed, false)
+  } finally {
+    console.warn = quiet
+  }
+})
 
 console.log(`\n${passed} tests passed`)

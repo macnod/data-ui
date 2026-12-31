@@ -1,10 +1,11 @@
 // DateTimePicker — the :widget :date-time editor for a :type
 // :timestamp field (the compiler enforces the pairing).
 //
-// A trigger button shows the committed value, verbatim in the
-// wire's YYYY-MM-DDTHH:MM:SS. Clicking opens a small panel under
-// it that edits a DRAFT — nothing reaches the form until the
-// panel closes, which is what gives the buttons their work
+// A trigger button shows the committed value in the user's Timestamp
+// Format (Settings; `YYYY-MM-DD h:mm AM/PM` by default); the panel
+// edits the wire's YYYY-MM-DDTHH:MM:SS. Clicking the trigger opens a
+// small panel under it that edits a DRAFT — nothing reaches the form
+// until the panel closes, which is what gives the buttons their work
 // (Donnie's Note "OK or Select button"):
 //
 //   OK     applies the draft as it stands: a value, or '' — the
@@ -116,7 +117,8 @@ import type {
   MouseEvent as ReactMouseEvent
 } from 'react'
 import {
-  clockHour, daysInMonth, dismissCommit, isPm, monthGrid,
+  clockHour, daysInMonth, dismissCommit, formatTimestamp,
+  getTimestampFormat, isPm, monthGrid,
   nowParts, openingDraft, parseClockHour, parsePickerDate, parsePickerUnit,
   pickerDraft, pickerParts, readPickerText, shiftMonth, stepClockHour,
   todayDate, toWireDateTime, wireHour
@@ -600,6 +602,11 @@ export default function DateTimePicker({
   }, [open, draft, committed, onChange])
 
   const dialogLabel = label ? `${label} — date and time` : 'Date and time'
+  // How the committed value reads on the trigger and in its name: the
+  // user's Timestamp Format (Settings), read at render. The wire value
+  // itself — committed — stays what the panel opens on and what the
+  // gate below is on, so an unset field still reads "not set".
+  const shown = formatTimestamp(committed, getTimestampFormat())
 
   return (
     <div
@@ -615,7 +622,7 @@ export default function DateTimePicker({
         title="Pick a date and time"
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={label ? `${label}: ${committed || 'not set'}` : undefined}
+        aria-label={label ? `${label}: ${committed ? shown : 'not set'}` : undefined}
         onClick={open ? dismiss : show}
         style={{
           maxWidth: '100%',
@@ -623,7 +630,7 @@ export default function DateTimePicker({
           ...(committed ? {} : { color: 'var(--muted)' })
         }}
       >
-        📅 {committed || 'Pick a date and time…'}
+        📅 {committed ? shown : 'Pick a date and time…'}
       </button>
       {open && (
         <DateTimePanel

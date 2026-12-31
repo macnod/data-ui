@@ -554,38 +554,6 @@ value stays []: a :type :list field, a join-table (M2M) field, or a
     (getf field-def :join-table)
     (member (u:tree-get field-def :source :agg) '(:list :distinct))))
 
-(defun timestamp-column-p (type-key field-key)
-  ":private: T when the compiled field FIELD-KEY of TYPE-KEY is :type
-:timestamp."
-  (eq (u:tree-get *compiled-model* type-key :fields field-key :type)
-    :timestamp))
-
-(defun timestamp-source-column-p (source)
-  ":private: T when SOURCE — a compiled :source or :source-all plist —
-names a :table and a :column whose field, on that table's type, is :type
-:timestamp: the column a reference field or a table-sourced list
-displays."
-  (let ((table (getf source :table))
-        (column (getf source :column)))
-    (and table column
-      (eq (u:tree-get *compiled-model* table :fields column :type)
-        :timestamp)
-      t)))
-
-(defun timestamp-field-p (type-key field-key)
-  ":private: T when a value of FIELD-KEY on TYPE-KEY is a timestamp cell,
-so the wire renders it in the caller's zone and input reads it in that
-zone (backlog item \"Time zone\"). A field's own :type decides first;
-otherwise its row-display :source does — a :target field declares :type
-:text though it displays another type's column, and a join-table list
-declares :type :list — so a reference field displaying a timestamp
-column is typed by the column it displays, never by the text it is
-declared as. The same predicate types the operands the backend matches
-against that column (inbound-*)."
-  (or (timestamp-column-p type-key field-key)
-    (timestamp-source-column-p
-      (u:tree-get *compiled-model* type-key :fields field-key :source))))
-
 (defun timestamp-palette-p (type-key field-key)
   ":private: T when the :allowed-values palette under FIELD-KEY of
 TYPE-KEY holds timestamps. A palette is typed by the field its values

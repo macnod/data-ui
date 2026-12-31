@@ -9,15 +9,19 @@
 // their helpers, all as they were. Two additions: FileThumb's
 // `fit` prop and MarkdownImageBlock, both for the Markdown image
 // blocks — and, by item "Markdown fenced video", a third:
-// MarkdownVideoBlock, the player a `video` block draws.
+// MarkdownVideoBlock, the player a `video` block draws — and, by
+// item "Video playback in the image lightbox", a fourth:
+// LightboxVideo, the player the lightbox draws for a film.
 import { useEffect, useRef, useState } from 'react'
 import { defaultUrlTransform } from 'react-markdown'
 import { getAccessToken } from './api'
 import { captionFor } from './imageCaptions'
 import type { ImageCaption } from './imageCaptions'
 import {
-  isBrowserImage, isBrowserVideo, fileBadge, firstImageIndex
+  isBrowserImage, isBrowserVideo, fileBadge, firstImageIndex,
+  lightboxFace
 } from './fileKind'
+import { lightboxKey } from './lightbox'
 import {
   IMAGE_BLOCK_DEFAULT_WIDTH, parseImageBlockLine, telLinkUrl,
   videoCaptionRow
@@ -245,10 +249,11 @@ export function ImageModal({
   const indexRef = useRef(index)
   pathsRef.current = paths
   indexRef.current = index
-  // URLs whose <img> failed to load in this lightbox. Keyed by the
-  // built URL, so a token rotation rebuilds it and the file is
-  // retried. Gone when the lightbox unmounts. Paging away and back
-  // does not retry: the URL is already in here.
+  // URLs whose load failed in this lightbox: an <img>'s, or a
+  // player's that gave up. Keyed by the built URL, so a token
+  // rotation rebuilds it and the file is retried. Gone when the
+  // lightbox unmounts. Paging away and back does not retry: the
+  // URL is already in here.
   const [failed, setFailed] = useState<string[]>([])
 
   // Shrink guard: modalIndex outlives a refetch, so `paths`
@@ -271,28 +276,43 @@ export function ImageModal({
     caption: authored || currentPath,
     alt: authored || basename(currentPath)
   }
-  // A file the browser cannot draw — by its extension, or because
-  // the load failed — renders as a file card.
-  const asFile =
-    !isBrowserImage(currentPath) || failed.includes(current.src)
+  // The lightbox has three faces. A file the browser draws is the
+  // picture; a file it plays is the player; everything else — by
+  // its extension, or because the load failed — is the file card.
+  // lightboxFace decides, and the failed flag is the lightbox's
+  // own: `failed` is keyed by the URL it built, not by the path.
+  const face = lightboxFace(currentPath, failed.includes(current.src))
 
+  // The gallery's keys, read on window in the capture phase: the
+  // first listener any keydown in the document reaches. A focused
+  // player's own listener sits on the video element and runs
+  // before anything bubbling past it, so a bubble-phase listener
+  // here would see Left / Right only after the film had sought.
+  // On those two the default is cancelled and the propagation
+  // stopped, so no engine hands them to the player whatever its
+  // rule. Escape is read here and left to go on; every other key
+  // is not the gallery's and is not touched.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      const key = lightboxKey(e.key)
+      if (key === 'close') {
         onClose()
         return
       }
+      if (key === null) return
+      e.preventDefault()
+      e.stopPropagation()
       const n = pathsRef.current.length
       if (n === 0) return
       const cur = Math.min(indexRef.current, n - 1)
-      if (e.key === 'ArrowLeft')
+      if (key === 'previous')
         onNavigate((cur - 1 + n) % n)
-      else if (e.key === 'ArrowRight')
+      else
         onNavigate((cur + 1) % n)
     }
-    window.addEventListener('keydown', handler)
+    window.addEventListener('keydown', handler, true)
     return () => window.removeEventListener(
-      'keydown', handler
+      'keydown', handler, true
     )
   }, [onNavigate, onClose])
 
@@ -392,7 +412,17 @@ export function ImageModal({
           {current.caption}
         </div>
       )}
-      {asFile ? (
+      {/* The player is keyed by the lightbox's index and the file,
+          and never by the URL. A page to another film puts the same
+          component at the same position, and React would keep the
+          instance — its stale src and its playing film under the
+          next file's caption and Download link — so the key
+          remounts it and the unmount stops it. The path is in the
+          key because a refetch can reorder `paths` under an open
+          lightbox while the index stands; the URL is not, because
+          a token rotation rebuilds it and must not reset a film
+          mid-play. */}
+      {face === 'card' ? (
         <div
           onClick={e => e.stopPropagation()}
           style={{
@@ -412,6 +442,14 @@ export function ImageModal({
             Download
           </a>
         </div>
+      ) : face === 'player' ? (
+        <LightboxVideo
+          key={`${i}:${currentPath}`}
+          built={current.src}
+          alt={current.alt}
+          onGiveUp={src => setFailed(f =>
+            f.includes(src) ? f : [...f, src])}
+        />
       ) : (
         <img
           src={current.src}
@@ -444,6 +482,88 @@ export const cardButtonStyle: React.CSSProperties = {
   borderRadius: '4px',
   padding: '0.35rem 0.9rem',
   textDecoration: 'none'
+}
+
+// The lightbox's player (item "Video playback in the image
+// lightbox"): the element a Markdown `video` fence draws — the
+// <video controls> of MarkdownVideoBlock, no autoplay — where the
+// picture goes, under the same header links and caption strip, for
+// the current file when the browser plays it. At the picture's own
+// two maxima, so a film keeps its proportions and shrinks as the
+// picture does; no width from anywhere, for a lightbox has no
+// column. MarkdownVideoBlock is not changed and does not use this:
+// its retry state is its own, and its fallback is the tile with the
+// file's name, not the card.
+//
+// Every click stops at the element, on the line the <img> and the
+// card already use: the overlay's root closes on any click that
+// reaches it, and in Chrome a click on the native control bar —
+// play, the timeline, the volume, fullscreen — is a click on the
+// <video> for the page.
+//
+// The element carries the list rows' marker, `data-no-row-click`,
+// which ThumbnailGrid puts on each thumbnail for the click's sake;
+// here it is for the keyboard, for a click's stopPropagation stops
+// no keydown. In a list cell the lightbox is rendered inside the
+// row that opens the record, and the player is the first thing in
+// the overlay a keyboard can focus that is neither a button nor an
+// anchor: an Enter pressed on it would bubble to the row's handler
+// and open the record behind the overlay. That handler stands down
+// for a target that matches the marker — `closest` starts at the
+// element itself, a control inside the player included.
+//
+// The src is held in state from the first render and never set
+// from the prop: fileUrl is rebuilt with the access token on every
+// render, and a changed src runs the media load algorithm, which
+// stops a film and rewinds it. So a token rotation re-renders the
+// app and leaves a playing player alone. On `error` the player
+// follows MarkdownVideoBlock: when BUILT differs from the held src,
+// the old token died and a rotation has already happened, so the
+// render-time URL is swapped in; otherwise there is nothing to try
+// and it gives up — ON_GIVE_UP puts that URL into the lightbox's
+// `failed` list, which turns the player into the card as it turns
+// a failed <img>, and the next rotation finds the URL rebuilt,
+// not among the failed, and mounts a fresh player.
+//
+// Stopping is by unmounting: the lightbox keys the player by its
+// index and file, so a page to another file, and closing the
+// lightbox, unmounts it, and the HTML Standard's steps for a media
+// element removed from a document pause it. The cleanup asks for
+// the pause besides, so the stop rests on no engine's timing; on a
+// film already paused it does nothing.
+function LightboxVideo({ built, alt, onGiveUp }: {
+  built: string
+  alt: string
+  onGiveUp: (src: string) => void
+}) {
+  const [src, setSrc] = useState(built)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  useEffect(() => {
+    const video = videoRef.current
+    return () => { if (video) video.pause() }
+  }, [])
+  return (
+    <video
+      ref={videoRef}
+      data-no-row-click=""
+      src={src}
+      controls
+      preload="metadata"
+      playsInline
+      aria-label={alt}
+      onClick={e => e.stopPropagation()}
+      onError={() => {
+        if (built !== src) setSrc(built)
+        else onGiveUp(built)
+      }}
+      style={{
+        maxWidth: '90vw',
+        maxHeight: '80vh',
+        display: 'block',
+        cursor: 'default'
+      }}
+    />
+  )
 }
 
 export function ThumbnailGrid({

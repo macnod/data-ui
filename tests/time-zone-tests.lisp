@@ -1950,6 +1950,46 @@ integer and keeps SQL null as :null, page-row-value's form."
                   (is (= visits (getf row :visit-count))
                     "~a" token))))))))))
 
+(test tz-rest-date-range-operands-convert
+  "Both operands of a half-open date range use the caller's zone. The
+  Pacific local bounds include the winter row at the lower bound and the
+  summer row below the upper bound; moving the lower bound one hour later
+  excludes winter, while the upper bound still includes summer."
+  (tz-call
+    (flet ((names (lower upper)
+             (tz-sorted
+               (mapcar (lambda (record) (getf record :name))
+                 (getf (th-atr-rest-list
+                         :type "events"
+                         :filters (tz-json-filters
+                                    (list :events :starts-at :gte lower)
+                                    (list :events :starts-at :lt upper))
+                         :token "tz-token-pacific")
+                       :records)))))
+      (is (equal '("tz-noon" "tz-summer" "tz-winter")
+                 (names "2026-01-15T08:00:00" "2026-07-15T09:00:00")))
+      (is (equal '("tz-noon" "tz-summer")
+                 (names "2026-01-15T09:00:00" "2026-07-15T09:00:00"))))))
+
+(test tz-rest-date-range-gap-is-400
+  "A range operand in a spring-forward gap is the documented v1 400,
+  not a silent conversion or a 500; the pair never reaches the query."
+  (tz-call
+    (destructuring-bind (code message)
+        (or (tz-abort
+              (lambda ()
+                (th-atr-rest-list
+                  :type "events"
+                  :filters (tz-json-filters
+                             (list :events :starts-at :gte
+                                   "2026-03-08T02:30:00")
+                             (list :events :starts-at :lt
+                                   "2026-03-09T00:00:00"))
+                  :token "tz-token-pacific")))
+            (list nil nil))
+      (is (equal 400 code))
+      (is-true (tz-contains "2026-03-08T02:30:00" message)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Database: the UTC pin and the usage_when migration (the run's own test
 ;;; database only; the app database is never probed)

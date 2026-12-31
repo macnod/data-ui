@@ -7,7 +7,7 @@ Guided tours of the live applications introduced in [Live Demos](../README.md#li
 - **Guest access.** Every app, e-demo or demo, accepts the login `guest` with no password. Guests are read-only.
 - **Demo users.** The e-demo apps (To Do List, Home Chores, Books & Authors) publish demo users with write access. To Do List and Books & Authors publish `demos`, `alice`, and `bob`; Home Chores publishes `demos`, `donnie`, `tracy`, and `mel`. All share one public password: `TryDataUI2026!`. The roles they hold are what the stories below turn on.
 - **Nightly reset.** The e-demo apps reset to a known state every morning at 04:10 (US Pacific). Anything you change is gone by then; that is the point of a shared demo.
-- **Persistent demos.** Model Bank and Second Take keep their data overnight. Both are read-only for guests. Model Bank write access is available on request.
+- **Persistent demos.** Model Bank, Second Take, and Data UI Backlog keep their data overnight. All three are read-only for guests. Model Bank write access is available on request.
 
 ## To Do List
 
@@ -63,6 +63,16 @@ Suppose you're shooting scene 033 of *Night of the Living Dead* before you've fi
 2. Open **011 Barbra**. Enlarge the first photograph and check her feet at the kitchen door.
 3. On the second page of the list, open **033 Barbra**. The wardrobe now includes spare shoes. Enlarge the photograph to see which shoe is still on the rug.
 4. Open the **script** tab. On a wide screen, use the contents to jump to page 20 and find the fitting. Pages 5–8 cover the escape, including the scenes without dialogue.
+
+## Data UI Backlog
+
+**Link:** https://backlog.demo.data-ui.com/ **Login:** `guest`; no password, read-only.
+
+The backlog behind everything else on this page. Guests see only the items chosen for public viewing, each with its plans and journal notes; everything else is private.
+
+1. In the `items` tab, open **Saved list views**. Two agents each wrote an independent plan (Grok and Sofia), and a synthesizer merged them into one canonical plan.
+2. Follow the journal. Review findings 1 through 4 each drew an update disposition; the fifth found nothing substantive, which is the loop's stop signal.
+3. The implementation summary follows, and the item is Done.
 
 ---
 

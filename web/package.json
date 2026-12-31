@@ -17,9 +17,11 @@
     "test:picker-search": "node src/pickerSearch.test.mjs",
     "test:image-captions": "node src/imageCaptions.test.mjs",
     "test:file-kind": "node src/fileKind.test.mjs",
+    "test:lightbox": "node src/lightbox.test.mjs",
     "test:form-focus": "node src/formFocus.test.mjs",
     "test:form-roles": "node src/formRoles.test.mjs",
     "test:action-outcome": "node src/actionOutcome.test.mjs",
+    "test:submit-outcome": "node src/submitOutcome.test.mjs",
     "test:favicon": "node src/favicon.test.mjs",
     "test:file-url": "node src/filePublicUrl.test.mjs",
     "test:markdown-image-block": "node src/markdownImageBlock.test.mjs",
@@ -27,7 +29,10 @@
     "test:row-label": "node src/rowLabel.test.mjs",
     "test:date-time": "node src/dateTime.test.mjs",
     "test:date-time-picker": "node src/dateTimePicker.test.mjs",
-    "test:hide-label": "node src/hideLabel.test.mjs"
+    "test:date-range": "node src/dateRange.test.mjs",
+    "test:date-range-picker": "node src/dateRangePicker.test.mjs",
+    "test:hide-label": "node src/hideLabel.test.mjs",
+    "test:settings-read": "node src/settingsRead.test.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

@@ -1,6 +1,6 @@
-// The two shapes of a date-time value at the picker boundary.
-// Import-free by design: the node tests import the transpiled
-// module from a data: URL.
+// The shapes of a date-time value: two at the picker boundary, and
+// a third for reading. Import-free by design: the node tests import
+// the transpiled module from a data: URL.
 //
 //   wire:   YYYY-MM-DDTHH:MM:SS — the only shape the backend
 //           accepts (*timestamp-regex*, lisp/data-ui.lisp), and
@@ -12,6 +12,14 @@
 //   picker: the panel's draft — the same value in the SHORTEST
 //           form, so zero seconds are omitted: YYYY-MM-DDTHH:MM
 //           (with :SS when the seconds are not zero)
+//   display: how a timestamp reads where it is only read — list
+//           cells and tooltips, the view form, the picker's trigger —
+//           in the user's Settings Timestamp Format: the wire shape
+//           as it stands, or YYYY-MM-DD h:mm AM/PM (the default) —
+//           a space for the T, a twelve-hour clock with no leading
+//           zero on the hour, no seconds. A pure string transform
+//           (formatTimestamp, at the end of the file); never form
+//           state, never an operand
 //
 // Form state always holds the wire shape: submitForm's update
 // diff compares it with the loaded record, and both payload paths
@@ -310,4 +318,289 @@ export function shiftMonth(
 export function todayDate(): string {
   const now = new Date()
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+// ---- Civil-date ranges for list filters ----
+// A range is a pair of zone-free dates. Presets stay symbolic in URL and
+// saved-view state; resolving one to dates is deliberately a separate step,
+// so a saved preset remains rolling while a typed range stays fixed.
+
+export type DatePreset =
+  | 'today'
+  | 'last-7-days'
+  | 'last-30-days'
+  | 'this-month'
+  | 'last-month'
+
+export interface CivilDateRange {
+  from: string
+  to: string
+}
+
+export type DateFilterState =
+  | { preset: DatePreset }
+  | CivilDateRange
+
+export const DATE_PRESETS: DatePreset[] = [
+  'today', 'last-7-days', 'last-30-days', 'this-month', 'last-month'
+]
+
+export const DATE_PRESET_LABELS: Record<DatePreset, string> = {
+  today: 'Today',
+  'last-7-days': 'Last 7 days',
+  'last-30-days': 'Last 30 days',
+  'this-month': 'This month',
+  'last-month': 'Last month'
+}
+
+export function isDatePreset(value: unknown): value is DatePreset {
+  return typeof value === 'string'
+    && (DATE_PRESETS as string[]).includes(value)
+}
+
+// Convert a civil date to a day number with the Gregorian calendar
+// algorithm. No Date object, local zone, or DST rule participates.
+function civilToDays(date: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)
+  if (!match) throw new Error(`Invalid civil date: ${date}`)
+  let year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  year -= month <= 2 ? 1 : 0
+  const era = Math.floor(year / 400)
+  const yearOfEra = year - era * 400
+  const dayOfYear = Math.floor(
+    (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1
+  const dayOfEra = yearOfEra * 365 + Math.floor(yearOfEra / 4)
+    - Math.floor(yearOfEra / 100) + dayOfYear
+  return era * 146097 + dayOfEra - 719468
+}
+
+function civilFromDays(days: number): string {
+  const z = days + 719468
+  const era = Math.floor(z / 146097)
+  const dayOfEra = z - era * 146097
+  const yearOfEra = Math.floor(
+    (dayOfEra - Math.floor(dayOfEra / 1460)
+     + Math.floor(dayOfEra / 36524)
+     - Math.floor(dayOfEra / 146096)) / 365)
+  let year = yearOfEra + era * 400
+  const dayOfYear = dayOfEra - (365 * yearOfEra
+    + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100))
+  const monthPrime = Math.floor((5 * dayOfYear + 2) / 153)
+  const day = dayOfYear - Math.floor((153 * monthPrime + 2) / 5) + 1
+  const month = monthPrime + (monthPrime < 10 ? 3 : -9)
+  year += month <= 2 ? 1 : 0
+  return `${String(year).padStart(4, '0')}-${pad(month)}-${pad(day)}`
+}
+
+export function addDays(date: string, days: number): string {
+  const normalized = parsePickerDate(date)
+  if (!normalized) throw new Error(`Invalid civil date: ${date}`)
+  return civilFromDays(civilToDays(normalized) + days)
+}
+
+export function subtractDays(date: string, days: number): string {
+  return addDays(date, -days)
+}
+
+// A typed pair is valid only when both boxes contain real, non-blank
+// dates and the inclusive From date is not after the inclusive To date.
+export function normalizeDateRange(
+  from: unknown, to: unknown
+): CivilDateRange | null {
+  if (typeof from !== 'string' || typeof to !== 'string') return null
+  const normalizedFrom = parsePickerDate(from)
+  const normalizedTo = parsePickerDate(to)
+  if (!normalizedFrom || !normalizedTo) return null
+  if (normalizedFrom > normalizedTo) return null
+  return { from: normalizedFrom, to: normalizedTo }
+}
+
+// Canonicalize one URL/state entry. Extra keys and mixed preset/typed
+// shapes are malformed, rather than being silently discarded piecemeal.
+export function normalizeDateFilterState(
+  value: unknown
+): DateFilterState | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null
+  }
+  const entry = value as Record<string, unknown>
+  const keys = Object.keys(entry)
+  if (keys.length === 1 && keys[0] === 'preset') {
+    return isDatePreset(entry.preset) ? { preset: entry.preset } : null
+  }
+  if (keys.length === 2 && keys.includes('from') && keys.includes('to')) {
+    const range = normalizeDateRange(entry.from, entry.to)
+    return range ? { from: range.from, to: range.to } : null
+  }
+  return null
+}
+
+export function dateFilterStatesEqual(
+  a: DateFilterState | null | undefined,
+  b: DateFilterState | null | undefined
+): boolean {
+  if (a == null || b == null) return a == null && b == null
+  if ('preset' in a || 'preset' in b) {
+    return 'preset' in a && 'preset' in b && a.preset === b.preset
+  }
+  return a.from === b.from && a.to === b.to
+}
+
+export function dateRangePresets(
+  today: string = todayDate()
+): Record<DatePreset, CivilDateRange> {
+  const normalizedToday = parsePickerDate(today)
+  if (!normalizedToday) throw new Error(`Invalid civil date: ${today}`)
+  const [yearText, monthText] = normalizedToday.split('-')
+  const year = Number(yearText)
+  const month = Number(monthText)
+  const firstThis = `${yearText}-${monthText}-01`
+  const lastThis = `${yearText}-${monthText}-${pad(
+    daysInMonth(year, month))}`
+  const previous = shiftMonth(year, month, -1)
+  const previousYear = String(previous.year).padStart(4, '0')
+  const previousMonth = pad(previous.month)
+  const firstPrevious = `${previousYear}-${previousMonth}-01`
+  const lastPrevious = `${previousYear}-${previousMonth}-${pad(
+    daysInMonth(previous.year, previous.month))}`
+  return {
+    today: { from: normalizedToday, to: normalizedToday },
+    'last-7-days': {
+      from: subtractDays(normalizedToday, 6), to: normalizedToday
+    },
+    'last-30-days': {
+      from: subtractDays(normalizedToday, 29), to: normalizedToday
+    },
+    'this-month': { from: firstThis, to: lastThis },
+    'last-month': { from: firstPrevious, to: lastPrevious }
+  }
+}
+
+export function dateRangePresetRange(
+  preset: DatePreset, today: string = todayDate()
+): CivilDateRange {
+  return dateRangePresets(today)[preset]
+}
+
+export function resolveDateFilterState(
+  state: DateFilterState | null | undefined,
+  today: string = todayDate()
+): CivilDateRange | null {
+  if (!state) return null
+  if ('preset' in state) {
+    return isDatePreset(state.preset)
+      ? dateRangePresetRange(state.preset, today) : null
+  }
+  return normalizeDateRange(state.from, state.to)
+}
+
+// The two existing half-open timestamp operands. The upper bound is the
+// day after the inclusive To date, never a 23:59:59/lte approximation.
+export function dateRangeBounds(
+  state: DateFilterState | null | undefined,
+  today: string = todayDate()
+): [string, string] | null {
+  const range = resolveDateFilterState(state, today)
+  if (!range) return null
+  return [`${range.from}T00:00:00`,
+    `${addDays(range.to, 1)}T00:00:00`]
+}
+
+export function dateRangeFilterRows(
+  type: string, field: string,
+  state: DateFilterState | null | undefined,
+  today: string = todayDate()
+): [string, string, string, string][] {
+  const bounds = dateRangeBounds(state, today)
+  if (!bounds) return []
+  return [
+    [type, field, 'gte', bounds[0]],
+    [type, field, 'lt', bounds[1]]
+  ]
+}
+
+export function dateRangeChipText(
+  state: DateFilterState | null | undefined,
+  today: string = todayDate()
+): string {
+  const range = resolveDateFilterState(state, today)
+  if (!range) return ''
+  const dates = `${range.from} → ${range.to}`
+  return state && 'preset' in state && isDatePreset(state.preset)
+    ? `${DATE_PRESET_LABELS[state.preset]}: ${dates}` : dates
+}
+
+// ---- The display shape ----
+// The third shape of a date-time value: how a timestamp reads where
+// it is only read — list cells and tooltips, the view form, the
+// picker's trigger. The user's Settings field picks one of two:
+//   YYYY-MM-DD h:mm AM/PM    a space for the T, a twelve-hour clock
+//                            (no leading zero), no seconds (default)
+//   YYYY-MM-DDThh:mm:ss      the wire string as it stands
+// The value is already a wall clock in the caller's zone, so this is
+// arithmetic on the string's own digits: no Date, no zone, no locale
+// — new Date() would re-read the string in the browser's zone. A
+// string outside the wire shape (T or a space between the parts) is
+// shown as it stands, as the API sent it.
+
+export const FORMAT_12_HOUR = 'YYYY-MM-DD h:mm AM/PM'
+export const FORMAT_24_HOUR = 'YYYY-MM-DDThh:mm:ss'
+export const DEFAULT_TIMESTAMP_FORMAT = FORMAT_12_HOUR
+
+const wireShape = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2}):\d{2}$/
+
+// The stored or fetched setting as one of the two shapes: exactly the
+// 24-hour string is itself; null, [], blank, a missing key and an
+// unknown value all read as the default.
+export function normalizeTimestampFormat(v: unknown): string {
+  return v === FORMAT_24_HOUR ? FORMAT_24_HOUR : FORMAT_12_HOUR
+}
+
+// One cell in FORMAT. A non-string gets formatNumber's projection
+// ('' for null and [], its text otherwise).
+export function formatTimestamp(
+  wire: unknown, format: string
+): string {
+  if (typeof wire !== 'string') return wire != null ? String(wire) : ''
+  const m = wireShape.exec(wire)
+  if (!m || normalizeTimestampFormat(format) === FORMAT_24_HOUR)
+    return wire
+  // The bare hour, 1 to 12 (9:05 AM, not 09:05 AM); clockHour's padded
+  // form is the picker's Hour box.
+  const hour = String((Number(m[2]) + 11) % 12 + 1)
+  return `${m[1]} ${hour}:${m[3]} ${isPm(m[2]) ? 'PM' : 'AM'}`
+}
+
+// The signed-in user's Timestamp Format — session state, the access
+// token's shape (api.ts): a module value the read surfaces read at
+// render, so cellText, renderReadOnlyField and DateTimePicker keep
+// their signatures. App.tsx registers one callback and bumps a state
+// to re-render when it changes (the onTokenRefreshed shape); a logout
+// resets it with setTimestampFormat(null).
+let timestampFormat = DEFAULT_TIMESTAMP_FORMAT
+let formatCallback: (() => void) | null = null
+
+export function getTimestampFormat(): string {
+  return timestampFormat
+}
+
+// Store V (normalized); true when the value changed.
+export function setTimestampFormat(v: unknown): boolean {
+  const next = normalizeTimestampFormat(v)
+  if (next === timestampFormat) return false
+  timestampFormat = next
+  if (formatCallback) formatCallback()
+  return true
+}
+
+// Single-slot registration, the onTokenRefreshed shape: returns the
+// callback it displaced, for save / set / restore on unmount.
+export function onTimestampFormatChange(
+  cb: (() => void) | null
+): (() => void) | null {
+  const displaced = formatCallback
+  formatCallback = cb
+  return displaced
 }

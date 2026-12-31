@@ -16,6 +16,9 @@
 // parseQueryString / serializeUrlState / hashFor / viewQueryOf —
 // never through a parser of their own.
 
+import { normalizeDateFilterState } from './dateTime'
+import type { DateFilterState } from './dateTime'
+
 export type RecordMode = 'view' | 'edit'
 
 // Post scope (plan 04): the comments-tab FK scope. One
@@ -76,6 +79,7 @@ export interface UrlState {
   notq?: string     // trimmed debounced Not… commit
   filters?: Record<string, string[]>   // chips
   bool?: Record<string, 'yes' | 'no'>
+  dates?: Record<string, DateFilterState> // civil-date ranges
   hideExclusive?: boolean
   sort?: string     // '-field' desc, bare 'field' asc
   page?: number     // 1-based
@@ -95,6 +99,7 @@ export interface QueryFields {
   debouncedNotTerm: string
   listFilters: Record<string, string[]>
   boolFilters: Record<string, 'yes' | 'no'>
+  dateFilters?: Record<string, DateFilterState>
   hideExclusive: boolean
   sortField: string | null
   sortDir: 'asc' | 'desc'
@@ -114,6 +119,27 @@ function filtersEmpty(
   if (!f) return true
   return Object.values(f).every(v => !Array.isArray(v)
     || v.length === 0)
+}
+
+// Date state is canonicalized independently of the arrived list form:
+// an undeclared but well-shaped field is retained for a later form and
+// for saved views. Field keys are trimmed/lowercased, entries are sorted,
+// and each entry is rebuilt in its fixed {preset} / {from,to} key order.
+function canonicalDates(
+  value: unknown
+): Record<string, DateFilterState> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined
+  }
+  const entries: [string, DateFilterState][] = []
+  for (const [rawKey, rawValue] of Object.entries(value)) {
+    const key = rawKey.trim().toLowerCase()
+    const state = normalizeDateFilterState(rawValue)
+    if (key !== '' && state) entries.push([key, state])
+  }
+  if (entries.length === 0) return undefined
+  entries.sort(([a], [b]) => a.localeCompare(b))
+  return Object.fromEntries(entries)
 }
 
 // canonicalize is the single home of every omission rule. Its
@@ -174,6 +200,8 @@ export function canonicalize(s: UrlState): UrlState {
       && Object.keys(s.bool).length > 0) {
     c.bool = s.bool
   }
+  const dates = canonicalDates(s.dates)
+  if (dates) c.dates = dates
   // hideExclusive: kept only when false AND the type is roles
   // (constraint 11 / pass 5 finding 3). The default is on; the
   // fetch consults it only for the roles type. The rule lives
@@ -207,6 +235,7 @@ export function buildUrlState(q: QueryFields): UrlState {
     notq: q.debouncedNotTerm,
     filters: q.listFilters,
     bool: q.boolFilters,
+    dates: q.dateFilters || {},
     hideExclusive: q.hideExclusive,
     sort: q.sortField == null
       ? undefined
@@ -255,6 +284,16 @@ const isBool = (v: any): v is Record<string, 'yes' | 'no'> =>
   && Object.values(v).every(
     x => x === 'yes' || x === 'no')
 
+// A dates param is all-or-nothing: one malformed entry warns and drops
+// the param, while well-shaped entries for fields not in the current
+// list form remain valid URL state.
+const isDates = (
+  v: any
+): v is Record<string, DateFilterState> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+  && Object.entries(v).every(([key, entry]) =>
+    key.trim() !== '' && normalizeDateFilterState(entry) !== null)
+
 // parseQueryString: the parse body over one query string —
 // everything after the "#/app?" prefix (the caller strips both).
 // parseHash delegates here, and a saved list view reads its
@@ -294,6 +333,8 @@ export function parseQueryString(query: string): UrlState {
   if (f) s.filters = f
   const b = parseJsonParam(params.get('bool'), isBool, 'bool')
   if (b) s.bool = b
+  const d = parseJsonParam(params.get('dates'), isDates, 'dates')
+  if (d) s.dates = d
   const h = params.get('hide-exclusive')
   if (h === 'true') s.hideExclusive = true
   else if (h === 'false') s.hideExclusive = false
@@ -379,6 +420,9 @@ export function serializeUrlState(c: UrlState): string {
   }
   if (c.bool != null) {
     params.set('bool', JSON.stringify(c.bool))
+  }
+  if (c.dates != null) {
+    params.set('dates', JSON.stringify(c.dates))
   }
   if (c.hideExclusive === false) {
     params.set('hide-exclusive', 'false')

@@ -2437,6 +2437,34 @@ plist of inserted ids."
         (styling-first-style
           "<span style=\"color: #900\">X</span><span style=\"color: #009\">Y</span>"))))
 
+(test pp-record-heading-slot
+  "The heading styling slot styles a record page's <h1> too:
+render-record-intro reads the slot unconditionally, so a type with
+no heading field at all (this fixture's :posts title is a
+:textbox) takes the style, and deleting the row gives back exactly
+the bare <h1> — pp-page-wide-content renders the same record
+with no styling row."
+  (let ((id (be-insert :styling
+              (list :name "heading"
+                :value
+                  "<span style=\"color: #900; font-size: 2.4rem\">X</span>")
+              "admin")))
+    (unwind-protect
+        (let* ((html (render-record-document :posts
+                      (getf *fixture* :post)
+                      :origin *pp-origin*))
+               (pos (search "<h1 style=\"" html))
+               (end (and pos (search ">" html :start2 pos))))
+          (is-true pos)
+          (when end
+            (let ((tag (subseq html pos (1+ end))))
+              (is (search "color: #900" tag))
+              (is (search "font-size: 2.4rem" tag)))))
+      (be-delete :styling id "admin")))
+  (is (search "<h1>Wide post</h1>"
+        (render-record-document :posts (getf *fixture* :post)
+          :origin *pp-origin*))))
+
 (test pp-page-head
   (let* ((html (render-page-document :about :origin *pp-origin*))
          (ld (pp-media-json-ld html)))

@@ -58,3 +58,22 @@ export function firstImageIndex(paths: readonly string[]): number {
   const i = paths.findIndex(p => isBrowserImage(p))
   return i === -1 ? 0 : i
 }
+
+// The face the lightbox draws for a stored file (item "Video
+// playback in the image lightbox"): the picture, the player, or
+// the file card. By extension, as the two predicates above decide
+// it — a picture is the picture, a film the player — and a load
+// given up on is the card whatever the file is: the extension
+// decides what is tried first and the load decides the rest. The
+// failed flag is the lightbox's own fact about the URL it built,
+// not about the path, so the caller passes it.
+export type LightboxFace = 'picture' | 'player' | 'card'
+
+export function lightboxFace(
+  path: string, failed: boolean
+): LightboxFace {
+  if (failed) return 'card'
+  if (isBrowserImage(path)) return 'picture'
+  if (isBrowserVideo(path)) return 'player'
+  return 'card'
+}

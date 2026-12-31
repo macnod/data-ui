@@ -18,6 +18,16 @@ import { rowLabel } from './rowLabel'
 import FilePath from './FilePath'
 import SearchSelect from './SearchSelect'
 import DateTimePicker from './DateTimePicker'
+import DateRangePicker from './DateRangePicker'
+import {
+  dateFilterStatesEqual, dateRangeChipText, dateRangeFilterRows
+} from './dateTime'
+import type { DateFilterState } from './dateTime'
+import {
+  formatTimestamp, getTimestampFormat, setTimestampFormat,
+  onTimestampFormatChange
+} from './dateTime'
+import { createSettingsReader } from './settingsRead'
 import LinkIcon from './LinkIcon'
 import { CopyUrlButton, LinkWidget } from './LinkWidget'
 import { parseHash, parseQueryString, canonicalize,
@@ -46,6 +56,7 @@ import { PagePublicLink } from './PagePublicLink'
 import { FieldHelp } from './FieldHelp'
 import { firstTextFieldControl } from './formFocus'
 import { actionOutcome } from './actionOutcome'
+import { submitOutcome } from './submitOutcome'
 import { seedRoles } from './formRoles'
 import { labelHidden } from './hideLabel'
 import type { FieldForm } from './hideLabel'
@@ -67,19 +78,29 @@ function applyCssVariables(vars: Record<string, unknown>) {
   }
 }
 
-// Fetch CSS variables from the backend and apply them.
-async function fetchAndApplyCssVariables() {
-  try {
+// Fetch the caller's settings and apply them. settingsRead owns the
+// ordering — the latest read lands, and logout / auth failure
+// invalidate the reader — so a late reply can neither overwrite a
+// newer saved setting nor undo their reset. The apply callback is the
+// one place the settings land: the dark-mode class, and the user's
+// Timestamp Format (dateTime.ts module state). {}, a caller with no
+// readable settings row, applies the defaults.
+const settingsReader = createSettingsReader(
+  async () => {
     const res = await apiFetch('/api/css-variables')
-    if (res.ok) {
-      const json = await res.json()
-      if (json?.result) {
-        applyCssVariables(json.result)
-      }
-    }
-  } catch {
-    /* non-fatal — default light theme stays */
-  }
+    if (!res.ok) return null
+    const json = await res.json()
+    return json?.result ?? null
+  },
+  result => {
+    applyCssVariables(result)
+    setTimestampFormat(result['timestamp-format'])
+  })
+
+function fetchAndApplyCssVariables() {
+  // Non-fatal — the default light theme and the default Timestamp
+  // Format stay: a failed read applies nothing.
+  settingsReader.read()
 }
 
 // Extract the backend's error message from a failed response, falling back
@@ -131,14 +152,25 @@ interface Field {
   // on every form field entry of every form, never absent,
   // never [] (registered boolean).
   identity?: boolean
+  // :timestamp wire value (fe-fields): a JSON boolean on every form
+  // field entry of every form — an explicit :true / :false, never
+  // absent and never [] — true where the field's value is a timestamp
+  // cell, typed by timestamp-field-p: an own :type :timestamp column,
+  // an injected timestamp a form names, a :target field or
+  // :join-table list displaying a timestamp column, or a rollup's
+  // :timestamp measure. The frontend's cue to render the value in the
+  // user's Timestamp Format where it is only read — cellText, the
+  // read-only branches and the chip labels format on === true alone.
+  // Inputs, form state, filters and lookups keep the wire shape.
+  timestamp?: boolean
   // :directory-type wire value (:widget :file-path, or :widget :image
   // on a :path t leaf field): the type whose rows fill the folder
   // select. Keyword → downcased string (plist-to-json), e.g.
   // "directories".
   'directory-type'?: string
-  // :filter-with wire value: "boolean" or "reference" (bare sugar)
-  // or the kind/default plist form {"kind":"boolean","default":true}
-  // (the reference kind has no default). The reference picker emits
+  // :filter-with wire value: "boolean", "reference" or "date" (bare
+  // sugar) or the kind/default plist form {"kind":"boolean","default":true}
+  // (the reference and date kinds have no default). The reference picker emits
   // one target-keyed :in row per field — [target-type, target
   // identity column, "in", values] — union within the field.
   'filter-with'?: string | { kind?: string, 'default'?: boolean }
@@ -215,8 +247,9 @@ function findSiblingFile(
 // search-select, checkbox, checkbox-list, code, file, file-path
 // (and editable :path t :image), password-new (with its confirm
 // companion), and password-read; stars, date-time (a string on both
-// sides, like textbox), and textbox/default fall back
-// to renderFormField. The branches live here and not in
+// sides, like textbox), heading (a textbox — the widget is a
+// headline on the view surfaces alone) and textbox/default fall
+// back to renderFormField. The branches live here and not in
 // renderFormField because the panel's onChange carries JSON values —
 // null from a search-select clear, a checkbox boolean, a
 // checkbox-list array, a File object — while renderFormField's is
@@ -224,9 +257,10 @@ function findSiblingFile(
 // inline map also works around. Each branch mirrors its main-form
 // twin's markup and semantics. Non-path image and every image-list
 // arrive :read-only t (compiler-injected) and take the read-only
-// branch, heading is page-only, and buttons never ride an add-form
-// — so anything else reaching the fallback is vocabulary drift:
-// *widgets* is untouched and the fallback logs and says so.
+// branch (plain text there — no isViewForm, so a heading field on a
+// read-only panel row is no headline), and buttons never ride an
+// add-form — so anything else reaching the fallback is vocabulary
+// drift: *widgets* is untouched and the fallback logs and says so.
 function renderRegionField(
   fieldKey: string, field: Field, ctx: RegionFieldCtx
 ): React.ReactNode {
@@ -1415,16 +1449,17 @@ const evalEnabledWhen = (
 }
 
 // Normalize the :filter-with wire value to its kind, or null when
-// the field does not carry one. Boolean and reference by design;
+// the field does not carry one. Boolean, reference and date by design;
 // unknown kinds collapse to null (no toolbar). A future kind must
 // extend this helper, not rely on the null fallthrough.
 const filterWithKind = (
   f: Field['filter-with']
-): string | null =>
-  f === 'boolean' || f === 'reference'
+): 'boolean' | 'reference' | 'date' | null =>
+  f === 'boolean' || f === 'reference' || f === 'date'
     ? f
     : typeof f === 'object' && f !== null
-      && (f.kind === 'boolean' || f.kind === 'reference')
+      && (f.kind === 'boolean' || f.kind === 'reference'
+          || f.kind === 'date')
       ? f.kind
       : null
 
@@ -1775,14 +1810,27 @@ function stripMarkdown(src: string): string {
     .trim()
 }
 
+// The text of a read-only text branch: a timestamp cell in the
+// user's Timestamp Format, else what the branch printed before (the
+// array join or the formatNumber projection).
+function readOnlyText(value: any, field: Field): string {
+  if (field.timestamp === true)
+    return formatTimestamp(value, getTimestampFormat())
+  return Array.isArray(value) ? value.join(', ')
+    : formatNumber(value, field)
+}
+
 // Plain-text projection of a cell value: arrays join with ", ",
 // numbers get :precision formatting, markdown cells strip their
-// markup so the preview and tooltip read as text. Feeds the
-// default cell rendering, the code widget, and the one-line
-// clamp tooltip.
+// markup so the preview and tooltip read as text, and a timestamp
+// cell reads in the user's Timestamp Format — each element of a
+// list cell by itself. Feeds the default cell rendering, the code
+// widget, and the one-line clamp tooltip.
 function cellText(val: any, field: Field): string {
-  const text = Array.isArray(val) ? val.join(', ')
-    : formatNumber(val, field)
+  const one = (v: any) => field.timestamp === true
+    ? formatTimestamp(v, getTimestampFormat())
+    : formatNumber(v, field)
+  const text = Array.isArray(val) ? val.map(one).join(', ') : one(val)
   return field['widget'] === 'markdown'
     ? stripMarkdown(String(text)) : text
 }
@@ -1884,20 +1932,27 @@ function renderCellValue(
 // click, so filtering stays filtering even when the arrow appears
 // in the same render (the reference sibling is row data) or the
 // button remounts on the re-fetch.
+//
+// label: the chip's text when it differs from VALUE — a timestamp
+// cell's, in the user's Timestamp Format (Settings). Only the text,
+// the title and the aria-label take it: VALUE stays the key and the
+// operand — the filter and the navigation are sent the wire string.
 function CellChip({ value, active, nav, onFilter, onOpen,
-                    clickGuard }: {
+                    clickGuard, label }: {
   value: string, active: boolean,
   nav: { type: string, id: string } | null,
   onFilter: () => void,
   onOpen: (t: string, id: string) => void,
   clickGuard: (detail: number,
-    action: ChipClick) => boolean
+    action: ChipClick) => boolean,
+  label?: string
 }) {
   const action = chipClickAction(active, nav)
+  const text = label ?? value
   const title =
-    action === 'navigate' ? `Open ${value}`
-    : active ? `Remove filter: ${value}`
-    : `Filter by ${value}`
+    action === 'navigate' ? `Open ${text}`
+    : active ? `Remove filter: ${text}`
+    : `Filter by ${text}`
   return (
     <button
       type="button"
@@ -1909,7 +1964,7 @@ function CellChip({ value, active, nav, onFilter, onOpen,
           ? onOpen(nav!.type, nav!.id)
           : onFilter()
       }}>
-      {value}
+      {text}
       {action === 'navigate' && (
         <span
           className="chip-arrow"
@@ -2091,7 +2146,14 @@ function renderFormField(
     )
   }
 
-  if (widget === 'textbox' || widget === 'link' || widget === '') {
+  // :heading edits as a textbox on Add, Edit and the child
+  // region's panel — the widget is presentation (the record's
+  // headline on the view surfaces), the value a single text
+  // column's — so the same field is edited exactly as it was as a
+  // :textbox. The type and aria-label ternaries keep
+  // special-casing link alone.
+  if (widget === 'textbox' || widget === 'link' || widget === 'heading'
+    || widget === '') {
     return (
       <input
         type={widget === 'link' ? 'url' : 'text'}
@@ -2142,10 +2204,8 @@ interface ReadOnlyCtx {
     lookup?: { type: string, field: string } }> | null
   // The heading slot's lifted style (the publisher override for
   // :widget :heading); null / absent = the widget's built-in
-  // default. Only the page-body call site sets it in v1 — the
-  // compiler guarantees :heading never reaches the other call
-  // sites (page-only widget, pages have no list / overlay / edit
-  // mode).
+  // default. Set by the two call sites that render the headline:
+  // the page body and the record form's View mode.
   headingStyle?: React.CSSProperties | null
 }
 
@@ -2165,26 +2225,35 @@ interface ReadOnlyCtx {
 // pointer cursor; no arrow glyph: every chip is navigable,
 // so the cell's differential marker would be constant
 // noise). Every other surface keeps the inert span.
-function ReadOnlyChipList({ values, onOpen }: {
-  values: any[], onOpen?: (value: string) => void
+//
+// labelOf: each chip's text from its value — a timestamp cell's, in
+// the user's Timestamp Format (Settings). Only the text, the title
+// and the aria-label take it: the key and the value onOpen receives
+// stay the wire value.
+function ReadOnlyChipList({ values, onOpen, labelOf }: {
+  values: any[], onOpen?: (value: string) => void,
+  labelOf?: (v: any) => string
 }) {
   if (values.length === 0) {
     return <div style={{ color: 'var(--muted-2)' }}>—</div>
   }
   return (
     <span className="chip-list">
-      {values.map(v => onOpen ? (
-        <button
-          key={String(v)}
-          type="button"
-          className="chip"
-          title={`Open ${v}`}
-          aria-label={`Open ${v}`}
-          onClick={() => onOpen(String(v))}
-        >{String(v)}</button>
-      ) : (
-        <span key={String(v)} className="chip">{String(v)}</span>
-      ))}
+      {values.map(v => {
+        const text = labelOf ? labelOf(v) : String(v)
+        return onOpen ? (
+          <button
+            key={String(v)}
+            type="button"
+            className="chip"
+            title={`Open ${text}`}
+            aria-label={`Open ${text}`}
+            onClick={() => onOpen(String(v))}
+          >{text}</button>
+        ) : (
+          <span key={String(v)} className="chip">{text}</span>
+        )
+      })}
     </span>
   )
 }
@@ -2276,8 +2345,7 @@ function renderReadOnlyField(
   // quarters, and the shared component never learns about the
   // TOC.
   if (widget === 'markdown') {
-    const text = Array.isArray(value) ? value.join(', ')
-      : formatNumber(value, field)
+    const text = readOnlyText(value, field)
     if (!text) {
       return <div style={{ color: 'var(--muted-2)' }}>—</div>
     }
@@ -2290,18 +2358,21 @@ function renderReadOnlyField(
     )
   }
 
-  // heading read-only (page-only widget in v1): the value is the
-  // page's headline — an <h2> at page-title size under the shell's
-  // h1.banner document outline, rendered outside any property-sheet
-  // row (the page-body call site invokes this branch bare, no
-  // FieldRow). The slot style spreads LAST so the publisher
-  // override wins per-property — font-size alone can be set while
-  // the default margins survive; do not reorder the spread. Empty
-  // renders the em dash, the markdown branch precedent. Edit / Add
-  // never see the widget: v1 pages are read-only projections (a
-  // later widening to regular types falls through to textbox in
-  // renderFormField).
-  if (widget === 'heading') {
+  // heading read-only: the value is the record's headline — an <h2>
+  // at page-title size under the shell's h1.banner document outline,
+  // rendered outside any property-sheet row (both call sites invoke
+  // this branch bare, no FieldRow). View-form surfaces only (the
+  // page body and the record form's View mode — ctx.isViewForm true,
+  // the markdown-TOC and FK-link branches' precedent): the child
+  // region's expanded row, the region panel and Edit / Add read-only
+  // fields pass no ctx or isViewForm false and fall through to the
+  // default plain text — never an <h2> inside a label gutter. The
+  // slot style spreads LAST so the publisher override wins
+  // per-property — font-size alone can be set while the default
+  // margins survive; do not reorder the spread. Empty renders the
+  // em dash, the markdown branch precedent. Edit / Add render the
+  // widget through renderFormField's textbox branch.
+  if (widget === 'heading' && ctx?.isViewForm === true) {
     const text = typeof value === 'string' && value.trim() !== ''
       ? value : null
     if (!text) {
@@ -2325,8 +2396,7 @@ function renderReadOnlyField(
   }
 
   if (widget === 'textarea') {
-    const text = Array.isArray(value) ? value.join(', ')
-      : formatNumber(value, field)
+    const text = readOnlyText(value, field)
     return (
       <div style={{
         padding: '0.3rem 0',
@@ -2374,16 +2444,20 @@ function renderReadOnlyField(
         e.preventDefault()
         ctx.open!(target, sibling)
       }
+      // A reference displaying a timestamp column reads in the user's
+      // Timestamp Format; the link itself is untouched.
+      const shown = field.timestamp === true
+        ? formatTimestamp(value, getTimestampFormat()) : value
       return (
         <div style={{ padding: '0.3rem 0', minHeight: '1.2em' }}>
           <a
             className="chip"
             href={href}
-            title={`Open ${value}`}
+            title={`Open ${shown}`}
             style={{ textDecoration: 'none' }}
             onClick={handleClick}
           >
-            {value}
+            {shown}
           </a>
         </div>
       )
@@ -2412,6 +2486,9 @@ function renderReadOnlyField(
     return (
       <ReadOnlyChipList
         values={value}
+        labelOf={field.timestamp === true
+          ? v => formatTimestamp(v, getTimestampFormat())
+          : undefined}
         onOpen={lookup && open
           ? async v => {
               let id: string | null = null
@@ -2432,7 +2509,7 @@ function renderReadOnlyField(
   }
 
   // Default read-only: plain text display
-  const text = formatNumber(value, field)
+  const text = readOnlyText(value, field)
   return (
     <div style={{
       padding: '0.3rem 0',
@@ -2742,6 +2819,13 @@ function App() {
   // with the other refs so the hook order is unconditional — a
   // hooks-order crash here blanks the page on login.
   const boolSeededForRef = useRef<string | null>(null)
+  // :filter-with :date ranges: fieldKey -> a preset or an inclusive
+  // typed civil-date pair. This is URL/saved-view state, not the chip
+  // row array; fetchList resolves it to the existing gte/lt rows.
+  const [dateFilters, setDateFilters] = useState<
+    Record<string, DateFilterState>
+  >({})
+  const [datePickerOpen, setDatePickerOpen] = useState<string | null>(null)
   // Post scope (plan 04): the comments-tab FK scope — its own
   // state slot and its own URL dimension, never a listFilters
   // row (display-column chip semantics) and never a reuse of
@@ -2908,7 +2992,11 @@ function App() {
       setBanner(null)
       setFooter(null)
       setHeadingStyle(null)
+      // The signed-out user's settings go, and a settings read still in
+      // flight lands nowhere.
       document.body.classList.remove('dark')
+      settingsReader.invalidate()
+      setTimestampFormat(null)
     })
   }, [])
 
@@ -2951,6 +3039,19 @@ function App() {
     const displaced = onTokenRefreshed(
       () => setTokenVersion(v => v + 1))
     return () => { onTokenRefreshed(displaced) }
+  }, [])
+
+  // The user's Timestamp Format (Settings) is module state in
+  // dateTime.ts, read at render by every read surface — the access
+  // token's shape. This bump is what re-renders the cells when a
+  // fetch changes it. Registered from a mount effect, never the
+  // render body, and the cleanup restores whatever was there before
+  // us, as the token registration above does.
+  const [, setFormatVersion] = useState(0)
+  useEffect(() => {
+    const displaced = onTimestampFormatChange(
+      () => setFormatVersion(v => v + 1))
+    return () => { onTimestampFormatChange(displaced) }
   }, [])
 
   // Shared post-login path: the Login button, "Continue as guest",
@@ -3045,8 +3146,8 @@ function App() {
   // The form an open record form reads from. Absent view-form
   // means no view surface (no fallback), so view mode exists
   // only when the payload declares it. hasViewForm gates the
-  // only two entry points (the row click, the settings
-  // auto-open).
+  // three entry points into view mode (the row click, the
+  // settings auto-open, and submitForm's post-update reopen).
   const hasViewForm = !!data?.result?.['view-form']
   const viewFormName = 'view-form'
   const openFormName = isViewMode ? viewFormName : 'update-form'
@@ -3245,6 +3346,7 @@ function App() {
       // effect) that refires once the form arrives.
       const wantsFormRows =
         !!debouncedNotTerm || Object.keys(boolFilters).length > 0
+        || Object.keys(dateFilters).length > 0
         || Object.values(listFilters)
              .some(v => v.length > 0)
       if (!formReady && wantsFormRows) {
@@ -3275,6 +3377,17 @@ function App() {
                        choice === 'yes' ? ':true' : ':false'])
           }
         }
+      }
+      // Civil-date ranges use the existing half-open timestamp filter
+      // rows. A URL-seeded range for a field not declared :date in the
+      // arrived form is retained in state but emits no rows; a later
+      // form that declares it activates it without a parser change.
+      for (const [fieldKey, state] of Object.entries(dateFilters)) {
+        const field = form[fieldKey]
+        if (!field || filterWithKind(field['filter-with']) !== 'date') {
+          continue
+        }
+        rows.push(...dateRangeFilterRows(type, fieldKey, state))
       }
       if (rows.length > 0) {
         url += `&filters=${encodeURIComponent(JSON.stringify(rows))}`
@@ -3385,6 +3498,7 @@ function App() {
     setDebouncedNotTerm('')
     setListFilters({})
     setBoolFilters({})
+    setDateFilters({})
     // Chip-nav lookups (M2M ids) die with the list identity:
     // re-entry re-resolves through the lookup effect, so a
     // renamed or deleted target cannot stay cached.
@@ -3553,6 +3667,29 @@ function App() {
     setSelectedIds([])
   }
 
+  // Apply a date range only when its state actually changed. In
+  // particular, Enter or a dismiss on an already-active equal pair is
+  // a no-op: no refetch, page reset, or selection clear.
+  const applyDateFilter = (
+    fieldKey: string, next: DateFilterState
+  ) => {
+    if (dateFilterStatesEqual(dateFilters[fieldKey], next)) return
+    setDateFilters(prev => ({ ...prev, [fieldKey]: next }))
+    setCurrentPage(1)
+    setSelectedIds([])
+  }
+
+  const clearDateFilter = (fieldKey: string) => {
+    if (!dateFilters[fieldKey]) return
+    setDateFilters(prev => {
+      const next = { ...prev }
+      delete next[fieldKey]
+      return next
+    })
+    setCurrentPage(1)
+    setSelectedIds([])
+  }
+
   const switchViewMode = (mode: ViewMode) => {
     clearRecordTarget({ invalidateList: false })
     setViewMode(mode)
@@ -3638,8 +3775,9 @@ function App() {
     attempt?: Attempt
     // URL-facing: assign recordId/recordMode (same-type) or
     // install the atomic cross-type transition. Non-URL opens
-    // (settings auto-open, post-action reopen) register in
-    // navRef but never write the id into the URL state.
+    // (settings auto-open, post-action reopen, post-update
+    // reopen) register in navRef but never write the id into the
+    // URL state.
     url?: boolean
     // Preserve terminal button statuses on this open (the
     // post-action reopen's attempt-owned intent).
@@ -3648,7 +3786,8 @@ function App() {
 
   // openEditForm: the single open choke point. Every open — row
   // click, View → Edit, FK link, history/login arrivals, the
-  // settings auto-open, post-action reopens — goes through here.
+  // settings auto-open, post-action reopens, the post-update
+  // reopen — goes through here.
   // Registers the requested target in navRef and the attempt in
   // attemptRef synchronously (before its fetch) unless an
   // already-registered attempt is passed in; clears the previous
@@ -4067,7 +4206,11 @@ function App() {
     setBanner(null)
     setFooter(null)
     setHeadingStyle(null)
+    // The signed-out user's settings go, and a settings read still in
+    // flight lands nowhere.
     document.body.classList.remove('dark')
+    settingsReader.invalidate()
+    setTimestampFormat(null)
   }
 
   const handleAction = async (fieldKey: string) => {
@@ -4100,15 +4243,17 @@ function App() {
     // Form values for hooks that read typed input (e.g. :change-password
     // reads :current-password / :new-password). Whitelist: string-valued
     // fields the form schema knows (password-new, password-read,
-    // textbox, textarea, select, code, date-time), with untouched passwords
-    // normalized to '' — never the raw formValues spread (File
-    // objects, array-valued roles, and status companions are not
-    // JSON-representable form data).
+    // textbox, textarea, select, code, date-time, heading — edited as a
+    // textbox, so a hook reading the field must not lose it when a
+    // model moves that field from :textbox to :heading), with
+    // untouched passwords normalized to '' — never the raw formValues
+    // spread (File objects, array-valued roles, and status companions
+    // are not JSON-representable form data).
     const actionData: Record<string, string> = {}
     for (const f of formFieldKeys(formDef)) {
       const w = formDef[f]['widget']
       if (!['password-new', 'password-read', 'textbox', 'textarea',
-            'select', 'code', 'date-time'].includes(w)) continue
+            'select', 'code', 'date-time', 'heading'].includes(w)) continue
       const v = formValues[f]
       actionData[f] = (typeof v === 'string') ? v : ''
     }
@@ -4181,7 +4326,7 @@ function App() {
         // form (e.g. :spawn closed it and spawned a successor).
         // Close, don't re-open — the form would sit open on
         // stale history and invite edits. Same shape as
-        // submitForm's success branch (close, then refresh); the
+        // submitForm's close outcome (close, then refresh); the
         // order is cosmetic — closeForm only clears React state
         // and fetchList doesn't read the form. Once-guard: a
         // navigation during the await fences the continuation.
@@ -4283,9 +4428,9 @@ function App() {
 
     // Once-guard capture, shared by both submit paths: the
     // navigation generation at submit, taken before the first
-    // await. Each success branch checks it once, after its
-    // awaits — a navigation during the request(s) (type or view
-    // switch, another open, a close, logout) owns the screen,
+    // await. Each success branch checks it once, through settle,
+    // after its awaits — a navigation during the request(s) (type
+    // or view switch, another open, a close, logout) owns the screen,
     // and the continuation must not close a newer form or
     // refresh a departed query over it. The capture must precede
     // the awaits: navGen and navRef advance together, so a
@@ -4294,6 +4439,71 @@ function App() {
     const gen = navGen.current
     const submitOk = () =>
       navRef.current.generation === gen
+
+    // settle — what a successful submit does with the screen (the
+    // backlog item "Update button returns to view form"). Both
+    // submit paths' success branches call it with one fact — whether
+    // this request was a POST /api/update — and submitOutcome.ts
+    // names the continuation from that and the open type (the rule
+    // lives there); this performs it. The once-guard fences the
+    // whole continuation or none of it: submitOk is checked in each
+    // branch, and no await sits between the check and the state
+    // writes, so a navigation during the request (Cancel, a tab
+    // click, a row click, Back, logout) owns the screen. The
+    // refresh after the writes rides beside the outcome, through
+    // the ref — fetchListRef.current, never the captured fetchList
+    // closure (the old query under a new sequence).
+    const settle = async (updated: boolean) => {
+      const outcome = submitOutcome({
+        settings: viewMode === 'settings',
+        updated,
+        hasViewForm
+      })
+      if (outcome === 'landing') {
+        // Not awaited, and no fetchList: returnToLanding closes
+        // the form and triggers its own landing fetch
+        // (/api/info → type change → the list effect). A second
+        // fetchList here would race it.
+        if (submitOk()) returnToLanding()
+        return
+      }
+      if (!submitOk()) return
+      if (outcome === 'reopen-view') {
+        // A successful /api/update on a type with a view form: land
+        // on the updated record's view form, by the id the update
+        // was sent for (the open record's). Strict, because the
+        // alternative is openEditForm's non-strict fallback to the
+        // record it was handed — here { id }, an empty form. A
+        // reopen that cannot load fails closed to the record error
+        // box, with Retry and Dismiss. URL-facing-ness is kept as
+        // the post-action reopen keeps it: a URL-facing edit open
+        // reopens URL-facing behind one push-marked entry — the
+        // view permalink, `mode` never written for a view — and a
+        // non-URL open reopens non-URL and writes nothing. No
+        // preserveStatus: the user pressed Update, not a button, so
+        // this is a fresh open like a row click. Issued before the
+        // list refresh, not after: openEditForm's synchronous part
+        // has already cleared the loaded form, so no live Update
+        // button outlives the response to resend the same diff.
+        const id = editRecord.id
+        const wasUrlOpen = recordId != null
+          && normId(recordId) === normId(id)
+          && navRef.current.type === type
+        if (wasUrlOpen) pendingUrlCause.current = 'push'
+        openEditForm({ id }, true,
+          { url: wasUrlOpen, strict: true })
+      } else {
+        // The Add landing: the Add form's Submit, the two-phase
+        // file path (an insert on either form), and an update on a
+        // type with no view form — close to the list, as every
+        // successful submit landed before.
+        if (recordId != null) {
+          pendingUrlCause.current = 'push'
+        }
+        closeForm()
+      }
+      await fetchListRef.current()
+    }
 
     const fileField = formFieldKeys(formDef)
       .find(f => formDef[f]['widget'] === 'file')
@@ -4396,27 +4606,12 @@ function App() {
       })
 
       if (res.ok) {
-        // Once-guard (captured above the path split): one check
-        // after the awaits, then the synchronous close/landing/
-        // refresh without further checks — a per-call re-check
-        // would reject the operation's own close, which bumps
-        // the generation the check compares against. Refresh
-        // goes through fetchListRef.current, never the captured
-        // fetchList closure (the old query under a new
-        // sequence).
-        if (viewMode === 'settings') {
-          // Not awaited, and no fetchList: returnToLanding closes
-          // the form and triggers its own landing fetch
-          // (/api/info → type change → the list effect). A second
-          // fetchList here would race it.
-          if (submitOk()) returnToLanding()
-        } else if (submitOk()) {
-          if (recordId != null) {
-            pendingUrlCause.current = 'push'
-          }
-          closeForm()
-          await fetchListRef.current()
-        }
+        // An insert on either form (the file input renders on the
+        // edit form too), so nothing was updated: always the Add
+        // landing, never a reopen of a record the request did not
+        // touch. The once-guard and the refresh discipline live on
+        // settle.
+        await settle(false)
       } else {
         alert(await errorMessage(res, isEditMode ? 'Failed to update' : 'Failed to insert'))
       }
@@ -4479,17 +4674,10 @@ function App() {
     }
 
     if (res.ok) {
-      // Same once-guard and settings skip as the file path
-      // (see there).
-      if (viewMode === 'settings') {
-        if (submitOk()) returnToLanding()
-      } else if (submitOk()) {
-        if (recordId != null) {
-          pendingUrlCause.current = 'push'
-        }
-        closeForm()
-        await fetchListRef.current()
-      }
+      // /api/update was posted exactly when isEditMode, and that is
+      // settle's `updated` — what the request did, never the form's
+      // label.
+      await settle(isEditMode)
     } else {
       alert(await errorMessage(res, isEditMode ? 'Failed to update' : 'Failed to insert'))
     }
@@ -4807,6 +4995,7 @@ function App() {
         setNotTerm(nq); setDebouncedNotTerm(nq)
         setListFilters(c.filters ?? {})
         setBoolFilters(c.bool ?? {})
+      setDateFilters(c.dates ?? {})
         setHideExclusive(c.hideExclusive ?? true)
         // Post scope (plan 04): full assignment, same source
         // (c) as every other query field — the canonical fk
@@ -5134,7 +5323,7 @@ function App() {
     fetchList()
   }, [loggedIn, type, sortField, sortDir, debouncedSearch,
       debouncedNotTerm, currentPage, listFilters, boolFilters,
-      hideExclusive, scope])
+      dateFilters, hideExclusive, scope])
 
   // App state in the URL, Step 2: mirror state → URL. Same deps
   // as the main fetch effect above plus the record target — the
@@ -5173,7 +5362,7 @@ function App() {
     writeUrl(buildUrlState({
       type, recordId, recordMode, scope,
       debouncedSearch, debouncedNotTerm,
-      listFilters, boolFilters, hideExclusive,
+      listFilters, boolFilters, dateFilters, hideExclusive,
       sortField, sortDir, currentPage
     }), cause === 'replace' ? { replace: true }
       : undefined)
@@ -5184,7 +5373,7 @@ function App() {
     }
   }, [loggedIn, type, recordId, recordMode, sortField, sortDir,
       debouncedSearch, debouncedNotTerm, currentPage,
-      listFilters, boolFilters, hideExclusive, scope])
+      listFilters, boolFilters, dateFilters, hideExclusive, scope])
 
   // App state in the URL, Step 2.5: fire the one-shot refetch
   // once data belongs to the type whose first fetch went out
@@ -5494,7 +5683,7 @@ function App() {
             canonicalize(buildUrlState(
               { type, recordId, recordMode, scope,
                 debouncedSearch, debouncedNotTerm,
-                listFilters, boolFilters, hideExclusive,
+                listFilters, boolFilters, dateFilters, hideExclusive,
                 sortField, sortDir, currentPage }))))
         return
       // Invalidate outstanding list work synchronously FIRST
@@ -5570,6 +5759,7 @@ function App() {
       setNotTerm(nq); setDebouncedNotTerm(nq)
       setListFilters(c.filters ?? {})
       setBoolFilters(c.bool ?? {})
+      setDateFilters(c.dates ?? {})
       setHideExclusive(c.hideExclusive ?? true)
       // Post scope (plan 04): full assignment from the
       // canonical entry — the existing full-assignment
@@ -5606,7 +5796,7 @@ function App() {
     }
   }, [loggedIn, type, types, recordId, recordMode, sortField,
       sortDir, debouncedSearch, debouncedNotTerm, currentPage,
-      listFilters, boolFilters, hideExclusive, scope])
+      listFilters, boolFilters, dateFilters, hideExclusive, scope])
 
   // Clear the row selection whenever the page changes (button
   // navigation or the post-delete clamp inside fetchList), so
@@ -6310,6 +6500,11 @@ function App() {
   const boolFilterFields = Object.entries(data.result['list-form'])
     .filter(([, f]) => filterWithKind(f['filter-with']) === 'boolean')
     .map(([fieldKey, f]) => ({ fieldKey, label: f.label }))
+  // Date controls are discovered from the whole arrived list form, not
+  // from visible columns: :hidden-by-default must not hide the control.
+  const dateFilterFields = Object.entries(data.result['list-form'])
+    .filter(([, f]) => filterWithKind(f['filter-with']) === 'date')
+    .map(([fieldKey, f]) => ({ fieldKey, label: f.label }))
   // Authored initial state for the boolean selects, same source
   // (the whole list-form). Empty when the type declares no
   // defaults — Clear filters then restores today's bare-Any
@@ -6327,6 +6522,7 @@ function App() {
   const anyFilterActive =
     Object.values(listFilters).some(vals => vals.length > 0)
     || Object.keys(boolFilters).length > 0
+    || Object.keys(dateFilters).length > 0
     || scope.kind !== 'none'
 
   // ---- Saved list views, derived per render ----
@@ -6342,7 +6538,7 @@ function App() {
   const live = buildUrlState({
     type, recordId, recordMode, scope,
     debouncedSearch, debouncedNotTerm,
-    listFilters, boolFilters, hideExclusive,
+    listFilters, boolFilters, dateFilters, hideExclusive,
     sortField, sortDir, currentPage
   })
   const currentFull = canonicalize(live)
@@ -6415,6 +6611,7 @@ function App() {
     && recordError == null
     && (scope.kind !== 'none' || hasSearchable
         || hasChipFields || boolFilterFields.length > 0
+        || dateFilterFields.length > 0
         || (supportsColumns && !hideList
             && listFields.length > 0))
 
@@ -6700,6 +6897,26 @@ function App() {
               </select>
             </label>
           ))}
+          {/* :filter-with :date controls — one compact icon per
+              declared timestamp field. The active range is a separate
+              removable chip below; the panel itself has no footer. */}
+          {dateFilterFields.map(({ fieldKey, label }) => (
+            <DateRangePicker
+              key={fieldKey}
+              label={label}
+              value={dateFilters[fieldKey] ?? null}
+              open={datePickerOpen === fieldKey}
+              onOpenChange={o => {
+                setDatePickerOpen(o ? fieldKey : null)
+                if (o) {
+                  setChipPickerOpen(null)
+                  setColumnsPickerOpen(false)
+                  setSaveViewOpen(false)
+                }
+              }}
+              onApply={next => applyDateFilter(fieldKey, next)}
+            />
+          ))}
           {/* Searchable chip pickers, both families: one per
               chip-eligible field, in form order. Lets the user
               name a chip value that is not on the current page; the
@@ -6728,6 +6945,7 @@ function App() {
                   // opening closes the Columns popover and the
                   // Save view popover (both reciprocate).
                   if (o) {
+                    setDatePickerOpen(null)
                     setColumnsPickerOpen(false)
                     setSaveViewOpen(false)
                   }
@@ -6762,6 +6980,7 @@ function App() {
                 // closes any open chip picker and the Save view
                 // popover (both reciprocate).
                 if (o) {
+                  setDatePickerOpen(null)
                   setChipPickerOpen(null)
                   setSaveViewOpen(false)
                 }
@@ -6779,6 +6998,26 @@ function App() {
           {scope.kind === 'valid' && (
             <ScopeChip title={scopeTitle} onClear={clearScope} />
           )}
+          {/* One removable chip per active, declared date range. An
+              undeclared URL entry deliberately has no chip; Clear filters
+              still removes it from the canonical state. */}
+          {dateFilterFields.map(({ fieldKey, label }) => {
+            const state = dateFilters[fieldKey]
+            if (!state) return null
+            const text = dateRangeChipText(state)
+            return (
+              <button
+                key={`date:${fieldKey}`}
+                type="button"
+                className="chip chip-active"
+                title={`Remove date filter: ${label}`}
+                onClick={() => clearDateFilter(fieldKey)}
+              >
+                {label}: {text}
+                <span className="chip-x" aria-hidden="true">×</span>
+              </button>
+            )
+          })}
           {/* Active chip filters, filter region (chip-to-record):
               the whole chip is one button that removes the
               filter — removal lives only here, so a body click
@@ -6830,6 +7069,7 @@ function App() {
                 // (with no defaults on the type this is {}, the
                 // previous behavior).
                 setBoolFilters(boolDefaults)
+                setDateFilters({})
                 setCurrentPage(1)
                 setSelectedIds([])
               }}
@@ -6853,6 +7093,7 @@ function App() {
                 // closes any chip picker and the Columns popover
                 // (both reciprocate).
                 if (o) {
+                  setDatePickerOpen(null)
                   setChipPickerOpen(null)
                   setColumnsPickerOpen(false)
                 }
@@ -6909,10 +7150,16 @@ function App() {
             // is the live case (its only labeled fields are
             // password/button widgets that never draw there).
             // Computed once from the open form's field set, never
-            // per row.
+            // per row. View mode also counts a :heading field among
+            // the skipped: it renders there, but bare — outside any
+            // FieldRow, as the page body's rule has it — so it draws
+            // no label and never keeps the gutter alive; a View form
+            // of one heading and otherwise hidden labels drops the
+            // empty gutter. Add and Edit are unchanged: there the
+            // heading is a labeled textbox row and counts as today.
             const skippedInMode = isViewMode
               ? new Set(['password-new', 'password-read',
-                         'file', 'button', 'hidden'])
+                         'file', 'button', 'hidden', 'heading'])
               : new Set(['hidden'])
             const formMeta = data.result[openFieldForm] || {}
             const anyLabelShown = formFieldKeys(formMeta).some(f =>
@@ -7001,6 +7248,30 @@ function App() {
                   || w === 'file' || w === 'button'
                   || w === 'hidden') {
                 return null
+              }
+              // A heading field renders bare — no FieldRow, the page
+              // body's rule: FieldRow always emits both columns, the
+              // .field-label gutter survives a hidden label (it only
+              // blanks the label text), and an <h2> inside the value
+              // column would be the property sheet with a bigger
+              // font. The same ctx the row below passes, plus
+              // headingStyle — the heading slot's lifted style, so
+              // the record's headline takes the publisher's override
+              // exactly as a page's headline does.
+              if (w === 'heading') {
+                return (
+                  <Fragment key={f}>
+                    {renderReadOnlyField(fieldMeta, formValues[f], {
+                      fieldKey: f,
+                      record: formValues,
+                      viewTypeList: viewTypeNames,
+                      isViewForm: true,
+                      open: openPermalink,
+                      chipMeta: chipFieldMeta,
+                      headingStyle
+                    })}
+                  </Fragment>
+                )
               }
               return (
                 <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
@@ -7653,6 +7924,10 @@ function App() {
                               <CellChip
                                 key={v}
                                 value={String(v)}
+                                label={field.timestamp === true
+                                  ? formatTimestamp(
+                                      v, getTimestampFormat())
+                                  : undefined}
                                 active={active}
                                 nav={active
                                   ? m2mNav(meta, String(v))
@@ -7679,6 +7954,10 @@ function App() {
                         <span className="chip-cell">
                           <CellChip
                             value={refVal}
+                            label={field.timestamp === true
+                              ? formatTimestamp(
+                                  refVal, getTimestampFormat())
+                              : undefined}
                             active={refActive}
                             nav={refActive
                               ? refNavTarget(meta.target,

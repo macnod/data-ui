@@ -44,7 +44,7 @@
 ;;
 '(:title "Data UI Backlog"
   :name "backlog"
-  :version "0.5"
+  :version "0.6"
   :domain "backlog.demo.data-ui.com"
   :domain-stg "backlog-stg.demo.data-ui.com"
   ;; WARNING: :repl must be nil in production
@@ -106,8 +106,8 @@
          :source-all (:table :agent-configs :column :name :agg :list)
          :column t)
       :target-date
-       (:type :text :sortable t
-         :ui (:label "Target" :widget :textbox)
+       (:type :timestamp :sortable t
+         :ui (:label "Target" :widget :date-time :filter-with :date)
          :source (:view :main :column :target-date :agg :first)
          :column t)
       :queue-slot
@@ -372,7 +372,7 @@
          :column t)
       :date
        (:type :timestamp :sortable t
-         :ui (:label "Date" :widget :date-time)
+         :ui (:label "Date" :widget :date-time :filter-with :date)
          :source (:view :main :column :date :agg :first)
          :column t)
       :summary

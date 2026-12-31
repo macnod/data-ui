@@ -24,7 +24,10 @@ const {
   pickerParts, pickerDraft, openingDraft, parsePickerDate, parsePickerUnit,
   readPickerText,
   parseClockHour, clockHour, wireHour, isPm, stepClockHour, nowParts,
-  daysInMonth, firstWeekday, monthGrid, shiftMonth, todayDate
+  daysInMonth, firstWeekday, monthGrid, shiftMonth, todayDate,
+  FORMAT_12_HOUR, FORMAT_24_HOUR, DEFAULT_TIMESTAMP_FORMAT,
+  normalizeTimestampFormat, formatTimestamp, getTimestampFormat,
+  setTimestampFormat, onTimestampFormatChange
 } = mod
 
 let passed = 0
@@ -524,6 +527,124 @@ ok('todayDate: today where the browser is, in date shape', () => {
     `${String(now.getFullYear()).padStart(4, '0')}`
     + `-${String(now.getMonth() + 1).padStart(2, '0')}`
     + `-${String(now.getDate()).padStart(2, '0')}`)
+})
+
+// ---- the display shape ----
+// How a timestamp reads where it is only read: a pure string
+// transform of the wire value, in one of two shapes.
+
+ok('normalizeTimestampFormat: only the exact 24-hour string is itself; '
+  + 'the 12-hour option, null, undefined, [], blank, an unknown and a '
+  + 'lowercased value all read as the default', () => {
+  assert.equal(DEFAULT_TIMESTAMP_FORMAT, FORMAT_12_HOUR)
+  assert.equal(normalizeTimestampFormat(FORMAT_24_HOUR), FORMAT_24_HOUR)
+  for (const v of [FORMAT_12_HOUR, null, undefined, [], '', '12-hour',
+    'yyyy-mm-ddthh:mm:ss', 'YYYY-MM-DD h:mm am/pm']) {
+    assert.equal(normalizeTimestampFormat(v), FORMAT_12_HOUR,
+      `expected the default for ${JSON.stringify(v)}`)
+  }
+})
+
+ok('formatTimestamp: the default shape — a space for the T, a '
+  + 'twelve-hour clock with no leading zero, no seconds', () => {
+  assert.equal(
+    formatTimestamp('2026-12-29T12:41:05', DEFAULT_TIMESTAMP_FORMAT),
+    '2026-12-29 12:41 PM')
+  assert.equal(formatTimestamp('2026-12-29T00:05:09', FORMAT_12_HOUR),
+    '2026-12-29 12:05 AM')
+  assert.equal(formatTimestamp('2026-12-29T13:00:00', FORMAT_12_HOUR),
+    '2026-12-29 1:00 PM')
+  assert.equal(formatTimestamp('2026-12-29T23:59:59', FORMAT_12_HOUR),
+    '2026-12-29 11:59 PM')
+  // A stored value may arrive with a space between the parts.
+  assert.equal(formatTimestamp('2026-12-29 04:07:30', FORMAT_12_HOUR),
+    '2026-12-29 4:07 AM')
+})
+
+ok('formatTimestamp: only the 24-hour option returns the wire value '
+  + 'byte for byte — with a T or with a space', () => {
+  assert.equal(formatTimestamp('2026-12-29T12:41:05', FORMAT_24_HOUR),
+    '2026-12-29T12:41:05')
+  assert.equal(formatTimestamp('2026-12-29 12:41:05', FORMAT_24_HOUR),
+    '2026-12-29 12:41:05')
+})
+
+ok('formatTimestamp: an unknown format is not a third shape — it reads '
+  + 'as the default, with either separator', () => {
+  // A blank or unknown stored value reads as the default (the Details
+  // note); normalizeTimestampFormat decides, for the format as for
+  // the setting.
+  for (const format of ['12-hour', '', undefined]) {
+    assert.equal(formatTimestamp('2026-12-29T12:41:05', format),
+      '2026-12-29 12:41 PM', `format ${JSON.stringify(format)}`)
+    assert.equal(formatTimestamp('2026-12-29 12:41:05', format),
+      '2026-12-29 12:41 PM', `format ${JSON.stringify(format)}`)
+  }
+})
+
+ok('formatTimestamp: a string outside the wire shape is shown as it '
+  + 'stands, under either option', () => {
+  for (const format of [FORMAT_12_HOUR, FORMAT_24_HOUR]) {
+    // minute-only, and no date at all
+    for (const wire of ['2026-08-29T15:53', 'yesterday']) {
+      assert.equal(formatTimestamp(wire, format), wire,
+        `${wire} under ${format}`)
+    }
+  }
+})
+
+ok('formatTimestamp: no calendar arithmetic — a date that names no '
+  + 'real day keeps its own digits', () => {
+  assert.equal(formatTimestamp('2026-02-30T10:00:00', FORMAT_12_HOUR),
+    '2026-02-30 10:00 AM')
+})
+
+ok('formatTimestamp: a non-string gets the formatNumber projection '
+  + '— blank for null, undefined and [], its text otherwise', () => {
+  for (const empty of [null, undefined, []]) {
+    assert.equal(formatTimestamp(empty, FORMAT_12_HOUR), '',
+      JSON.stringify(empty))
+  }
+  assert.equal(formatTimestamp(42, FORMAT_12_HOUR), '42')
+})
+
+// ---- the Timestamp Format store ----
+// The user's setting is module state. These come last, because they
+// change it; each block leaves the default behind.
+
+ok('the store: the default on a fresh module', () => {
+  assert.equal(getTimestampFormat(), DEFAULT_TIMESTAMP_FORMAT)
+})
+
+ok('the store: a new format is stored and reported as a change; the '
+  + 'same format again is no change; null restores the default', () => {
+  assert.equal(setTimestampFormat(FORMAT_24_HOUR), true)
+  assert.equal(getTimestampFormat(), FORMAT_24_HOUR)
+  assert.equal(setTimestampFormat(FORMAT_24_HOUR), false)
+  assert.equal(getTimestampFormat(), FORMAT_24_HOUR)
+  // An unknown value is the default too.
+  assert.equal(setTimestampFormat('12-hour'), true)
+  assert.equal(getTimestampFormat(), DEFAULT_TIMESTAMP_FORMAT)
+  assert.equal(setTimestampFormat(null), false)
+})
+
+ok('the store: the callback fires once on a change and never on a '
+  + 'no-op; registration returns the callback it displaced', () => {
+  let calls = 0
+  const cb = () => { calls++ }
+  assert.equal(onTimestampFormatChange(cb), null, 'nothing registered before')
+  assert.equal(setTimestampFormat(FORMAT_24_HOUR), true)
+  assert.equal(calls, 1)
+  assert.equal(setTimestampFormat(FORMAT_24_HOUR), false)
+  assert.equal(calls, 1, 'no callback on a no-op')
+  assert.equal(setTimestampFormat(null), true)
+  assert.equal(calls, 2)
+  // Unregistered: a change is stored and nobody is told.
+  assert.equal(onTimestampFormatChange(null), cb)
+  assert.equal(setTimestampFormat(FORMAT_24_HOUR), true)
+  assert.equal(calls, 2)
+  assert.equal(setTimestampFormat(null), true)
+  assert.equal(getTimestampFormat(), DEFAULT_TIMESTAMP_FORMAT)
 })
 
 console.log(`\n${passed} tests passed`)

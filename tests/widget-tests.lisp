@@ -677,6 +677,95 @@ reference-chip-tests)."
          (source (u:tree-get (getf compiled :fields) :f1 :source)))
     (is (eq :name (getf source :column)))))
 
+(test widget-filter-with-date-compiles-and-wire
+  "Bare and plist :date declarations survive verbatim, including their
+  two JSON spellings, on stored timestamp columns."
+  (let* ((compiled
+           (widget-compile
+             (cons :starts-at
+               '(:type :timestamp
+                 :ui (:filter-with :date)
+                 :source (:view :main :column :starts-at :agg :first)
+                 :column t))
+             (cons :ends-at
+               '(:type :timestamp
+                 :ui (:filter-with (:kind :date))
+                 :source (:view :main :column :ends-at :agg :first)
+                 :column t))))
+         (bare (u:tree-get compiled :fields :starts-at :ui :filter-with))
+         (plist (u:tree-get compiled :fields :ends-at :ui :filter-with)))
+    (is (eq :date bare))
+    (is (equal '(:kind :date) plist))
+    (is (search "\"filter-with\":\"date\""
+                (plist-to-json (list :filter-with bare))))
+    (is (search "{\"kind\":\"date\"}"
+                (plist-to-json (list :filter-with plist))))))
+
+(test widget-filter-with-date-rejects-bad-fields-and-tails
+  ":date requires a timestamp column and has no v1 tail keys."
+  (signals error
+    (widget-compile
+      (cons :at
+        '(:type :text
+          :ui (:filter-with :date)
+          :source (:view :main :column :at :agg :first)
+          :column t))))
+  (signals error
+    (widget-compile
+      (cons :at
+        '(:type :timestamp
+          :ui (:filter-with :date)
+          :source (:view :main :column :at :agg :first)))))
+  (dolist (fw '((:kind :date :default "2026-01-01")
+                (:kind :date :bogus t)))
+    (signals error
+      (widget-compile
+        (cons :at
+          (list :type :timestamp
+            :ui (list :filter-with fw)
+            :source '(:view :main :column :at :agg :first)
+            :column t))))))
+
+(test widget-filter-with-date-list-form-and-injected-override
+  "A date control must be on the list form, and an injected timestamp
+  presentation override may carry it without changing its contract."
+  (let ((model
+          (widget-test-model
+            (cons :name
+              '(:type :text :identity t
+                :source (:view :main :column :name :agg :first)
+                :column t))
+            (cons :at
+              '(:type :timestamp
+                :ui (:filter-with :date)
+                :source (:view :main :column :at :agg :first)
+                :column t))))
+        (compiled
+          (widget-compile
+            (cons :name
+              '(:type :text :identity t
+                :source (:view :main :column :name :agg :first)
+                :column t))
+            (cons :created-at
+              '(:ui (:widget :date-time :read-only t
+                    :filter-with :date))))))
+    ;; widget-test-model's backquote template is shared; copy before
+    ;; changing the list form so later compile probes stay independent.
+    (setf model (u:deep-copy model))
+    (setf (getf (getf (getf model :wt) :list-form) :fields) '(:name))
+    (signals error (compile-model model))
+    (is (eq :timestamp
+            (u:tree-get compiled :fields :created-at :type)))
+    (is (eq :date
+            (u:tree-get compiled :fields :created-at :ui :filter-with)))
+    (is-true (u:tree-get compiled :fields :created-at :base-field))))
+
+(test widget-filter-with-date-base-usage
+  "The base usage :when declaration carries the new control."
+  (let ((compiled (compile-model (list))))
+    (is (eq :date
+            (u:tree-get compiled :usage :fields :when :ui :filter-with)))))
+
 (test widget-roles-injection-keyword
   "Roles injection uses keyword :checkbox-list, not string."
   ;; The roles field is injected by fe-fields, not compile-field,

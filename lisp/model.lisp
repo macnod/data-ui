@@ -292,14 +292,16 @@ entry here, one reader call site, one doc line.")
 (defparameter *styling-page-description*
   (format nil "~{~a~^~%~}"
     (list
+      "## Overview"
       (format nil
         "Appearance slots for the whole app: each row picks a slot ~
          and holds its HTML: `banner` replaces the header title on ~
          every page, `footer` renders at the bottom, `heading` is a ~
-         single styled span whose style rides the page headline. ~
-         Values are restricted HTML, sanitized on save and capped at ~
-         4096 characters; anything outside the grammar below is ~
-         stripped automatically.")
+         single styled span whose style rides every heading: the ~
+         page body and the record View form in the app, and the ~
+         `<h1>` of the public pages. Values are restricted HTML, ~
+         sanitized on save and capped at 4096 characters; anything ~
+         outside the grammar below is stripped automatically.")
       (format nil
         "- Tags: `a` `img` `span` `strong` `em` `code` `small` `sup` ~
          `sub` `br` `p` `div` `center` `hr` `ul` `ol` `li`, all ~
@@ -321,16 +323,40 @@ entry here, one reader call site, one doc line.")
       (format nil
         "- Everything else is removed on save: scripts and form ~
          elements with their content, other unknown tags down to ~
-         their text (headings included)")))
+         their text (headings included)")
+      ""
+      (format nil
+        "Each slot also has a **Notes** field: a Markdown note on the ~
+         row's Edit form that the app never reads. Use it for whatever ~
+         helps the person editing the slot.")
+      ""
+      "## Examples"
+      ""
+      "### banner"
+      ""
+      "```"
+      "<a href=\"https://backlog.demo.data-ui.com\"><img src=\"/p/files/files/data-ui-backlog-logo.png\" style=\"max-height: 1.8em; height: 1.8em; width: auto\"></a>"
+      "```"
+      ""
+      "### footer"
+      ""
+      "```"
+      "<center>Donnie Cameron ･ <small><a href=\"https://data-ui.com\">Data UI</a></small> ･ <small><a href=\"https://modelbank.demo.data-ui.com\">Model Bank</a></small> ･ <small><a href=\"mailto:donnie@data-ui.com\">donnie@data-ui.com</a></small> ･ Manteca, CA</center>"
+      "```"))
   ":private: The :page-description the built-in :styling type
-carries: what the page does plus the value grammar, rendered
-collapsed on the styling list page. Derived from *styling-policy*
+carries, rendered collapsed on the styling list page. Two
+sections: `## Overview` — what the page does, the Notes field,
+and the value grammar — and `## Examples`, a fenced HTML
+example for `banner` and one for `footer`; `heading` has no
+example yet. The overview is derived from *styling-policy*
 in lisp/public-pages.lisp: tags, attributes, CSS properties,
 and the URL / length rules (styling-href-ok / styling-src-ok /
 +styling-max-length+). Manual sync: widen the policy and this
 string together; the styling tests probe every policy tag into
 this string (the styling-tag-action docstring carries the same
-burden).")
+burden), and each example must come back unchanged from
+sanitize-styling-html — the block shows an example as a save
+stores it.")
 
 (defun sanitize-styling-value (type-key data user &key id roles record)
   ":private: :pre-create / :pre-update hook on the built-in :styling
@@ -2064,9 +2090,12 @@ compiled type-def is in hand.")
      :select :search-select :file :file-path :password-new :password-read
      :button :hidden :image :image-list :heading :date-time)
   "Allowed values for the :widget key on a field :ui plist. The
-master gate is membership only — :heading is page-only in v1 and
-:date-time is timestamp-only, and both rules live in compile-field
-(page fields never reach it; see *page-widgets*).")
+master gate is membership only — :heading's rules (a :type :text
+field with no :target and no :join-table, never on a rollup, at
+most one per ordinary type) and :date-time's (timestamp-only) live
+in compile-field and valid-heading-fields, and a page field's are
+valid-page-fields' (page fields never reach compile-field; see
+*page-widgets*).")
 
 (defparameter *ui-keys*
   '(:label :open-label :widget :read-only :hide-label :help :precision
@@ -2092,7 +2121,7 @@ never a redefinition: :ui and :sortable only; anything structural (:type,
 :default, :not-null, :update, :source, …)  reshapes the injection's contract and
 is a compile error (valid-default-field-override).")
 
-(defparameter *filter-with-kinds* '(:boolean :reference)
+(defparameter *filter-with-kinds* '(:boolean :reference :date)
   "Closed set of :filter-with kinds. Per-kind tail keys and values are validated
 in valid-filter-with-value; adding a kind means adding a keyword here, a tail
 validator there, and a frontend renderer.")
@@ -2258,6 +2287,28 @@ validator there, and a frontend renderer.")
                               :source (:view :main :column :time-zone :agg :first)
                               :validations (:time-zone)
                               :column t)
+                 ;; How a timestamp reads where it is only read (backlog
+                 ;; item "Timestamp display format"): list cells and
+                 ;; tooltips, the view form, the picker's trigger. A
+                 ;; static select — the stored value is the option string
+                 ;; itself (v-options rejects any other) — nullable with
+                 ;; a default, the :time-zone shape, so the reload path
+                 ;; adds the column to existing settings tables and every
+                 ;; row reads the default. Blank, NULL and an unknown
+                 ;; value all read as the default. Rides
+                 ;; /api/css-variables; the wire never changes shape.
+                 :timestamp-format (:type :text
+                                     :default "YYYY-MM-DD h:mm AM/PM"
+                                     :css-value t
+                                     :ui (:label "Timestamp Format"
+                                           :widget :select
+                                           :help "How timestamps read in lists and view forms. Typing keeps YYYY-MM-DDTHH:MM:SS."
+                                           :options ("YYYY-MM-DD h:mm AM/PM"
+                                                     "YYYY-MM-DDThh:mm:ss"))
+                                     :source (:view :main
+                                               :column :timestamp-format
+                                               :agg :first)
+                                     :column t)
                  :display-name (:type :text :default "(non specified)"
                                  :default-from :user
                                  :ui (:label "Real Name" :widget :textbox)
@@ -2277,10 +2328,12 @@ validator there, and a frontend renderer.")
                                    :ui (:label "Change Password"
                                      :widget :button)
                                    :action (:change-password)))
-       :list-form (:fields (:user :dark-mode :time-zone :display-name :bio))
+       :list-form (:fields (:user :dark-mode :time-zone :timestamp-format
+                           :display-name :bio))
        :update-form (:fields t :hide-list t)
        :view-form (:fields t :hide-list t)
-       :add-form (:fields (:user :dark-mode :time-zone :display-name :bio)))
+       :add-form (:fields (:user :dark-mode :time-zone :timestamp-format
+                           :display-name :bio)))
 
      :secrets
      (:table t :built-in t 
@@ -2421,9 +2474,10 @@ validator there, and a frontend renderer.")
                  ;; through view-result like any :timestamp. No longer
                  ;; :searchable — a compile error on a timestamp — so
                  ;; the Usage tab's hour-prefix text search is gone; a
-                 ;; :when range filter (>= / <=) replaces it.
+                 ;; :when range filter (half-open gte / lt) replaces it.
                  :when (:type :timestamp
-                         :ui (:label "When" :widget :textbox :read-only t)
+                         :ui (:label "When" :widget :textbox :read-only t
+                               :filter-with :date)
                          :source (:view :main :column :when :agg :first)
                          :column t :not-null t :sortable t))
        :list-form (:fields (:when :user :user-name :ip :event :on :detail))
@@ -2446,7 +2500,16 @@ validator there, and a frontend renderer.")
                 :value (:type :text
                          :ui (:label "Value" :widget :code)
                          :source (:view :main :column :value :agg :first)
-                         :column t))
+                         :column t)
+                ;; The row's Markdown note (backlog item "Notes field
+                ;; on the styling type"): for whoever edits the slot.
+                ;; Never read by the engine - sanitize-styling-value
+                ;; and styling-slot read :value alone - and nullable,
+                ;; so the reload adds the column to a standing table.
+                :note (:type :text
+                        :ui (:label "Notes" :widget :markdown)
+                        :source (:view :main :column :note :agg :first)
+                        :column t))
        :list-form (:fields (:name :value))
        :update-form (:fields t)
        :view-form (:fields t)
@@ -3496,10 +3559,11 @@ falls to :invalid there instead of dying inside getf / plist-keys."
 
 (defun valid-filter-with-value (ui)
   "Check :filter-with, if present. Two author shapes per kind: the bare keyword
-:filter-with :boolean / :filter-with :reference (sugar, no default) and the
-plist (:kind <kind> [tail]) — the tail is per-kind (:boolean: optional :default
-:true / :false, where Any is the omitted default and is not spellable;
-:reference: empty — a reference filter starts unfiltered, every tail key is
+:filter-with :boolean / :filter-with :reference / :filter-with :date (sugar, no
+default) and the plist (:kind <kind> [tail]) — the tail is per-kind
+(:boolean: optional :default :true / :false, where Any is the omitted default
+and is not spellable; :reference and :date: empty — a reference filter starts
+unfiltered and a date range starts with no active range, so every tail key is
 rejected).  The tail key set is closed (:kind, :default); :kind must be in
 *filter-with-kinds*. Signals via report-ve otherwise."
   (let ((fw (getf ui :filter-with :missing)))
@@ -3512,7 +3576,7 @@ rejected).  The tail key set is closed (:kind, :default); :kind must be in
               ~fw ~*filter-with-kinds*)))
         ((not (u:plistp fw))
           (report-ve "valid-filter-with-value"
-            ":filter-with must be :boolean, :reference, or a plist ~
+            ":filter-with must be :boolean, :reference, :date, or a plist ~
              like (:kind :boolean :default :true), got ~s."
             ~fw))
         (t
@@ -3540,6 +3604,15 @@ rejected).  The tail key set is closed (:kind, :default); :kind must be in
                        (Any is the omitted default and not spellable); ~
                        got ~s."
                       ~default))))
+              (:date
+                ;; A date range has no v1 tail: no :default, and no
+                ;; future kind's new legal tail may silently open one.
+                (dolist (key (u:plist-keys fw))
+                  (unless (eq key :kind)
+                    (report-ve "valid-filter-with-value"
+                      ":filter-with :date takes no tail key (~s); ~
+                       a date range starts with no active range. Got ~s."
+                      ~key ~fw))))
               (:reference
                 ;; No tail key at all — not just :default; a future
                 ;; kind's new legal tail must not silently open one
@@ -3964,17 +4037,37 @@ value. A link must read the URL stored in its own column."
             ":widget :search-select requires :target on field ~s ~
              of type ~s."
             ~new-field-key ~type-key))
-        ;; :heading is page-only in v1: a page is title and body; the title is
-        ;; the one heading, and the ordinary property sheet has no heading
-        ;; row. Page fields never reach compile-field (the page path builds
-        ;; presentation overlays in valid-page-field-ui), so this check cannot
-        ;; fire on a page.
+        ;; :heading is a single text value of the record's own — the
+        ;; headline the app's View form and the public record page
+        ;; draw for the row — so never on a rollup (no record to
+        ;; headline), and never on a :target (another record's name)
+        ;; or a :join-table field (a list). The content rule is the
+        ;; page arm's (valid-page-field-ui: :heading needs a :type
+        ;; :text column); one heading per type is valid-heading-fields'
+        ;; rule. Page fields never reach compile-field (the page path
+        ;; builds presentation overlays in valid-page-field-ui), so
+        ;; these checks cannot fire on a page.
         (when (eq widget :heading)
-          (report-e "compile-field"
-            ":widget :heading is legal on :page t types only, on ~
-             field ~s of type ~s (a page is title and body; the ~
-             title is the one heading)."
-            ~new-field-key ~type-key))
+          (when (u:tree-get model type-key :rollup)
+            (report-e "compile-field"
+              ":widget :heading is not valid on rollup ~s field ~s ~
+               (a rollup has no record to headline)."
+              ~type-key ~new-field-key))
+          (unless (eq (or field-type :text) :text)
+            (report-e "compile-field"
+              ":widget :heading is only valid on :type :text fields; ~
+               field ~s of type ~s has :type ~s."
+              ~new-field-key ~type-key ~field-type))
+          (when has-target
+            (report-e "compile-field"
+              ":widget :heading is not valid on a :target (FK) ~
+               field; field ~s of type ~s."
+              ~new-field-key ~type-key))
+          (when has-join-table
+            (report-e "compile-field"
+              ":widget :heading is not valid on a :join-table ~
+               field; field ~s of type ~s."
+              ~new-field-key ~type-key)))
         ;; :file-path and leaf :path t :image require :directory-type naming
         ;; an existing type (the frontend must not guess the folder source;
         ;; the same model-scope existence check pattern as :enabled-when).
@@ -4079,7 +4172,8 @@ value. A link must read the URL stored in its own column."
               ~new-field-key ~type-key ~field-type)))
         ;; :filter-with is kind-dispatched here. :boolean requires :type
         ;; :boolean and :column t; :reference requires :target and rejects
-        ;; :join-table (M2M chip filtering is automatic).  The value rule itself
+        ;; :join-table (M2M chip filtering is automatic); :date requires a
+        ;; stored :timestamp column and rejects relation/join shapes. The value rule itself
         ;; is valid-filter-with-value's (it sees the plist); repeating the field
         ;; facts here names the field on a bad value. The otherwise arm is the
         ;; kind-set check. One case, one list, a kind added to
@@ -4110,9 +4204,26 @@ value. A link must read the URL stored in its own column."
                      :join-table field; field ~s of type ~s. M2M ~
                      chip filtering is automatic."
                     ~new-field-key ~type-key)))
+              (:date
+                (unless (eq field-type :timestamp)
+                  (report-e "compile-field"
+                    ":filter-with :date is only valid on :type :timestamp ~
+                     fields; field ~s of type ~s has :type ~s."
+                    ~new-field-key ~type-key ~field-type))
+                (unless column
+                  (report-e "compile-field"
+                    ":filter-with :date requires :column t; field ~s of ~
+                     type ~s has no column."
+                    ~new-field-key ~type-key))
+                (when (or has-target has-join-table)
+                  (report-e "compile-field"
+                    ":filter-with :date requires a stored timestamp ~
+                     column, not a :target or :join-table field; field ~s ~
+                     of type ~s."
+                    ~new-field-key ~type-key)))
               (otherwise
                 (report-e "compile-field"
-                  ":filter-with kind must be :boolean or :reference; ~
+                  ":filter-with kind must be :boolean, :reference or :date; ~
                    field ~s of type ~s has ~s."
                   ~new-field-key ~type-key ~filter-with)))))
         ;; :enabled-when is a button-only subkey (the :filter-with boolean-only
@@ -5143,6 +5254,27 @@ single fact table F last, every real measure reads from F."
                    field-def))))
     fields))
 
+(defun valid-heading-fields (type-key type-def)
+  ":private: At most one :widget :heading field on the compiled
+TYPE-DEF (fields already compiled, so :widget is final): the heading
+is the record's title — the app's View form and the public record
+page each draw it once, outside the property-sheet rows — and a
+second would print it twice. A second signals, naming the field.
+Counted here, not per field — the rule is about the type, as
+valid-page-fields' is about the page; the field-level rules (text
+only, no :target, no :join-table, never on a rollup) are
+compile-field's. Signals report-e."
+  (let ((heading-seen nil))
+    (loop for field-key in (getf type-def :fields) by #'cddr
+      for field-def in (cdr (getf type-def :fields)) by #'cddr
+      when (eq (u:tree-get field-def :ui :widget) :heading)
+      do (if heading-seen
+           (report-e "valid-heading-fields"
+             "Type ~s declares a second :widget :heading field ~s; ~
+              a type has one heading (a record's title)."
+             ~type-key ~field-key)
+           (setf heading-seen t)))))
+
 (defun valid-path-field-widget (type-key type-def)
   ":private: The :path t field of TYPE-DEF (fields already compiled, so
 :widget is final) must hold a single editable path suitable for its tree
@@ -5311,8 +5443,8 @@ gate here is this validator's own message)."
             ~form ~type-key))))))
 
 (defun valid-filter-with-list-form (type-key type-def)
-  ":private: :filter-with :reference is legal only on a field the
-list form includes — a picker that can never render is an authoring
+  ":private: :filter-with :reference and :date are legal only on a field
+the list form includes — a picker that can never render is an authoring
 error. :fields t qualifies; :fields nil, a dotted tail, an atom,
 or an explicit list omitting the field does not (each bad shape
 signals the shape error, not the per-field message — nil is not
@@ -5321,20 +5453,20 @@ separate error a base type can reach — the compiled def carries
 the author's :list-form verbatim and nothing injects one; a
 rollup with no :list-form already dies in
 valid-rollup-matrix. The :fields shape check (t or a proper
-list) runs only when the type declares a :reference
-filter — a malformed :fields on a reference-free type is the value
+list) runs only when the type declares a :reference or :date
+filter — a malformed :fields on a filter-free type is the value
 valid-form-fields has always accepted, not this check's to tighten
 (a corpus-wide contract change is not this item's). :boolean is not
 checked here (a boolean select on a list-omitted field is the
 pre-existing documented contract). Signals report-e otherwise."
   (let* ((list-fields (u:tree-get type-def :list-form :fields))
          (fields (getf type-def :fields))
-         (has-reference
+         (has-list-filter
            (loop for f-def in (cdr fields) by #'cddr
-             thereis (eq (filter-with-kind
-                           (u:tree-get f-def :ui :filter-with))
-                         :reference))))
-    (when has-reference
+             thereis (member (filter-with-kind
+                               (u:tree-get f-def :ui :filter-with))
+                             '(:reference :date)))))
+    (when has-list-filter
       (unless (or (eq list-fields t)
                 (and (consp list-fields)
                   (null (cdr (last list-fields)))))
@@ -5346,15 +5478,16 @@ pre-existing documented contract). Signals report-e otherwise."
       (loop for field-key in fields by #'cddr
         for field-def in (cdr fields) by #'cddr
         for fw = (u:tree-get field-def :ui :filter-with)
-        when (eq (filter-with-kind fw) :reference)
+        for kind = (filter-with-kind fw)
+        when (member kind '(:reference :date))
         do (unless (or (eq list-fields t)
                      (and (listp list-fields)
                        (member field-key list-fields)))
              (report-e "valid-filter-with-list-form"
-               ":filter-with :reference on field ~s of type ~s ~
-                requires the field in :list-form; a reference ~
-                filter that can never render is a compile error."
-               ~field-key ~type-key))))))
+               ":filter-with ~s on field ~s of type ~s ~
+                requires the field in :list-form; a filter that ~
+                can never render is a compile error."
+               ~kind ~field-key ~type-key))))))
 
 (defun valid-default-sort (type-key type-def)
   "Validate a :default-sort declaration against the compiled TYPE-DEF
@@ -6856,6 +6989,15 @@ field). Signals report-e."
         "Key ~s on page field ~s of ~s is not allowed; a page field ~
          is a presentation overlay — :ui only."
         ~key ~field-key ~type-key)))
+  ;; Page fields bypass compile-field, so reject the filter declaration
+  ;; here even for an existing kind or a present nil. A page has no list
+  ;; toolbar on which such a control could render.
+  (when (member :filter-with
+                (u:plist-keys (getf field-def :ui)))
+    (report-e "valid-page-field-ui"
+      ":filter-with is not valid on page field ~s of ~s; page fields ~
+       have no list-form filter control."
+      ~field-key ~type-key))
   (let* ((def (valid-page-column model type-key of-type field-key))
          (ui (finalize-ui field-key (getf field-def :ui)))
          (widget (getf ui :widget))
@@ -7347,6 +7489,7 @@ legal. Signals report-e."
       (valid-keywords-field type-key final-def)
       (valid-featured-link-field type-key final-def)
       (valid-path-field-widget type-key final-def)
+      (valid-heading-fields type-key final-def)
       ;; Belt-only on today's rollup matrix (:target is forbidden on
       ;; rollup fields, so has-reference finds nothing); kept so a
       ;; future relaxation does not silently lose the check.

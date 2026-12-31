@@ -387,14 +387,20 @@ whose value is a string (the title fallback and description source)."
     do (return key)))
 
 (defun public-title (type-key rec)
-  ":private: The record's presentation title: the first field in
-identity-keys (model order — that is the order identity-keys uses)
-whose projected value is a nonblank string; else the first nonblank
-line of the first :widget :markdown field in View-form order, as
-plain text; else the humanized type key plus the first eight
-characters of the uuid. The address is always the full uuid; the
-title is presentation only."
+  ":private: The record's presentation title: (0) the non-blank value
+of the type's :widget :heading field when the :view-form declares one
+(page-heading-field-key — a record's title is its heading, and
+reading it here keeps <title>, og:title, the JSON-LD headline, the
+feed and the index entries agreeing with the <h1>); else the first
+field in identity-keys (model order — that is the order
+identity-keys uses) whose projected value is a nonblank string; else
+the first nonblank line of the first :widget :markdown field in
+View-form order, as plain text; else the humanized type key plus the
+first eight characters of the uuid. The address is always the full
+uuid; the title is presentation only."
   (let* ((fields (getf rec :record))
+         (by-heading (nonblank-string-p
+                       (getf fields (page-heading-field-key type-key))))
          (by-identity (loop for key in (identity-keys type-key)
                         for value = (nonblank-string-p (getf fields key))
                         when value do (return value)))
@@ -402,7 +408,8 @@ title is presentation only."
          (by-markdown (when md-key
                         (first-nonblank-line
                           (plain-markdown-text (getf fields md-key))))))
-    (or by-identity
+    (or by-heading
+      by-identity
       (and by-markdown (nonblank-string-p by-markdown))
       (format nil "~:(~a~) ~a" type-key (subseq (getf fields :id) 0 8)))))
 
@@ -2024,9 +2031,15 @@ Featured textboxes predate :link and use the field label as their caption."
 
 (defun render-record-intro (type-key rec meta)
   ":private: Title and byline, with the optional featured link alongside.
+The <h1> is render-page-heading's, so it carries the :styling
+\"heading\" slot's style when the slot has a row (the page document's
+headline — page-heading-style is the one reader for both documents)
+and reads exactly <h1>title</h1> when it has none.
 Only the guest projection supplies the URL, never the record's source code."
-  (let* ((intro (format nil "<h1>~a</h1>~a"
-                  (html-escape (public-title type-key rec)) (or meta "")))
+  (let* ((intro (format nil "~a~a"
+                  (render-page-heading (public-title type-key rec)
+                    (page-heading-style))
+                  (or meta "")))
          (key (u:tree-get *compiled-model* type-key :featured-link-field))
          (link (when key
                  (render-web-link
@@ -2417,10 +2430,13 @@ order, one row each through render-field-row — the row printer the
 page document shares, so :textarea, :code, and :hide-label read the
 same on a record as on a page: a :hide-label that hides on the view
 form (:view, :everywhere, and the deprecated t) omits the label text
-here, while :add and :update leave it. Skip the intro's fields. The
+here, while :add and :update leave it. Skip the intro's fields: the
+author, the featured link, the identity fields, and the type's
+:widget :heading field (the intro's <h1> prints its value). The
 second value says whether the projection actually printed any code."
   (let* ((type (getf *compiled-model* type-key))
-         (skip (list* (getf type :author-field)
+         (skip (list* (page-heading-field-key type-key)
+                 (getf type :author-field)
                  (getf type :featured-link-field) (identity-keys type-key)))
          (code-p nil)
          (rows
@@ -2574,7 +2590,10 @@ Intro, markdown, figures, scalar rows, relations, then the child region."
 
 (defun page-heading-field-key (type-key)
   ":private: The :widget :heading field key on TYPE-KEY's View form,
-or nil when the page declares none."
+or nil when the form declares none. Type-generic — public-view-field-keys
+serves a page and an ordinary record type alike — and the record
+document reads it too (public-title, render-scalar-dl), beside the
+page body; the name stays for the page path it was written for."
   (loop for key in (public-view-field-keys type-key)
     for def = (u:tree-get *compiled-model* type-key :fields key)
     when (eq (u:tree-get def :ui :widget) :heading)
@@ -2596,8 +2615,10 @@ its :widget :heading field, else the humanized type label."
   (styling-first-style (styling-slot "heading")))
 
 (defun render-page-heading (text style)
-  ":private: The page's <h1> element with the heading slot's style
-attribute when non-nil."
+  ":private: The <h1> headline of a page document or of a record
+document — the page's heading field or type label, a record's
+public-title — with the heading slot's style attribute when STYLE is
+non-nil."
   (format nil "<h1~@[ style=\"~a\"~]>~a</h1>"
     (html-attribute style)
     (html-escape text)))

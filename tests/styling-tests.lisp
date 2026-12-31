@@ -131,6 +131,71 @@ burden)."
     ;; the link rule names tel: too — the rule styling-href-ok keeps
     (is (search "`tel:`" desc))))
 
+(defun th-sty-fenced-examples (text)
+  "The fenced blocks of TEXT — the Examples of
+*styling-page-description* — each as one string: the lines
+between a pair of fence lines (three backticks), joined with
+newlines, in order."
+  (loop with open = nil and block-lines = nil and blocks = nil
+        with start = 0
+        for pos = (position #\Newline text :start start)
+        for line = (subseq text start (or pos (length text)))
+        if (string= line "```")
+          do (progn
+               (when open
+                 (push (format nil "~{~a~^~%~}" (nreverse block-lines))
+                   blocks))
+               (setf open (not open))
+               (setf block-lines nil))
+        else if open
+          do (push line block-lines)
+        while pos
+        do (setf start (1+ pos))
+        finally (return (nreverse blocks))))
+
+(test sty-compile-note-field
+  ":note is the row's Markdown note, declared after :value — the
+Edit form's caret stays in Value, form order being declaration
+order. :type :text with :widget :markdown, nullable, neither
+sortable nor searchable (a sortable :note would be a third sort
+index in sty-compile-unique-ddl); its column is styling_note,
+text, with no NOT NULL in the DDL. It rides the add, update and
+view forms through (:fields t) and is off the list form."
+  (let* ((m (th-sty-compile))
+         (def (getf m :styling))
+         (keys (u:plist-keys (getf def :fields)))
+         (note-def (u:tree-get def :fields :note))
+         (ddl (getf def :create-table-sql)))
+    (is (equal '(:name :value :note) (last keys 3)))
+    (is (eq :text (getf note-def :type)))
+    (is (eq :markdown (u:tree-get note-def :ui :widget)))
+    (is (equal "Notes" (u:tree-get note-def :ui :label)))
+    (is (null (getf note-def :not-null)))
+    (is (null (getf note-def :sortable)))
+    (is (null (getf note-def :searchable)))
+    (is (equal "styling_note" (getf note-def :name-sql)))
+    (is (equal "styling_note text" (getf note-def :create-sql)))
+    (is (search "styling_note text" (getf ddl :table)))
+    (is (equal '(:name :value) (u:tree-get def :list-form :fields)))
+    (dolist (form '(:add-form :update-form :view-form))
+      (is (eq t (u:tree-get def form :fields))))))
+
+(test sty-page-description-examples
+  "*styling-page-description* opens with `## Overview` and
+carries an `## Examples` section whose examples sit in fenced
+blocks. Every example is a fixed point of sanitize-styling-html:
+the block shows it exactly as a save stores it. A sanitizer
+change that alters an example fails here, which is the signal to
+re-paste the example in its stored form."
+  (let ((desc *styling-page-description*)
+        (examples (th-sty-fenced-examples *styling-page-description*)))
+    (is (string= "## Overview" (subseq desc 0 (min 11 (length desc)))))
+    (is (search "## Examples" desc))
+    (is (>= (length examples) 2))
+    (loop for example in examples
+      do (is (string= example (sanitize-styling-html example))
+             "an example does not survive a save unchanged: ~s" example))))
+
 (in-suite styling-suite)
 
 (defun th-sty-clear ()
@@ -472,6 +537,42 @@ is stored — be-rec reads back the clean string on both slots."
       (is (equal "x<em>y</em>"
             (getf (getf (be-rec id "admin" :type-key :styling) :record)
               :value))))))
+
+(test sty-note-stored-as-typed
+  ":note is stored exactly as typed — the :pre-create / :pre-update
+hook rewrites :value only — and never reaches the chrome:
+styling-slot and info-settings read :value alone. An explicit nil
+:note is a clear-to-NULL. On the update form :note follows :value;
+the list form does not carry it."
+  (th-sty-with-rows
+    (let ((id (be-insert :styling
+                 '(:name "banner" :value "<b>x</b>"
+                   :note "<b>a draft banner</b>, *kept as typed*")
+                 "admin")))
+      (is-true (uuid-p id))
+      (let ((rec (getf (be-rec id "admin" :type-key :styling) :record)))
+        (is (equal "x" (getf rec :value)))
+        (is (equal "<b>a draft banner</b>, *kept as typed*"
+              (getf rec :note))))
+      (is (equal "x" (styling-slot "banner")))
+      (is-false (getf (info-settings "admin") :note))
+      (be-update :styling id
+        '(:note "<script>not sanitized</script>") "admin")
+      (is (equal "<script>not sanitized</script>"
+            (getf (getf (be-rec id "admin" :type-key :styling) :record)
+                  :note)))
+      (is (equal "x" (styling-slot "banner")))
+      (be-update :styling id '(:note nil) "admin")
+      (is (eq :null
+            (query
+              (format nil "select styling_note from styling ~
+                           where id = '~a'" id)
+              :result-type :single)))))
+  (let ((update-keys (form-field-keys :styling :update-form))
+        (list-keys (form-field-keys :styling :list-form)))
+    (is (eq :note (first (last update-keys))))
+    (is (eq :value (first (last update-keys 2))))
+    (is-false (member :note list-keys))))
 
 (test sty-hook-blank-value
   "A nil :value (full-data's :null spelling) passes the hook

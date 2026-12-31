@@ -20,7 +20,7 @@ const mod = await import(
   'data:text/javascript;base64,'
   + Buffer.from(out).toString('base64'))
 const { fileExtension, isBrowserImage, isBrowserVideo, fileBadge,
-  firstImageIndex } = mod
+  firstImageIndex, lightboxFace } = mod
 
 let passed = 0
 function ok(name, fn) {
@@ -126,6 +126,46 @@ ok('an image first, only files, and an empty list → 0', () => {
   assert.equal(firstImageIndex(['/a/a.jpg', '/a/readme.pdf']), 0)
   assert.equal(firstImageIndex(['/a/readme.pdf', '/a/notes.md']), 0)
   assert.equal(firstImageIndex([]), 0)
+})
+
+// ---- lightboxFace (item "Video playback in the image lightbox") ----
+
+// Spelled out, not read from the module: a change to the set is a
+// change to this test.
+ok('a picture is the picture face, each of the nine extensions ' +
+  'and each in upper case', () => {
+  for (const ext of [
+    'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico'
+  ]) {
+    assert.equal(lightboxFace(`/a/shot.${ext}`, false), 'picture')
+    assert.equal(
+      lightboxFace(`/a/SHOT.${ext.toUpperCase()}`, false), 'picture')
+  }
+})
+
+ok('an mp4 is the player face; other containers, documents, a ' +
+  'bare name, a dotfile and empty are the card', () => {
+  assert.equal(lightboxFace('/demos/intro.mp4', false), 'player')
+  assert.equal(lightboxFace('INTRO.MP4', false), 'player')
+  for (const path of [
+    '/demos/intro.mov', '/demos/intro.webm', '/demos/report.pdf',
+    'notes.md', 'no-extension', '.bashrc', ''
+  ]) {
+    assert.equal(lightboxFace(path, false), 'card', path)
+  }
+})
+
+ok('a load given up on is the card — a picture, a film and a ' +
+  'document alike', () => {
+  assert.equal(lightboxFace('/a/shot.png', true), 'card')
+  assert.equal(lightboxFace('/demos/intro.mp4', true), 'card')
+  assert.equal(lightboxFace('/a/report.pdf', true), 'card')
+})
+
+ok('a non-string is the card', () => {
+  assert.equal(lightboxFace(null, false), 'card')
+  assert.equal(lightboxFace(42, false), 'card')
+  assert.equal(lightboxFace([], false), 'card')
 })
 
 console.log(`${passed} passed`)
