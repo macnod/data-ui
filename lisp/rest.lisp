@@ -1769,7 +1769,9 @@ GET /api/public-info"
 *top-level-settings* copied (never mutated), the per-user landing
 page, :new-roles and :api-roles removed (deployment data the
 frontend does not need), absent :publisher removed, and the styling
-slots when they exist — each key omitted when nil (the [] truthy
+slots when they exist — banner, footer, heading (sanitized HTML) and
+stylesheet (CSS validated against the restricted grammar) — each key
+omitted when nil (the [] truthy
 trap: plist-to-json renders an unregistered nil key as a truthy empty
 array, so never emit a nil value for these keys)."
   (let ((settings (copy-list *top-level-settings*)))
@@ -1787,10 +1789,14 @@ array, so never emit a nil value for these keys)."
       (remf settings :publisher))
     (let ((banner (styling-slot "banner"))
           (footer (styling-slot "footer"))
-          (heading (styling-slot "heading")))
+          (heading (styling-slot "heading"))
+          (stylesheet (styling-slot *styling-stylesheet-slot*)))
       (when banner (setf (getf settings :banner) banner))
       (when footer (setf (getf settings :footer) footer))
-      (when heading (setf (getf settings :heading) heading)))
+      (when heading (setf (getf settings :heading) heading))
+      ;; the runtime stylesheet: the slot's CSS, validated again at
+      ;; read; absent when there is no row, it is blank, or it fails
+      (when stylesheet (setf (getf settings :stylesheet) stylesheet)))
     settings))
 
 (h:define-easy-handler (rest-info :uri "/api/info" :default-request-type :get)

@@ -1,0 +1,250 @@
+{
+  "_comment": "The SPA's selector contract, version 1 — the one list of names a designer's stylesheet may target. The same contract is spelled in web/src/dui.ts (the constants the components render with), annotated in docs/styling.md, and held together by tests/css-interface-tests.lisp and web/src/cssInterface.test.mjs. Add a name here, in dui.ts and in the docs together.",
+  "version": 1,
+  "bodyAttributes": [
+    {
+      "name": "data-dui-view",
+      "const": "view",
+      "constTable": "DUI_VIEW",
+      "values": [
+        "login",
+        "add",
+        "edit",
+        "record",
+        "page",
+        "list"
+      ]
+    },
+    {
+      "name": "data-dui-type",
+      "const": "type",
+      "values": []
+    },
+    {
+      "name": "data-dui-section",
+      "const": "section",
+      "constTable": "DUI_SECTION",
+      "values": [
+        "home",
+        "admin",
+        "settings"
+      ]
+    },
+    {
+      "name": "data-dui-guest",
+      "const": "guest",
+      "values": [
+        "true",
+        "false"
+      ]
+    },
+    {
+      "name": "data-dui-landing",
+      "const": "landing",
+      "values": [
+        "true",
+        "false"
+      ]
+    },
+    {
+      "name": "data-dui-theme",
+      "const": "theme",
+      "values": [
+        "light",
+        "dark"
+      ]
+    },
+    {
+      "name": "data-dui-safe-mode",
+      "const": "safeMode",
+      "values": [
+        "true"
+      ]
+    }
+  ],
+  "structuralAttributes": [
+    {
+      "name": "data-dui-tab",
+      "const": "tab",
+      "values": []
+    },
+    {
+      "name": "data-dui-control",
+      "const": "control",
+      "constTable": "DUI_CONTROL",
+      "values": [
+        "home",
+        "admin",
+        "settings",
+        "logout",
+        "tab",
+        "add",
+        "delete",
+        "search",
+        "clear",
+        "saved-views",
+        "columns",
+        "sort",
+        "previous",
+        "next",
+        "submit",
+        "update",
+        "edit",
+        "cancel",
+        "close",
+        "public-link"
+      ]
+    },
+    {
+      "name": "data-dui-field",
+      "const": "field",
+      "values": []
+    },
+    {
+      "name": "data-dui-widget",
+      "const": "widget",
+      "values": []
+    },
+    {
+      "name": "data-dui-form",
+      "const": "form",
+      "constTable": "DUI_FORM",
+      "values": [
+        "list-form",
+        "view-form",
+        "add-form",
+        "update-form"
+      ]
+    },
+    {
+      "name": "data-dui-sort",
+      "const": "sort",
+      "constTable": "DUI_SORT",
+      "values": [
+        "asc",
+        "desc"
+      ]
+    }
+  ],
+  "classes": [
+    {
+      "name": "dui-shell",
+      "const": "shell"
+    },
+    {
+      "name": "dui-login",
+      "const": "login"
+    },
+    {
+      "name": "dui-notice",
+      "const": "notice"
+    },
+    {
+      "name": "dui-header",
+      "const": "header"
+    },
+    {
+      "name": "dui-banner",
+      "const": "banner"
+    },
+    {
+      "name": "dui-view-switcher",
+      "const": "viewSwitcher"
+    },
+    {
+      "name": "dui-view-button",
+      "const": "viewButton"
+    },
+    {
+      "name": "dui-tabs",
+      "const": "tabs"
+    },
+    {
+      "name": "dui-tab",
+      "const": "tab"
+    },
+    {
+      "name": "dui-content",
+      "const": "content"
+    },
+    {
+      "name": "dui-footer",
+      "const": "footer"
+    },
+    {
+      "name": "dui-page-description",
+      "const": "pageDescription"
+    },
+    {
+      "name": "dui-page-body",
+      "const": "pageBody"
+    },
+    {
+      "name": "dui-toolbar",
+      "const": "toolbar"
+    },
+    {
+      "name": "dui-filters",
+      "const": "filters"
+    },
+    {
+      "name": "dui-list",
+      "const": "list"
+    },
+    {
+      "name": "dui-list-footer",
+      "const": "listFooter"
+    },
+    {
+      "name": "dui-record",
+      "const": "record"
+    },
+    {
+      "name": "dui-form",
+      "const": "form"
+    },
+    {
+      "name": "dui-form-title",
+      "const": "formTitle"
+    },
+    {
+      "name": "dui-form-actions",
+      "const": "formActions"
+    },
+    {
+      "name": "dui-public-link",
+      "const": "publicLink"
+    },
+    {
+      "name": "dui-heading",
+      "const": "heading"
+    },
+    {
+      "name": "dui-markdown",
+      "const": "markdown"
+    },
+    {
+      "name": "dui-html",
+      "const": "html"
+    },
+    {
+      "name": "dui-field",
+      "const": "field"
+    },
+    {
+      "name": "dui-field-label",
+      "const": "fieldLabel"
+    },
+    {
+      "name": "dui-field-value",
+      "const": "fieldValue"
+    }
+  ],
+  "stylesheetId": "dui-site-stylesheet",
+  "safeMode": {
+    "queryParameter": "nostyle",
+    "on": "1",
+    "off": "0",
+    "storageKey": "dui-nostyle"
+  }
+}

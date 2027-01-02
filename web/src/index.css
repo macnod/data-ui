@@ -257,6 +257,24 @@ td input[type='checkbox'].row-select {
   to { transform: rotate(360deg); }
 }
 
+.reload-button {
+  display: inline-flex;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.dui-filters .reload-button {
+  padding: 0.25rem 0.5rem;
+}
+
+.reload-button[aria-busy="true"] {
+  cursor: progress;
+}
+
+.reload-button[aria-busy="true"] svg {
+  animation: du-spin 1s linear infinite;
+}
+
 .du-spinner {
   display: inline-block;
   width: 0.8em;
@@ -1061,4 +1079,102 @@ blockquote {
 
 blockquote p {
   margin: 0.35rem 0;
+}
+
+/* --- Selector contract (docs/styling.md) --- */
+
+/* The view switcher's buttons and the type tab row carried their
+   presentation inline in App.tsx before the contract existed. It
+   lives here now, spelled once per hook class, so a designer's
+   stylesheet can override it without !important; the computed
+   defaults are the ones the inline styles drew. The classes are
+   the designer's hooks only: no behavior reads them. */
+
+.dui-view-button {
+  font-size: 1.1rem;
+  border: none;
+  background: transparent;
+}
+
+/* The three section buttons keep a transparent underline so the
+   active one's border does not shift the row; Logout has none. */
+.dui-view-button:not([data-dui-control='logout']) {
+  font-weight: normal;
+  border-bottom: 3px solid transparent;
+}
+
+.dui-view-button[aria-current='true'] {
+  font-weight: bold;
+  border-bottom-color: var(--tab-border);
+}
+
+/* The type tab row: its own horizontal scroller, so the row never
+   extends the document sideways. The buttons do not shrink and
+   their focus ring is drawn inside the button, because a scroll
+   container would clip an outset one. */
+.dui-tabs {
+  margin-bottom: 1rem;
+  display: flex;
+  gap: 0.25rem;
+  border-bottom: 2px solid var(--border);
+  overflow-x: auto;
+}
+
+.dui-tab {
+  padding: 0.5rem 1rem;
+  border: none;
+  background: var(--tab-inactive-bg);
+  font-weight: normal;
+  cursor: pointer;
+  flex-shrink: 0;
+  outline-offset: -3px;
+}
+
+.dui-tab[aria-current='true'] {
+  background: var(--tab-active-bg);
+  border-bottom: 2px solid var(--tab-border);
+  font-weight: bold;
+}
+
+/* A sanitized :html field on its one live surface (HtmlFragment:
+   the View form and the page body). The fragment is the engine's
+   canonical grammar — no script, style, form control or off-site
+   media — and these rules keep its paint inside its own box: an
+   author's lp- class cannot lay out the page around it, a wide
+   <pre> or table scrolls here instead of widening the document,
+   and media never exceeds the column. Space is left inside the box
+   so a focus ring on a link stays visible. */
+.dui-html {
+  isolation: isolate;
+  contain: paint;
+  overflow-wrap: anywhere;
+  padding: 0.125rem;
+  min-width: 0;
+}
+
+.dui-html img,
+.dui-html video {
+  max-width: 100%;
+  height: auto;
+}
+
+.dui-html pre {
+  overflow-x: auto;
+}
+
+.dui-html a:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+/* The safe-mode notice (a stylesheet is installed but not applied
+   this page load). */
+.dui-notice {
+  margin: 0 0 1rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--tab-border);
+  border-radius: 0.25rem;
+  background: var(--header-bg);
+  font-size: 0.95rem;
 }

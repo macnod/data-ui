@@ -8,7 +8,7 @@ Consequence for agents: the model format is an **API for a non-human consumer**.
 
 Detail lives in the docs, not here. Consult the right one before touching the corresponding area:
 
-- **Framing, thesis, two tiers, goals, marketplace, current status, road to MVP** → `README.md`
+- **Framing, thesis, two tiers, goals, marketplace, current status, the MVP milestone** → `README.md`
 - **Model vocabulary** — every top-level key, type key, field key, `:ui` subkey, forms, views, write-through, rollups, trees, join tables, known gaps → `docs/model-reference.md` (read before editing any model or fixture). M2M list fields: join-table row-display `:source :agg` is `:distinct` (`:list` there is a compile error; omitted `:agg` defaults to `:distinct`).
 - **Hooks and the registry** — all three contracts, registry API, action hooks, the no-transactions caveat → `docs/hook-registry.md` (read before authoring any hook or touching hook code)
 - **REST endpoints** — all routes with parameters → `docs/rest.md`
@@ -18,6 +18,7 @@ Detail lives in the docs, not here. Consult the right one before touching the co
 - **Restoring a snapshot into a backlog item's own app** (a clone under `/data/driver/`) — one command by hand, `restore-item-snapshot <agent-config> <item-slug> <snapshot>`; the bare `item start --from` cannot read the pool as the loop user → `docs/cli.md` → *Item environments*
 - **Lisp style and error reporting** — `u:` preference, small functions, `report-e` / `report-ve`, `valid-*` naming → `docs/lisp-style.md` (read before writing any Lisp: tests, helpers, or engine code with permission). When dealing with `report-ve` (or `report-e`), read the macro documentation in `lisp/aux.lisp` first — the tilde-prefixed var-spec convention is easy to misread as a typo and both macros signal (they do not return).
 - **Dead-code decisions** — `docs/model-accessors.md` (check before removing anything that looks unused)
+- **Styling** — the runtime stylesheet (`:styling` `stylesheet` slot), the sanitized `:html` widget and the SPA's selector contract (context attributes, `dui-` classes, `data-dui-control`) → `docs/styling.md` (read before touching `lisp/html-field.lisp`, `lisp/stylesheet.lisp`, the generated markup in `web/src/App.tsx`, or the shell's structure: the contract names are held together by `tests/css-interface-tests.lisp`)
 - **Ops scripts** — host-side machinery lives in `ops/` (see `ops/README.md`): the demo-profile units and reset, the six per-app S3 backup scripts (`~/bin/<app>-backup` symlinks into the site's production clone), and the prod-2 set (`prod-2-aws.sh`, `prod-2-host.sh`, `prod-2-dns.sh`, `prod-2-haproxy.cfg`, `prod-2-prune.*`) — read `ops/README.md` before touching any of them.
 - **Backlog** — the production Data UI Backlog app (`backlog.demo.data-ui.com`) — see *Feature and Issue Tracking* below
 - **Model Bank** — the model catalogue (`modelbank.demo.data-ui.com`): read and change it through the global `modelbank-api` skill, which holds the two rules for a model's code — it is never updated without a note first carrying the old code, and Model Bank holds the latest code of every model: a deployment of a canonical model writes its row itself (`scripts/lib/modelbank.sh`, after the health gates), and a deploy made from a file is followed by an agent bringing its row to the deployed code
@@ -203,18 +204,12 @@ An item at `20 Planning` with its `agent-config` set is driven by the planning d
 - Known gaps: `:agg` fields on regular types are not sortable (use a rollup); file update unimplemented; one flaky scoping test; UI polish pending.
 - Full catalog: README → Current Status; `docs/model-reference.md` → Known gaps and gotchas.
 
-## Current Focus (MVP)
+## Current Focus
 
-Deadline: complete MVP, including the demo video, by December 31, 2026.
+The MVP was declared on December 31, 2026 and released as `v0.1.0` (release notes in `CHANGELOG.md`); the December 31 deadline that once headed this section is met. Post-MVP priorities are Donnie's to state, and until he restates them here the backlog queue orders the work: the "next" item is the lowest queue-slot among non-`60 Done` items (*Feature and Issue Tracking*).
 
-**Model Bank is the priority function** — the MVP's fitness function. Gaps surfaced by building it are, by definition, the highest-priority work. Polish waits; capability gaps that block real apps do not.
+During the run to the MVP, Model Bank was the priority function — the MVP's fitness function — and gaps surfaced by building it were, by definition, the highest-priority work. Polish waited; capability gaps that blocked real apps did not.
 
-1. Build Model Bank (relationships, ownership, images, ratings)
-2. Write-through edge cases (e.g. clear-to-NULL)
-3. UI polish (the video shows the UI)
-4. The 30-second video (nothing → deployed app)
-5. File update (only if time permits)
-
-**Explicitly post-MVP (do not quietly pull in):** transactions / rollback around primary write + hooks + write-through; idempotent database initialization; single-statement `ON CONFLICT` upserts; YAML/JSON model input and the hosted AI front door.
+**Explicitly left out of the MVP (do not quietly pull in):** transactions / rollback around primary write + hooks + write-through; idempotent database initialization; single-statement `ON CONFLICT` upserts; YAML/JSON model input and the hosted AI front door.
 
 **Critical invariant — no transactions today.** Hooks, write-through, and actions are NOT atomic with the primary write. A failing hook fails the operation without rolling back prior side effects. Design accordingly; see `docs/hook-registry.md` → MVP caveat.

@@ -1,4 +1,5 @@
 import { Markdown } from './Markdown'
+import { DUI_CLASS } from './dui'
 
 // Type-level intro block for the list page (:page-description).
 // Controlled: open state lives in App (per-type map) so list
@@ -12,7 +13,8 @@ export function PageDescription({ text, open, onToggle }: {
   onToggle: () => void
 }) {
   return (
-    <div style={{ marginBottom: '0.75rem' }}>
+    <div className={DUI_CLASS.pageDescription}
+      style={{ marginBottom: '0.75rem' }}>
       <button
         type="button"
         aria-expanded={open}

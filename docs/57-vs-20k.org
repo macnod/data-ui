@@ -190,6 +190,6 @@ Production plus tests: 21–39k. Midpoint ~29k.
 
 The 57-line model is the simplest application that still shows the claim. File uploads, template rows (spawn), write-through, action buttons, lifecycle hooks, trees, ratings: each of those is a few model keys. In Java each is a new subsystem — storage, jobs, transactions, UI, tests. The ratio gets worse for Java as the app gets real. That explosion is not in the 20k. It is the answer to "but a todo app is tiny."
 
-* December 2026 will compress further
+* Further compression is still ahead
 
-Inference is planned to drop model lines that the compiler can fill in. The todos model will get shorter. The Java side of the comparison does not. The claim is today's 57 vs ~20k. By MVP the left side shrinks.
+Inference is planned to drop model lines that the compiler can fill in. It did not land by the MVP of December 31, 2026: type→widget inference is still among the known gaps in =docs/model-reference.md=, so the comparison stands as it was, 57 vs ~20k. The Java side of the comparison does not shrink either way.

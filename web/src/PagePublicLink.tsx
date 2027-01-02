@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { hasPublicUrl } from './publicLink'
 import LinkIcon from './LinkIcon'
+import { DUI_CLASS, DUI_CONTROL } from './dui'
 
 export function PagePublicLink({ url }: { url: unknown }) {
   const [copyState, setCopyState] =
@@ -59,6 +60,8 @@ export function PagePublicLink({ url }: { url: unknown }) {
     <button
       type="button"
       onClick={copy}
+      className={DUI_CLASS.publicLink}
+      data-dui-control={DUI_CONTROL.publicLink}
       title="Copies this page's public URL (readable without signing in)."
     >
       <LinkIcon />Public Link

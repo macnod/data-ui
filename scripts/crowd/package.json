@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Simulated users browsing a Data UI app through real Chrome",
   "scripts": {
-    "crowd": "node crowd.mjs"
+    "crowd": "node crowd.mjs",
+    "acceptance:html-css": "node html-css-acceptance.mjs"
   },
   "dependencies": {
     "playwright-core": "1.63.0"

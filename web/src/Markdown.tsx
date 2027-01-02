@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm'
 import { imageBlockOfElement, telLinkUrl } from './markdownImageBlock'
 import { MarkdownImageBlock, MarkdownVideoBlock } from './ImageWidgets'
 import { rehypeInlineIcons } from './markdownInlineIcon'
+import { DUI_CLASS } from './dui'
 
 // Shared markdown renderer: the :markdown widget now, :page-description
 // and :help later. No rehype-raw; the one urlTransform is
@@ -116,7 +117,8 @@ const markdownUrlTransform = (url: string) =>
 
 export function Markdown({ text }: { text: string }) {
   return (
-    <div className="markdown-body" style={{ lineHeight: 1.5 }}>
+    <div className={`markdown-body ${DUI_CLASS.markdown}`}
+      style={{ lineHeight: 1.5 }}>
       <MarkdownSourceContext.Provider value={text}>
         <ReactMarkdown remarkPlugins={[remarkGfm]}
           rehypePlugins={[rehypeInlineIcons]}

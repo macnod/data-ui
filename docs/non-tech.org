@@ -69,7 +69,7 @@ The model format is designed to be readable. It's not code in the traditional se
 
 If you can fill out a form, you can edit a model. And because models are small (often under a page), you can see the whole thing at once and understand what each part does.
 
-Post-MVP, Data UI will also accept models in YAML and JSON, formats that are even more approachable for non-technical users, and will offer an AI assistant that can generate or modify models from plain English descriptions. "I need an app to track book loans for my library, with borrower names, book titles, and due dates" will produce a model you can review, tweak, and deploy.
+Going forward, Data UI will also accept models in YAML and JSON, formats that are even more approachable for non-technical users, and will offer an AI assistant that can generate or modify models from plain English descriptions. "I need an app to track book loans for my library, with borrower names, book titles, and due dates" will produce a model you can review, tweak, and deploy.
 
 * What You Actually Get
 
@@ -139,7 +139,7 @@ Total time: maybe thirty minutes, and most of that will be you thinking about wh
 
 * What's Ready Right Now
 
-Data UI is in active development, with a target MVP date of December 31, 2026. Here's what's working today:
+Data UI reached MVP on December 31, 2026, and is in active development. Here's what's working today:
 
 - Live demos you can try: see [[https://github.com/macnod/data-ui/blob/master/README.md#live-demos][Live Demos]] in the README
 - Full create / read / update / delete on all data types

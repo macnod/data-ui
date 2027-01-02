@@ -70,7 +70,7 @@ itself is pinned here, not self-referential."
     (is (eq :select (u:tree-get name-def :ui :widget)))
     (is (equal *styling-slots*
           (u:tree-get name-def :ui :options)))
-    (is (equal '("banner" "footer" "heading") *styling-slots*)
+    (is (equal '("banner" "footer" "heading" "stylesheet") *styling-slots*)
       "the slot vocabulary is pinned, not self-referential")
     (is (member #'v-options (getf name-def :validations)
           :test #'eq))))
@@ -128,6 +128,10 @@ burden)."
     (is (search "`banner`" desc))
     (is (search "`footer`" desc))
     (is (search "`heading`" desc))
+    ;; the fourth slot has its own section (its css example is checked
+    ;; by the css-interface suite)
+    (is (search "## The `stylesheet` slot" desc))
+    (is (search "## Examples" desc))
     ;; the link rule names tel: too — the rule styling-href-ok keeps
     (is (search "`tel:`" desc))))
 

@@ -1338,8 +1338,9 @@ plist-to-json as {\"field\": ..., \"dir\": ...} / JSON null."
                        (mapcar
                          (lambda (r)
                            (let* ((blanked
-                                   (blank-password-fields type-key r))
-                                  (with-siblings
+                                    (clean-html-fields type-key
+                                      (blank-password-fields type-key r)))
+                                   (with-siblings
                                       (if (and sibling-keys
                                             (getf blanked :id)
                                             (not (null view-result)))
@@ -2596,14 +2597,18 @@ the key. No resolver, no second query."
         finally (return (apply #'append pairs))))))
 
 (defun rec (id user &key (form :update-form) type-key (public t) return-hydration
-             (blank-passwords t))
+                          (blank-passwords t) (clean-html t))
   ":private: Returns the TYPE-KEY record with the given ID, provided that it is
 accessible to USER. Given the IDs are UUIDs (globally unique), TYPE-KEY is
 optional. However, providing TYPE-KEY helps the function avoid an extra database
 lookup. PUBLIC tells this function to accept only non-internal TYPE-KEYs.
 BLANK-PASSWORDS controls whether password hashes are nilled out before returning
 (default T for frontend safety; pass NIL for internal callers that need the real
-hash, e.g. be-update).
+hash, e.g. be-update). CLEAN-HTML is its twin for :widget :html fields:
+on, every :html value is the sanitized copy (clean-html-fields, the
+read belt); NIL leaves stored bytes — be-update alone passes it, with
+BLANK-PASSWORDS NIL, because its record feeds a write and an outgoing
+copy must never rewrite the column it was read from.
 Record permalinks: the second value is the projected trunk rows (flat
 rows on fallback), or the complete hydration when RETURN-HYDRATION is
 requested by be-rec for sibling decoration. Denial returns nil."
@@ -2631,10 +2636,14 @@ requested by be-rec for sibling decoration. Denial returns nil."
                       (add-roles-to-view
                         type-key form user
                         (mapcar
-                          (if blank-passwords
-                            (lambda (r) (blank-password-fields type-key r))
-                            #'identity)
-                          (hydration-values type-key field-keys hydration user))))
+                          (lambda (r)
+                            (let ((row (if blank-passwords
+                                          (blank-password-fields type-key r)
+                                          r)))
+                              (if clean-html
+                                (clean-html-fields type-key row)
+                                row)))
+                            (hydration-values type-key field-keys hydration user))))
           :allowed-values (allowed-values type-key user))
           (if return-hydration hydration
             (hydration-rows hydration
@@ -3102,7 +3111,25 @@ users, returns the user's own roles plus \"public\" plus the type's
                        for v in (cdr write-to) by #'cddr
                        when (equal v :value)
                        do (return k)))
-          (value (getf data value-key))
+          ;; :value is this field's value: DATA is keyed by the source
+          ;; type's field keys (both callers pass it so), so the source
+          ;; key is read — for every model so far the same name as the
+          ;; target's. A write-through into an :html field binds the
+          ;; sanitized value (the type's own write gate) — never a
+          ;; draft; db-value itself is left alone (it also binds
+          ;; filters).
+          (value (let ((v (getf data field-key)))
+                   (if (and (stringp v)
+                            (html-field-p (u:tree-get m to-type-key :fields
+                                              value-key)))
+                     (handler-case
+                         (sanitize-html-field v :type-key to-type-key
+                           :field-key value-key)
+                       (validation-error (e)
+                         (pl:perror :in "execute-write-to"
+                           :status "HTML write-through rejected" :error e)
+                         :null))
+                     v)))
           (search-sql (u:tree-get m to-type-key :search-sql))
           (search-query (cons (car search-sql)
                           (loop for key in (cdr search-sql)
@@ -5104,9 +5131,15 @@ built-in is checked on its row's resource."
                       (report-ve "be-update"
                         "No record of type ~s matches FILTERS/DATA."
                         ~type-key)))))
+                    ;; The stored bytes, not the sanitized copy: this
+                    ;; record fills every absent field (full-data) and
+                    ;; rewrites every column (local-values-for-update),
+                    ;; so an outgoing-copy cleaning here would rewrite
+                    ;; an :html column it was read from. The appended
+                    ;; sanitizer cleans what changed.
           (record (when (or opaque-type-p (uuid-p uuid))
                     (getf (rec uuid user :type-key type-key
-                            :blank-passwords nil)
+                            :blank-passwords nil :clean-html nil)
                       :record)))
           (record (if (and (not opaque-type-p) (not record))
                     (report-ve "be-update"
@@ -6129,7 +6162,9 @@ machinery. Column names come from the compiled field defs
 from the type. The stored value was sanitized by the :pre-create /
 :pre-update hook; sanitize-styling-html runs again here as the
 belt for rows written around the hook (REPL, SQL, a restored
-snapshot)."
+snapshot). The `stylesheet` slot is read the same way through
+stylesheet-text: CSS that fails the grammar is omitted, never
+served."
   (handler-case
     (let* ((m *compiled-model*)
            (table (u:tree-get m :styling :table-name))
@@ -6142,8 +6177,13 @@ snapshot)."
                               value-col table name-col)
                             name)
                       :single)))
-           (clean (and (stringp value)
-                       (sanitize-styling-html value))))
+            ;; by name: the stylesheet slot revalidates as CSS
+            ;; (stylesheet-text — invalid stored CSS is omitted and
+            ;; logged without its content), every other slot as HTML
+            (clean (and (stringp value)
+                        (if (string= name *styling-stylesheet-slot*)
+                          (stylesheet-text value)
+                          (sanitize-styling-html value)))))
       (when (and clean (plusp (length (u:trim clean)))) clean))
     (error (e)
       (pl:perror :in "styling-slot" :name name :error e)

@@ -215,7 +215,7 @@ Data UI serves two audiences through a single compiler:
 
 - *Expert / self-hosting tier* (open source, MIT). Full power. Custom registry entries (hook factories in Lisp via =register-hook=). Override any lifecycle operation. The guardrail is your own judgment. This is a shotgun; it doesn't stop you from doing what you want.
 
-- *AI / no-code / hosted tier* (coming post-MVP). Pure data models (YAML/JSON). Hooks from a curated, parameterized registry. No raw-code escape hatch. The constraint /is/ the product; it makes the tier safe to operate and consumable by an AI.
+- *AI / no-code / hosted tier* (planned; not yet available). Pure data models (YAML/JSON). Hooks from a curated, parameterized registry. No raw-code escape hatch. The constraint /is/ the product; it makes the tier safe to operate and consumable by an AI.
 
 Both tiers reduce to the same contract before anything runs. The compiler never special-cases one against the other.
 
@@ -243,15 +243,15 @@ The engine is written in Common Lisp (SBCL). The frontend is React + TypeScript 
 
 * The Roadmap
 
-MVP target: **December 31, 2026.** A 30-second video that goes from nothing (no database, no code) to a deployed, working application.
+The MVP shipped **December 31, 2026**, as release [[https://github.com/macnod/data-ui/releases/tag/v0.1.0][v0.1.0]]. Its brief was a 30-second video that goes from nothing (no database, no code) to a deployed, working application; the demo videos are featured on the home page of [[https://data-ui.com][data-ui.com]].
 
-The riskiest milestones are already behind us: the compiler, RBAC integration, the generic API, and the deployment pipeline are all working in production. What remains is effort-bounded, not research-bounded.
+The riskiest milestones were behind it: the compiler, RBAC integration, the generic API, and the deployment pipeline were all working in production. What remained was effort-bounded, not research-bounded.
 
-The priority is **Model Bank**, a model-sharing application with relationships, ownership, image association, and ratings. It's the fitness function for the MVP: if Data UI can build Model Bank significantly faster than any alternative, the thesis is proven.
+The fitness function was **Model Bank**, a model-sharing application with relationships, ownership, image association, and ratings: if Data UI can build Model Bank significantly faster than any alternative, the thesis is proven.
 
-**Explicitly deferred past MVP** (so the claim stays honest): transactions and rollback around primary writes, hooks, and write-through; idempotent database initialization; and the hosted YAML/JSON + AI front door. The open engine is a shotgun: power without training wheels, until those land.
+**Explicitly left out of the MVP** (so the claim stays honest): transactions and rollback around primary writes, hooks, and write-through; idempotent database initialization; and the hosted YAML/JSON + AI front door. The open engine is a shotgun: power without training wheels, until those land.
 
-Post-MVP: hosted service with YAML/JSON input and AI prompts, the curated hook registry, a marketplace of shareable models, and managed hosting.
+Next: hosted service with YAML/JSON input and AI prompts, the curated hook registry, a marketplace of shareable models, and managed hosting.
 
 * Try It
 

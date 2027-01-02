@@ -58,6 +58,7 @@
 // trigger, or a checkbox row alike.
 
 import { useEffect, useRef, useState } from 'react'
+import { DUI_CONTROL } from './dui'
 
 // Maximum visible-field matches rendered at once (ChipPicker's
 // RENDER_CAP idea). The pinned section is never capped, so the
@@ -164,6 +165,7 @@ function ColumnsPicker({ fields, hidden, showDeleteEntry,
         title="Columns"
         aria-label="Columns"
         aria-expanded={open ? 'true' : 'false'}
+        data-dui-control={DUI_CONTROL.columns}
         onClick={() => onOpenChange(!open)}
         style={{ padding: '0.25rem 0.5rem' }}
       >▦</button>

@@ -336,4 +336,32 @@ ok('apiFileUrl: a token lands in a src and never in an href', () => {
   assert.equal(/href="[^"]*tok-en/.test(out), false)
 })
 
+// ---- video sources (an HTML field's fragment carries MP4s) ----
+ok('slotHtmlWithSources: a <video> src goes through the mapper too', () => {
+  const out = slotHtmlWithSources(
+    '<video controls="" playsinline="" preload="metadata" src="/p/files/images/clip.mp4"></video>',
+    apiFileUrl)
+  assert.equal(out,
+    '<video controls="" playsinline="" preload="metadata" src="/api/file?type=images&amp;path=%2Fclip.mp4&amp;token=tok-en"></video>')
+})
+ok('slotHtmlWithSources: img and video in one fragment, each mapped, the rest unchanged', () => {
+  const out = slotHtmlWithSources(
+    '<p><img alt="A" src="/p/files/images/a.png"></p>'
+    + '<video src="/p/files/images/clip.mp4"></video>'
+    + '<a href="/p/files/images/a.png">file</a>',
+    apiFileUrl)
+  assert.equal(out,
+    '<p><img alt="A" src="/api/file?type=images&amp;path=%2Fa.png&amp;token=tok-en"></p>'
+    + '<video src="/api/file?type=images&amp;path=%2Fclip.mp4&amp;token=tok-en"></video>'
+    + '<a href="/p/files/images/a.png">file</a>')
+})
+ok('slotHtmlWithSources: a video named in text or an attribute is never handed over', () => {
+  const src = '<p title="<video src=&quot;/p/files/images/x.mp4&quot;>">t</p>'
+  assert.equal(slotHtmlWithSources(src, apiFileUrl), src)
+})
+ok('slotHtmlWithSources: a source outside /p/files/ is left to the mapper and untouched on null', () => {
+  const src = '<video src="https://evil.example/x.mp4"></video>'
+  assert.equal(slotHtmlWithSources(src, () => null), src)
+})
+
 console.log(`\n${passed} tests passed`)

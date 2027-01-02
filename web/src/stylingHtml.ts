@@ -33,16 +33,19 @@ export function headingStyleFromInfo(
   return Object.keys(style).length > 0 ? style : null
 }
 
-// An <img> start tag, and the src attribute inside one. Safe on
-// a styling slot's HTML because the sanitizer's serializer
-// (sanitize-styling-html ends in plump:serialize) double-quotes
-// every attribute value and writes ", &, < and > inside one only
-// as &quot; &amp; &lt; &gt;, escapes text the same way and drops
-// comments: so a start tag ends at the tag's own > ([^>]*), a src
-// value at its own closing quote ([^"]*), and a src=&quot;… spelled
-// in an alt, a title or text has no raw quote to match.
-const IMG_TAG = /<img(?=[\s/>])[^>]*>/gi
-const IMG_SRC = /(\ssrc\s*=\s*)"([^"]*)"/gi
+// An <img> or <video> start tag, and the src attribute inside one
+// (the styling slots carry images; an HTML field's fragment carries
+// images and MP4 videos, both from /p/files/). Safe on a styling
+// slot's HTML, and on a sanitized HTML field, because both
+// serializers (sanitize-styling-html ends in plump:serialize; the
+// HTML field's is its own canonical one) double-quote every attribute
+// value and write ", &, < and > inside one only as &quot; &amp; &lt;
+// &gt;, escape text the same way and drop comments: so a start tag
+// ends at the tag's own > ([^>]*), a src value at its own closing
+// quote ([^"]*), and a src=&quot;… spelled in an alt, a title or text
+// has no raw quote to match.
+const MEDIA_TAG = /<(?:img|video)(?=[\s/>])[^>]*>/gi
+const MEDIA_SRC = /(\ssrc\s*=\s*)"([^"]*)"/gi
 
 // An attribute value as the browser decodes it: the four
 // entities the sanitizer writes, &amp; last.
@@ -58,10 +61,10 @@ function attributeText(value: string): string {
     .replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-// A slot's HTML with every <img> src handed to SOURCEFOR. An
-// answer that is a non-empty string replaces that attribute's
-// value, escaped; null, undefined or '' leaves the source as it
-// was. Every other byte comes back unchanged — other
+// A slot's or fragment's HTML with every <img> and <video> src
+// handed to SOURCEFOR. An answer that is a non-empty string replaces
+// that attribute's value, escaped; null, undefined or '' leaves the
+// source as it was. Every other byte comes back unchanged — other
 // attributes, anchors and their hrefs, tags, text. Without a
 // SOURCEFOR, the string itself.
 export function slotHtmlWithSources(
@@ -71,8 +74,8 @@ export function slotHtmlWithSources(
   if (typeof html !== 'string' || html === '' || !sourceFor) {
     return html
   }
-  return html.replace(IMG_TAG, tag =>
-    tag.replace(IMG_SRC, (whole: string, lead: string, raw: string) => {
+  return html.replace(MEDIA_TAG, tag =>
+    tag.replace(MEDIA_SRC, (whole: string, lead: string, raw: string) => {
       const url = sourceFor(attributeValue(raw))
       return typeof url === 'string' && url !== ''
         ? lead + '"' + attributeText(url) + '"'

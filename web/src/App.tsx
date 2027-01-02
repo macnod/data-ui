@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, Fragment }
+import { useEffect, useLayoutEffect, useRef, useState, Fragment }
   from 'react'
 import { apiFetch, setTokens, clearTokens,
          onAuthFailure, onTokenRefreshed, restoreSession }
@@ -66,6 +66,14 @@ import { composeReply, normalizeRoles, lastOffset,
          regionHopViewMode, regionHopsAllowed }
   from './region'
 import type { InsertOutcome } from './region'
+import { DUI_ATTR, DUI_CLASS, DUI_CONTROL, DUI_FORM, DUI_SORT }
+  from './dui'
+import { appContext, applyAppContext, clearAppContext } from './appContext'
+import type { AttrMap } from './appContext'
+import { applySiteStylesheet, readNostyle, removeSiteStylesheet }
+  from './siteStylesheet'
+import { htmlFieldBlock, htmlFieldText } from './htmlField'
+import { HtmlFragment } from './HtmlFragment'
 
 // Apply CSS-relevant settings values to the document.
 // Currently only dark-mode (boolean → toggle .dark class on body).
@@ -74,8 +82,10 @@ function applyCssVariables(vars: Record<string, unknown>) {
   const body = document.body
   if (vars['dark-mode']) {
     body.classList.add('dark')
+    body.setAttribute(DUI_ATTR.theme, 'dark')
   } else {
     body.classList.remove('dark')
+    body.setAttribute(DUI_ATTR.theme, 'light')
   }
 }
 
@@ -456,6 +466,36 @@ function renderRegionField(
     )
   }
   return renderFormField(field, value, onChange)
+}
+
+function ReloadButton({ label, onReload }: {
+  label: string
+  onReload: () => Promise<unknown>
+}) {
+  const [busy, setBusy] = useState(false)
+  const reload = async () => {
+    setBusy(true)
+    // Start both together so fast responses can paint immediately.
+    const minimum = new Promise<void>(resolve => setTimeout(resolve, 1000))
+    try {
+      await onReload()
+    } finally {
+      await minimum
+      setBusy(false)
+    }
+  }
+
+  return (
+    <button type="button" className="reload-button"
+      title={label} aria-label={label} aria-busy={busy}
+      disabled={busy} onClick={reload}>
+      <svg aria-hidden="true" width="1lh" height="1lh" viewBox="0 0 24 24"
+        fill="none" stroke="currentColor" strokeWidth="2.25"
+        strokeLinecap="round" strokeLinejoin="round">
+        <path d="M21 4v6h-6M21 10a9 9 0 1 0-2 8" />
+      </svg>
+    </button>
+  )
 }
 
 // The region: a slim, region-local reading surface under the
@@ -973,15 +1013,35 @@ function Region({ spec, parentId, onShowAll, hopsAllowed }: {
     return <div style={{ marginTop: '1rem',
                          marginLeft: '1.5rem' }} />
   }
-  if (failed) {
-    return (
-      <div style={{ marginTop: '1rem', marginLeft: '1.5rem' }}>
+  // Keep the same button mounted through a failed reload and retry.
+  const header = (
+    <div style={{
+      marginBottom: '0.25rem',
+      display: 'flex',
+      alignItems: 'center',
+      gap: '0.5rem'
+    }}>
+      {failed ? (
         <p style={{ color: 'var(--error)', margin: '0.5rem 0' }}>
           Failed to load {spec.type}.
         </p>
-        <button type="button" onClick={handleReload}>
-          Reload
+      ) : (
+        <h4 style={{ margin: 0 }}>
+          {spec.type} ({total})
+        </h4>
+      )}
+      <ReloadButton label={`Reload ${spec.type}`} onReload={handleReload} />
+      {!failed && create && addForm && (
+        <button type="button" onClick={() => openPanel()}>
+          Add
         </button>
+      )}
+    </div>
+  )
+  if (failed) {
+    return (
+      <div style={{ marginTop: '1rem', marginLeft: '1.5rem' }}>
+        {header}
       </div>
     )
   }
@@ -1045,25 +1105,7 @@ function Region({ spec, parentId, onShowAll, hopsAllowed }: {
 
   return (
     <div style={{ marginTop: '1rem', marginLeft: '1.5rem' }}>
-      <div style={{
-        marginBottom: '0.25rem',
-        display: 'flex',
-        alignItems: 'center',
-        gap: '0.5rem'
-      }}>
-        <h4 style={{ margin: 0 }}>
-          {spec.type} ({total})
-        </h4>
-        <button type="button" onClick={handleReload}>
-          Reload
-        </button>
-        {create && addForm && (
-          <button type="button"
-            onClick={() => openPanel()}>
-            Add
-          </button>
-        )}
-      </div>
+      {header}
       <table className="region-table">
         <thead>
           <tr>
@@ -1154,7 +1196,7 @@ function Region({ spec, parentId, onShowAll, hopsAllowed }: {
                     style={{ padding: '0.5rem 0.25rem' }}
                   >
                     {viewFieldKeys.map(f => (
-                      <FieldRow key={f} field={viewForm[f]} form="view-form">
+                      <FieldRow key={f} fieldKey={f} field={viewForm[f]} form="view-form">
                         {renderReadOnlyField(
                           viewForm[f], rec[f],
                           { fieldKey: f, record: rec,
@@ -1375,7 +1417,7 @@ function RegionPanel({
         .map(f => {
           const fieldMeta = addForm[f]
           return (
-            <FieldRow key={f} field={fieldMeta} form="add-form">
+            <FieldRow key={f} fieldKey={f} field={fieldMeta} form="add-form">
               {renderRegionField(f, fieldMeta, {
                 form: addForm,
                 allowed: allowedValues?.[f] || [],
@@ -1830,8 +1872,11 @@ function cellText(val: any, field: Field): string {
     ? formatTimestamp(v, getTimestampFormat())
     : formatNumber(v, field)
   const text = Array.isArray(val) ? val.map(one).join(', ') : one(val)
-  return field['widget'] === 'markdown'
-    ? stripMarkdown(String(text)) : text
+  if (field['widget'] === 'markdown') return stripMarkdown(String(text))
+  // an HTML cell is its text — tags dropped, entities decoded once
+  // — never a live fragment and never a media request
+  if (field['widget'] === 'html') return htmlFieldText(String(text))
+  return text
 }
 
 function renderCellValue(
@@ -2012,10 +2057,10 @@ function PathCellContent({ url, children }: {
 // of silently rendering a text input. '' stays a text input
 // (the compiler's own default rule for a missing :widget).
 const WIDGET_VOCABULARY = new Set([
-  'textbox', 'textarea', 'code', 'markdown', 'link', 'stars', 'checkbox',
-  'checkbox-list', 'select', 'search-select', 'file', 'file-path',
-  'password-new', 'password-read', 'button', 'hidden', 'image',
-  'image-list', 'heading', 'date-time'
+  'textbox', 'textarea', 'code', 'markdown', 'html', 'link', 'stars',
+  'checkbox', 'checkbox-list', 'select', 'search-select', 'file',
+  'file-path', 'password-new', 'password-read', 'button', 'hidden',
+  'image', 'image-list', 'heading', 'date-time'
 ])
 
 // Two-column property-sheet row for every field in the Add / Edit /
@@ -2032,8 +2077,9 @@ const WIDGET_VOCABULARY = new Set([
 // catches a call site that forgets it. Row spacing lives in
 // .field-row.
 function FieldRow({
-  field, form, children
-}: { field: Field; form: FieldForm; children: React.ReactNode }) {
+  fieldKey, field, form, children
+}: { fieldKey: string; field: Field; form: FieldForm;
+     children: React.ReactNode }) {
   // :help renders its "?" toggle beside the label, so only where the
   // label is shown: help plus a hide-everywhere value is a compile
   // error (the icon anchors to the label), and a scoped value
@@ -2043,8 +2089,10 @@ function FieldRow({
   const help = typeof field.help === 'string' && field.help.length > 0
     ? field.help : null
   return (
-    <div className="field-row">
-      <div className="field-label">
+    <div className={`field-row ${DUI_CLASS.field}`}
+      data-dui-field={fieldKey} data-dui-widget={field['widget'] || ''}
+      data-dui-form={form}>
+      <div className={`field-label ${DUI_CLASS.fieldLabel}`}>
         {labelHidden(field, form)
           ? null
           : <>
@@ -2053,7 +2101,7 @@ function FieldRow({
                 ? <FieldHelp text={help} label={field.label} /> : null}
             </>}
       </div>
-      <div className="field-value">{children}</div>
+      <div className={`field-value ${DUI_CLASS.fieldValue}`}>{children}</div>
     </div>
   )
 }
@@ -2145,6 +2193,30 @@ function renderFormField(
     )
   }
 
+  // :html edits as source: a 16-row monospace textarea, the :code
+  // editor's shape and taller — a page body is long. The value is
+  // the source the server stores (sanitized on save; the reopened
+  // form shows the sanitized result), and View mode is the reading
+  // surface (renderReadOnlyField's html branch, through
+  // HtmlFragment). The aria-label keeps the label pairing when the
+  // label is hidden on this form.
+  if (widget === 'html') {
+    return (
+      <textarea
+        value={value || ''}
+        onChange={e => onChange(e.target.value)}
+        rows={16}
+        aria-label={field.label}
+        style={{
+          width: '100%',
+          resize: 'vertical',
+          fontFamily: 'monospace',
+          fontSize: '0.95em'
+        }}
+      />
+    )
+  }
+
   // :heading edits as a textbox on Add, Edit and the child
   // region's panel — the widget is presentation (the record's
   // headline on the view surfaces), the value a single text
@@ -2206,6 +2278,11 @@ interface ReadOnlyCtx {
   // default. Set by the two call sites that render the headline:
   // the page body and the record form's View mode.
   headingStyle?: React.CSSProperties | null
+  // Whether this site serves /p/files/ (false) or the signed-in
+  // reader's private file route (true): the html branch's one
+  // media decision (the styling slots' own). Set by the View-form
+  // and page-body call sites.
+  privateSite?: boolean
 }
 
 // Read-only chip list (Tag chips in view-form): array values —
@@ -2357,6 +2434,38 @@ function renderReadOnlyField(
     )
   }
 
+  // html read-only. On the view-form / page-body surfaces (ctx.
+  // isViewForm true — the markdown TOC branch's rule) the value —
+  // the server's sanitized copy, sent on every read — mounts
+  // through the one HtmlFragment sink, its own heading included
+  // and none added. Every other surface (a region row or panel,
+  // an Edit / Add read-only field) reads it as text only:
+  // htmlFieldBlock, never a live fragment. Empty renders the em
+  // dash, the markdown branch's rule.
+  if (widget === 'html') {
+    const source = typeof value === 'string' && value.trim() !== ''
+      ? value : null
+    if (!source) {
+      return <div style={{ color: 'var(--muted-2)' }}>—</div>
+    }
+    if (ctx?.isViewForm === true) {
+      return <HtmlFragment html={source} privateSite={ctx.privateSite === true} />
+    }
+    const block = htmlFieldBlock(source)
+    return block === ''
+      ? <div style={{ color: 'var(--muted-2)' }}>—</div>
+      : (
+        <div style={{
+          padding: '0.3rem 0',
+          color: 'var(--label)',
+          minHeight: '1.2em',
+          whiteSpace: 'pre-wrap'
+        }}>
+          {block}
+        </div>
+      )
+  }
+
   // heading read-only: the value is the record's headline — an <h2>
   // at page-title size under the shell's h1.banner document outline,
   // rendered outside any property-sheet row (both call sites invoke
@@ -2377,13 +2486,18 @@ function renderReadOnlyField(
     if (!text) {
       return <div style={{ color: 'var(--muted-2)' }}>—</div>
     }
+    // Bare, so it carries the row's contract marks itself
+    // (data-dui-field / data-dui-widget / data-dui-form).
     return (
-      <h2 style={{
-        margin: '0 0 0.6rem 0',
-        fontSize: '1.9rem',
-        lineHeight: 1.15,
-        ...(ctx?.headingStyle ?? {})
-      }}>{text}</h2>
+      <h2 className={DUI_CLASS.heading}
+        data-dui-field={ctx.fieldKey} data-dui-widget="heading"
+        data-dui-form="view-form"
+        style={{
+          margin: '0 0 0.6rem 0',
+          fontSize: '1.9rem',
+          lineHeight: 1.15,
+          ...(ctx?.headingStyle ?? {})
+        }}>{text}</h2>
     )
   }
 
@@ -2595,19 +2709,143 @@ function AppTitle({ title, banner, privateSite, onHome }: {
     // The banner may carry its own anchors; nesting them inside
     // a header link is invalid HTML. Home is the way home.
     // Sanitized server-side on write (and again on read); this
-    // and AppFooter's are the app's only two
-    // dangerouslySetInnerHTML sinks — do not route any other
-    // string through them. slotHtml changes img src values only.
-    return <h1 className="banner"
+    // and AppFooter's are, with HtmlFragment's, the app's only
+    // three dangerouslySetInnerHTML sinks — do not route any other
+    // string through them. slotHtml changes img and video src
+    // values only; HtmlFragment takes the server-sanitized :html
+    // copy and nothing else.
+    return <h1 className={`banner ${DUI_CLASS.banner}`}
       dangerouslySetInnerHTML={{ __html: slotHtml(banner, privateSite) }} />
   }
   return (
-    <h1>
+    <h1 className={DUI_CLASS.banner}>
       <a href="#" onClick={e => { e.preventDefault(); onHome() }}
         style={{ textDecoration: 'none', color: 'inherit' }}>
         {title}
       </a>
     </h1>
+  )
+}
+
+// Safe mode's notice: the site stylesheet is off in this page
+// load. The first element of the shell, above the header. Its
+// presentation is inline so the built-in look survives a stylesheet
+// that restyles .dui-notice; the grammar's !important can still
+// override it, which is the trusted-author line the plan draws —
+// `/?nostyle=0` typed by hand is the recovery that needs no
+// element at all (docs/styling.md → Recovery).
+function StylesheetOffNotice() {
+  return (
+    <div className={DUI_CLASS.notice} role="status"
+      style={{
+        padding: '0.5rem 1rem', fontSize: '0.9rem',
+        background: '#fff8dc', color: '#1a1a1a',
+        borderBottom: '1px solid #d9c48a',
+      }}>
+      Safe mode: the site stylesheet is off in this tab.{' '}
+      <a href="?nostyle=0">Turn the stylesheet back on</a>
+    </div>
+  )
+}
+
+// The signed-in shell's header — the app title and the view
+// switcher (Home / Admin / the user's Settings / Logout), one
+// component for both render paths so the two cannot drift. The
+// dui- classes and data-dui-control marks are the designer's
+// selector contract (docs/styling.md); the private app-header and
+// view-switcher classes keep their own layout rules. The buttons'
+// presentation lives in index.css (.dui-view-button).
+function AppHeader({ title, banner, privateSite, viewMode, loggedInUser,
+  systemTypes, settingsTypes, onHome, onSwitch, onLogout }: {
+  title: string
+  banner: string | null
+  privateSite: boolean
+  viewMode: ViewMode
+  loggedInUser: string
+  systemTypes: unknown[]
+  settingsTypes: unknown[]
+  onHome: () => void
+  onSwitch: (mode: ViewMode) => void
+  onLogout: () => void
+}) {
+  const switchButton = (mode: 'app' | 'admin' | 'settings', label: string,
+    control: string) => (
+    <button
+      type="button"
+      className={DUI_CLASS.viewButton}
+      data-dui-control={control}
+      onClick={() => { if (mode === 'app') onHome(); else onSwitch(mode) }}
+      aria-current={viewMode === mode ? 'true' : undefined}
+    >
+      {label}
+    </button>
+  )
+  return (
+    <div className={`app-header ${DUI_CLASS.header}`}>
+      <AppTitle title={title} banner={banner} privateSite={privateSite}
+        onHome={onHome} />
+      <div className={`view-switcher ${DUI_CLASS.viewSwitcher}`}>
+        {/* View switcher: Home/Admin/user (Settings) select
+            viewMode (Home via returnToLanding); the username
+            button doubles as Settings. Not the type tab row. */}
+        {switchButton('app', '🏠 Home', DUI_CONTROL.home)}
+        {systemTypes.length > 0
+          && switchButton('admin', '🔧 Admin', DUI_CONTROL.admin)}
+        {settingsTypes.length > 0
+          ? switchButton('settings', `👤 ${loggedInUser}`,
+              DUI_CONTROL.settings)
+          : <span style={{ fontSize: '1.1rem' }}>{loggedInUser}</span>}
+        <button
+          type="button"
+          className={DUI_CLASS.viewButton}
+          data-dui-control={DUI_CONTROL.logout}
+          onClick={onLogout}
+        >
+          ⏏ Logout
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// The type tab row — its own horizontal scroller, so the row never
+// extends the document sideways (an unclipped row widens the
+// document and the content pane stays at x=0, the blank-screen
+// cause). The buttons do not shrink, so the bar overflows instead
+// of squashing, and their focus ring is drawn inside the button
+// because a scroll container would clip an outset one. The click
+// scroll keeps the active tab visible and centered in the bar.
+// Presentation lives in index.css (.dui-tabs / .dui-tab);
+// data-dui-tab names the type and aria-current marks the active
+// option — the one place the contract and the accessibility tree
+// agree.
+function AppTabs({ types, type, onChange }: {
+  types: { name: string }[]
+  type: string
+  onChange: (name: string) => void
+}) {
+  if (types.length === 0) return null
+  return (
+    <div className={DUI_CLASS.tabs}>
+      {types.map(t => (
+        <button
+          key={t.name}
+          type="button"
+          className={DUI_CLASS.tab}
+          data-dui-tab={t.name}
+          data-dui-control={DUI_CONTROL.tab}
+          aria-current={t.name === type ? 'true' : undefined}
+          onClick={e => {
+            const node = e.currentTarget
+            onChange(t.name)
+            node.scrollIntoView({ behavior: 'smooth', inline: 'center',
+                                  block: 'nearest' })
+          }}
+        >
+          {t.name}
+        </button>
+      ))}
+    </div>
   )
 }
 
@@ -2619,7 +2857,7 @@ function AppFooter({ footer, privateSite }: {
   privateSite: boolean
 }) {
   if (!footer) return null
-  return <footer className="app-footer"
+  return <footer className={`app-footer ${DUI_CLASS.footer}`}
     dangerouslySetInnerHTML={{ __html: slotHtml(footer, privateSite) }} />
 }
 
@@ -2775,6 +3013,20 @@ function App() {
   // the widget's built-in default style.
   const [headingStyle, setHeadingStyle] =
     useState<React.CSSProperties | null>(null)
+  // The runtime stylesheet (the :styling "stylesheet" slot) from
+  // /api/info — CSS the server validated — or null: absent, blank
+  // or omitted by the server (an invalid stored value is never
+  // sent). Installed by useSiteStylesheet below.
+  const [stylesheet, setStylesheet] = useState<string | null>(null)
+  // The signed-in user's landing type, as the login and Home rules
+  // resolved it (landingType, typeTabs.ts) — data-dui-landing's
+  // reference — or null until one has resolved.
+  const [landingTarget, setLandingTarget] = useState<string | null>(null)
+  // The session generation the slots re-read (refreshSlots) is
+  // fenced by: bumped when the session ends, so a read a logout or
+  // an auth failure overtakes lands nowhere. A Styling save does
+  // not bump it — the read must land.
+  const slotsGen = useRef(0)
   const [pendingActions, setPendingActions] = useState<Set<string>>(new Set())
   const [elapsed, setElapsed] = useState<number | null>(null)
   const runningStartRef = useRef<number | null>(null)
@@ -2988,12 +3240,17 @@ function App() {
       setLoggedIn(false)
       setLoggedInUser('')
       resetSessionState()
+      slotsGen.current++
       setBanner(null)
       setFooter(null)
       setHeadingStyle(null)
+      // the session's stylesheet goes with it (useSiteStylesheet
+      // takes the element out on the next commit)
+      setStylesheet(null)
+      setLandingTarget(null)
       // The signed-out user's settings go, and a settings read still in
       // flight lands nowhere.
-      document.body.classList.remove('dark')
+      applyCssVariables({})
       settingsReader.invalidate()
       setTimestampFormat(null)
     })
@@ -4061,6 +4318,29 @@ function App() {
     openEditForm(rec, true, { url: true })
   }
 
+  // Re-read the Styling slots after a Styling row is saved or
+  // deleted — the stylesheet included, so a saved CSS change shows
+  // at once: one /api/info, applied only if no newer session change
+  // happened while it was in flight (the session generation,
+  // slotsGen), keeping the last good slots on a transport failure.
+  // A navigation does not fence it: the read must land wherever the
+  // user has gone.
+  const refreshSlots = () => {
+    const gen = slotsGen.current
+    apiFetch('/api/info')
+      .then(r => r.ok ? r.json() : Promise.reject(new Error('info')))
+      .then(info => {
+        if (slotsGen.current !== gen) return
+        const result = info?.result
+        setBanner(slotFromInfo(result, 'banner'))
+        setFooter(slotFromInfo(result, 'footer'))
+        setHeadingStyle(
+          headingStyleFromInfo(slotFromInfo(result, 'heading')))
+        setStylesheet(slotFromInfo(result, 'stylesheet'))
+      })
+      .catch(() => { /* keep the last good slots */ })
+  }
+
   // Return to the landing page (used by settings Submit/Cancel).
   const returnToLanding = () => {
     // Record-only synchronous close (step 10): no list-sequence
@@ -4102,13 +4382,14 @@ function App() {
     // pass while a newer navigation's do not.
     const gen = navGen.current
     const selectLanding = (landing?: unknown) => {
-      const target = landingType(types, landing, 'home')
-      if (!target) return
-      setViewMode(target.category === 'system' ? 'admin'
-        : target.category === 'settings' ? 'settings' : 'app')
-      resetListQuery()
-      setType(target.name)
-    }
+        const target = landingType(types, landing, 'home')
+        if (!target) return
+        setLandingTarget(target.name)
+        setViewMode(target.category === 'system' ? 'admin'
+          : target.category === 'settings' ? 'settings' : 'app')
+        resetListQuery()
+        setType(target.name)
+      }
     apiFetch('/api/info')
       .then(r => r.json())
       .then(info => {
@@ -4123,6 +4404,7 @@ function App() {
         setFooter(slotFromInfo(info.result, 'footer'))
         setHeadingStyle(
           headingStyleFromInfo(slotFromInfo(info.result, 'heading')))
+        setStylesheet(slotFromInfo(info.result, 'stylesheet'))
         selectLanding(info.result?.['landing-page'])
       })
       .catch(() => {
@@ -4187,16 +4469,19 @@ function App() {
     setLoggedIn(false)
     setLoggedInUser('')
     resetSessionState()
+    slotsGen.current++
     // Chrome is user-visible and a different app could be behind
     // the next login (title is not cleared today; belt, not
     // load-bearing).
     setBanner(null)
     setFooter(null)
     setHeadingStyle(null)
+    setStylesheet(null)
+    setLandingTarget(null)
     // The signed-out user's settings go, and a settings read still in
     // flight lands nowhere.
-    document.body.classList.remove('dark')
-    settingsReader.invalidate()
+    applyCssVariables({})
+      settingsReader.invalidate()
     setTimestampFormat(null)
   }
 
@@ -4441,6 +4726,12 @@ function App() {
     // the ref — fetchListRef.current, never the captured fetchList
     // closure (the old query under a new sequence).
     const settle = async (updated: boolean) => {
+      // A Styling row just saved: the slots the app shows are that
+      // type's rows, so re-read them now — a stylesheet takes
+      // effect without a reload, and a cleared or renamed row
+      // goes. Guarded by the session generation like the landing
+      // read; a failure keeps the last good slots.
+      if (type === 'styling') refreshSlots()
       const outcome = submitOutcome({
         settings: viewMode === 'settings',
         updated,
@@ -4786,6 +5077,8 @@ function App() {
     // alert). Self-clearing; the refetch below is the durable
     // truth.
     setDeleteSummary({ ok, failed: failures.length, total: ids.length })
+    // a deleted Styling row is a cleared slot: re-read the slots
+    if (type === 'styling' && ok > 0) refreshSlots()
     deleteSummaryTimer.current = setTimeout(() => {
       deleteSummaryTimer.current = null
       setDeleteSummary(null)
@@ -4906,6 +5199,7 @@ function App() {
       setFooter(slotFromInfo(info.result, 'footer'))
       setHeadingStyle(
         headingStyleFromInfo(slotFromInfo(info.result, 'heading')))
+      setStylesheet(slotFromInfo(info.result, 'stylesheet'))
       const lp = info.result?.['landing-page']
       // App state in the URL, Step 3: seed state ← URL. Parse
       // the LIVE hash on every login transition (not once per
@@ -5021,6 +5315,7 @@ function App() {
         // dropped as invalid: choose among visible tabs only.
         const resolved = landingType(typeInfos, lp, 'login')
         if (resolved) {
+          setLandingTarget(resolved.name)
           setType(resolved.name)
           // Align viewMode with the resolved type's category so a
           // fresh login never inherits the previous session's mode
@@ -6026,9 +6321,82 @@ function App() {
       })
   }, [loggedIn, loggedInUser, savedViewsRev])
 
+  // Safe mode — the site stylesheet is installed in the slot but
+  // not applied in this page load — is read once, on the first
+  // render, before anything can be installed: `?nostyle=1` or
+  // `?nostyle=0` in the location's query (the part before the #),
+  // else the tab's remembered switch (siteStylesheet.ts). It is a
+  // page-load fact, not state nothing can change: the way back is
+  // the notice's link, `/?nostyle=0`, a navigation.
+  const [safeMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false
+    let storage: Storage | null = null
+    try { storage = window.sessionStorage } catch { storage = null }
+    return readNostyle(window.location.search, storage)
+  })
+
+  // The runtime stylesheet: one <style id="dui-site-stylesheet">,
+  // last in <head>, holding the slot's CSS as textContent — never
+  // markup — whenever that CSS changes; taken out in safe mode,
+  // when the slot is cleared or omitted (null), on logout and on
+  // unmount. The installer keeps the element and replaces its text,
+  // so a save is one style recalculation.
+  useLayoutEffect(() => {
+    if (safeMode) {
+      removeSiteStylesheet(document)
+    } else {
+      applySiteStylesheet(stylesheet, document)
+    }
+  }, [stylesheet, safeMode])
+  useLayoutEffect(() => () => { removeSiteStylesheet(document) }, [])
+
+  // The view context on <body> — data-dui-view, -type, -section,
+  // -guest, -landing and -safe-mode, the designer's navigation
+  // hooks (docs/styling.md → Context attributes), classified by
+  // appContext.ts and applied on every commit, before paint, and
+  // cleaned on unmount. The map describes the state the screen
+  // shows now: the resolved current type (never the pre-login
+  // placeholder, and never the previous screen's data during a
+  // history transition), the requested record state before its
+  // data lands, a page or a list by the type's own flag, the
+  // switcher's section, guest by the signed-in name, and the
+  // landing page by the target the login and Home rules resolved.
+  // data-dui-theme is not managed here: applyCssVariables owns it,
+  // with the .dark class it mirrors, so the classifier is given no
+  // theme. No behavior reads any of these attributes.
+  const contextRef = useRef<AttrMap>({})
+  const contextType = types.some(t => t.name === type) ? type : null
+  const contextView = showAddForm ? 'add'
+    : isEditMode ? (isViewMode ? 'record' : 'edit')
+    : recordId != null ? (recordMode === 'edit' ? 'edit' : 'record')
+    : contextType === null ? null
+    : types.find(t => t.name === type)?.pageType === true
+      ? 'page' : 'list'
+  useLayoutEffect(() => {
+    const next = appContext({
+      loggedIn,
+      type: contextType,
+      section: viewMode === 'admin' ? 'admin'
+        : viewMode === 'settings' ? 'settings' : 'home',
+      view: contextView,
+      guest: loggedInUser === 'guest',
+      landing: landingTarget === null ? null
+        : landingTarget === contextType,
+      theme: null,
+      safeMode,
+    })
+    applyAppContext(document.body, next, contextRef.current)
+    contextRef.current = next
+  })
+  useLayoutEffect(() => () => {
+    clearAppContext(document.body, contextRef.current)
+  }, [])
+
   if (!loggedIn) {
     return (
-      <div style={{ maxWidth: 320, margin: '100px auto', padding: 20 }}>
+      <div className={`${DUI_CLASS.shell} ${DUI_CLASS.login}`}
+        style={{ maxWidth: 320, margin: '100px auto', padding: 20 }}>
+        {safeMode && <StylesheetOffNotice />}
         <h1>{title}</h1>
         <h2>Login</h2>
         <form onSubmit={e => { e.preventDefault(); handleLogin() }}>
@@ -6076,112 +6444,15 @@ function App() {
     // bound — they belong to the list-carrying render below).
     const shellTypeInfo = types.find(t => t.name === type)
     return (
-      <div>
-        <div className="app-header">
-          <AppTitle title={title} banner={banner} privateSite={privateSite}
-          onHome={returnToLanding} />
-          <div className="view-switcher">
-            {/* View switcher: Home/Admin/user (Settings) select
-                viewMode (Home via returnToLanding); the username
-                button doubles as Settings. Not the type tab row. */}
-            <button
-              onClick={() => returnToLanding()}
-              aria-current={viewMode === 'app' ? 'true' : undefined}
-              style={{
-                fontSize: '1.1rem',
-                fontWeight: viewMode === 'app' ? 'bold' : 'normal',
-                border: 'none',
-                background: 'transparent',
-                borderBottom: viewMode === 'app'
-                  ? '3px solid var(--tab-border)'
-                  : '3px solid transparent'
-              }}
-            >
-              🏠 Home
-            </button>
-            {systemTypes.length > 0 && (
-              <button
-                onClick={() => switchViewMode('admin')}
-                aria-current={viewMode === 'admin' ? 'true' : undefined}
-                style={{
-                  fontSize: '1.1rem',
-                  fontWeight: viewMode === 'admin' ? 'bold' : 'normal',
-                  border: 'none',
-                  background: 'transparent',
-                  borderBottom: viewMode === 'admin'
-                    ? '3px solid var(--tab-border)'
-                    : '3px solid transparent'
-                }}
-              >
-                🔧 Admin
-              </button>
-            )}
-            {settingsTypes.length > 0 ? (
-              <button
-                onClick={() => switchViewMode('settings')}
-                aria-current={viewMode === 'settings' ? 'true' : undefined}
-                style={{
-                  fontSize: '1.1rem',
-                  fontWeight: viewMode === 'settings' ? 'bold' : 'normal',
-                  border: 'none',
-                  background: 'transparent',
-                  borderBottom: viewMode === 'settings'
-                    ? '3px solid var(--tab-border)'
-                    : '3px solid transparent'
-                }}
-              >
-                👤 {loggedInUser}
-              </button>
-            ) : (
-              <span style={{ fontSize: '1.1rem' }}>{loggedInUser}</span>
-            )}
-            <button
-              onClick={handleLogout}
-              style={{
-                fontSize: '1.1rem',
-                border: 'none',
-                background: 'transparent'
-              }}
-            >
-              ⏏ Logout
-            </button>
-          </div>
-        </div>
-        {/* The tab row is its own horizontal scroller, so the
-            row never extends the document sideways — an
-            unclipped row widens the document and the content
-            pane stays at x=0, the blank-screen cause. The
-            buttons do not shrink, so the bar overflows instead
-            of squashing, and their focus ring is drawn inside
-            the button because a scroll container would clip an
-            outset one. The click scroll keeps the active tab
-            visible and centered in the bar. */}
-        {activeTypes.length > 0 &&
-        <div style={{ marginBottom: '1rem', display: 'flex', gap: '0.25rem', borderBottom: '2px solid var(--border)', overflowX: 'auto' }}>
-          {activeTypes.map(t => (
-            <button
-              key={t.name}
-              onClick={e => {
-                const node = e.currentTarget
-                changeType(t.name)
-                node.scrollIntoView({ behavior: 'smooth', inline: 'center',
-                                      block: 'nearest' })
-              }}
-              style={{
-                padding: '0.5rem 1rem',
-                border: 'none',
-                background: t.name === type ? 'var(--tab-active-bg)' : 'var(--tab-inactive-bg)',
-                borderBottom: t.name === type ? '2px solid var(--tab-border)' : 'none',
-                fontWeight: t.name === type ? 'bold' : 'normal',
-                cursor: 'pointer',
-                flexShrink: 0,
-                outlineOffset: '-3px'
-              }}
-            >
-              {t.name}
-            </button>
-          ))}
-        </div>}
+      <div className={DUI_CLASS.shell}>
+        {safeMode && <StylesheetOffNotice />}
+        <AppHeader title={title} banner={banner} privateSite={privateSite}
+          viewMode={viewMode} loggedInUser={loggedInUser}
+          systemTypes={systemTypes} settingsTypes={settingsTypes}
+          onHome={returnToLanding} onSwitch={switchViewMode}
+          onLogout={handleLogout} />
+        <AppTabs types={activeTypes} type={type} onChange={changeType} />
+        <main className={DUI_CLASS.content}>
         {/* List-mode shell (empty list / fetch error): the
             description block renders here too — the empty list is
             exactly the page the description exists to orient. The
@@ -6235,18 +6506,25 @@ function App() {
           const err = listError as ListErrorOwner | null
           const errCurrent = err != null && err.type === type
             && err.sequence === listSeq.current
+          // Every branch of the page surface carries .dui-page-body
+          // (the selector contract's page hook, docs/styling.md) —
+          // the empty page and the loading line included, so a
+          // page rule holds before and after the record lands.
+          const bodyClass = `page-body ${DUI_CLASS.pageBody}`
           if (errCurrent) {
-            return <p style={{ color: 'var(--error)' }}>{err.message}</p>
+            return <p className={bodyClass}
+              style={{ color: 'var(--error)' }}>{err.message}</p>
           }
           if (!sameType) {
-            return <p style={{ color: 'var(--muted-2)' }}>Loading…</p>
+            return <p className={bodyClass}
+              style={{ color: 'var(--muted-2)' }}>Loading…</p>
           }
           const rec = (meta.records || [])[0]
           if (!rec) {
             // Same sentence for every caller: the reader may not
             // hold read on the content type, and naming it would
             // leak the model.
-            return <p style={{ color: 'var(--muted-2)' }}>
+            return <p className={bodyClass} style={{ color: 'var(--muted-2)' }}>
               This page has not been written yet.
             </p>
           }
@@ -6275,7 +6553,7 @@ function App() {
           const anyTocField = formFieldKeys(viewForm).some(f =>
             viewForm[f]['widget'] === 'markdown')
           const pageBodyClass = [
-            'page-body',
+            'page-body', DUI_CLASS.pageBody,
             anyTocField ? 'page-body-toc' : '',
             anyTocField && anyLabelShown
               ? 'page-body-toc-gutter' : ''
@@ -6305,16 +6583,18 @@ function App() {
                         {renderReadOnlyField(fieldMeta, rec[f], {
                           fieldKey: f, record: rec,
                           viewTypeList: [], isViewForm: true, open: null,
-                          headingStyle
+                          headingStyle, privateSite
                         })}
                       </Fragment>
                     )
                   }
                   return (
-                    <FieldRow key={f} field={fieldMeta} form="view-form">
+                    <FieldRow key={f} fieldKey={f} field={fieldMeta}
+                      form="view-form">
                       {renderReadOnlyField(fieldMeta, rec[f], {
                         fieldKey: f, record: rec,
-                        viewTypeList: [], isViewForm: true, open: null
+                        viewTypeList: [], isViewForm: true, open: null,
+                        privateSite
                       })}
                     </FieldRow>
                   )
@@ -6367,6 +6647,7 @@ function App() {
               : 'No records'}
           </p>
         )}
+        </main>
         <AppFooter footer={footer} privateSite={privateSite} />
       </div>
     )
@@ -6582,6 +6863,10 @@ function App() {
     bumpSavedViews(n => n + 1)
   }
 
+  const reloadList = (
+    <ReloadButton key={type} label="Reload list" onReload={fetchList} />
+  )
+
   // The filter bar's gate, named: the saved-views names row renders
   // under it too, directly above the bar — no bar, no row. The bar's
   // own comment (in the JSX below) explains the disjuncts.
@@ -6594,113 +6879,15 @@ function App() {
             && listFields.length > 0))
 
   return (
-    <div>
-      <div className="app-header">
-        <AppTitle title={title} banner={banner} privateSite={privateSite}
-          onHome={returnToLanding} />
-        <div className="view-switcher">
-          {/* View switcher: Home/Admin/user (Settings) select
-              viewMode (Home via returnToLanding); the username
-              button doubles as Settings. Not the type tab row. */}
-          <button
-            onClick={() => returnToLanding()}
-            aria-current={viewMode === 'app' ? 'true' : undefined}
-            style={{
-              fontSize: '1.1rem',
-              fontWeight: viewMode === 'app' ? 'bold' : 'normal',
-              border: 'none',
-              background: 'transparent',
-              borderBottom: viewMode === 'app'
-                ? '3px solid var(--tab-border)'
-                : '3px solid transparent'
-            }}
-          >
-            🏠 Home
-          </button>
-          {systemTypes.length > 0 && (
-            <button
-              onClick={() => switchViewMode('admin')}
-              aria-current={viewMode === 'admin' ? 'true' : undefined}
-              style={{
-                fontSize: '1.1rem',
-                fontWeight: viewMode === 'admin' ? 'bold' : 'normal',
-                border: 'none',
-                background: 'transparent',
-                borderBottom: viewMode === 'admin'
-                  ? '3px solid var(--tab-border)'
-                  : '3px solid transparent'
-              }}
-            >
-              🔧 Admin
-            </button>
-          )}
-          {settingsTypes.length > 0 ? (
-            <button
-              onClick={() => switchViewMode('settings')}
-              aria-current={viewMode === 'settings' ? 'true' : undefined}
-              style={{
-                fontSize: '1.1rem',
-                fontWeight: viewMode === 'settings' ? 'bold' : 'normal',
-                border: 'none',
-                background: 'transparent',
-                borderBottom: viewMode === 'settings'
-                  ? '3px solid var(--tab-border)'
-                  : '3px solid transparent'
-              }}
-            >
-              👤 {loggedInUser}
-            </button>
-          ) : (
-            <span style={{ fontSize: '1.1rem' }}>{loggedInUser}</span>
-          )}
-          <button
-            onClick={handleLogout}
-            style={{
-              fontSize: '1.1rem',
-              border: 'none',
-              background: 'transparent'
-            }}
-          >
-            ⏏ Logout
-          </button>
-        </div>
-      </div>
-
-      {/* The tab row is its own horizontal scroller, so the
-          row never extends the document sideways — an
-          unclipped row widens the document and the content
-          pane stays at x=0, the blank-screen cause. The
-          buttons do not shrink, so the bar overflows instead
-          of squashing, and their focus ring is drawn inside
-          the button because a scroll container would clip an
-          outset one. The click scroll keeps the active tab
-          visible and centered in the bar. */}
-      {activeTypes.length > 0 &&
-      <div style={{ marginBottom: '1rem', display: 'flex', gap: '0.25rem', borderBottom: '2px solid var(--border)', overflowX: 'auto' }}>
-        {activeTypes.map(t => (
-          <button
-            key={t.name}
-            onClick={e => {
-              const node = e.currentTarget
-              changeType(t.name)
-              node.scrollIntoView({ behavior: 'smooth', inline: 'center',
-                                    block: 'nearest' })
-            }}
-            style={{
-              padding: '0.5rem 1rem',
-              border: 'none',
-              background: t.name === type ? 'var(--tab-active-bg)' : 'var(--tab-inactive-bg)',
-              borderBottom: t.name === type ? '2px solid var(--tab-border)' : 'none',
-              fontWeight: t.name === type ? 'bold' : 'normal',
-              cursor: 'pointer',
-              flexShrink: 0,
-              outlineOffset: '-3px'
-            }}
-          >
-            {t.name}
-          </button>
-        ))}
-      </div>}
+    <div className={DUI_CLASS.shell}>
+      {safeMode && <StylesheetOffNotice />}
+      <AppHeader title={title} banner={banner} privateSite={privateSite}
+        viewMode={viewMode} loggedInUser={loggedInUser}
+        systemTypes={systemTypes} settingsTypes={settingsTypes}
+        onHome={returnToLanding} onSwitch={switchViewMode}
+        onLogout={handleLogout} />
+      <AppTabs types={activeTypes} type={type} onChange={changeType} />
+      <main className={DUI_CLASS.content}>
 
       {/* Toolbar and filter row stand down while a record
           error owns the page (the dialog is the content; an Add
@@ -6709,7 +6896,7 @@ function App() {
           non-hide-list types stay — a row click is a new open
           that clears the error. */}
       {!(showAddForm || isEditMode) && recordError == null && (
-        <div style={{ marginBottom: '0.5rem' }}>
+        <div className={DUI_CLASS.toolbar} style={{ marginBottom: '0.5rem' }}>
           {typeInfo?.pageDescription && (
             <PageDescription
               text={typeInfo.pageDescription}
@@ -6724,7 +6911,7 @@ function App() {
             />
           )}
           {data.result.create && (
-            <button onClick={() => {
+            <button data-dui-control={DUI_CONTROL.add} onClick={() => {
               setShowAddForm(true)
               setEditRecord(null)
               setFormViewing(false)
@@ -6761,12 +6948,15 @@ function App() {
               view-form Delete button Post MVP). */}
           {data.result.delete && deleteColumnShown && (
             <button onClick={deleteSelected} style={{ marginLeft: '0.5rem' }}
+                    data-dui-control={DUI_CONTROL.delete}
                     disabled={deleting != null}>
               {deleting != null
                 ? `Deleting ${deleting.done}/${deleting.total}\u2026`
                 : 'Delete Selected'}
             </button>
           )}
+          {/* Lists without a filter bar (e.g. rollups). */}
+          {!filterBarShown && !hideList && reloadList}
         </div>
       )}
       {/* The saved-views names row: directly above the filter bar,
@@ -6780,13 +6970,13 @@ function App() {
       {/* The filter bar (gated by filterBarShown, named above). The
           Columns disjunct: a type with no search, no chips, no
           boolean filters, and no scope still renders a bar with
-          exactly one control (the ▦ icon) — column curation is not a
-          data filter (precedent: "Hide exclusive" renders on roles
+          the ▦ icon — column curation is not a data filter
+          (precedent: "Hide exclusive" renders on roles
           regardless of the other controls). hideList types get
           nothing (no table, nothing to curate) and rollups are
           excluded by the forms proxy. */}
       {filterBarShown && (
-        <div style={{ marginBottom: '0.75rem', display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+        <div className={DUI_CLASS.filters} style={{ marginBottom: '0.75rem', display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
           {hasSearchable && (
             <>
               <input
@@ -6795,6 +6985,7 @@ function App() {
                 value={searchTerm}
                 onChange={e => handleListSearch(e.target.value)}
                 style={{ flex: '0 1 20rem', padding: '0.35rem 0.5rem' }}
+                data-dui-control={DUI_CONTROL.search}
               />
               {searchTerm && (
                 <button
@@ -6802,6 +6993,7 @@ function App() {
                   onClick={() => handleListSearch('')}
                   title="Clear search"
                   style={{ padding: '0.25rem 0.5rem' }}
+                  data-dui-control={DUI_CONTROL.clear}
                 >
                   ×
                 </button>
@@ -6816,6 +7008,7 @@ function App() {
                 value={notTerm}
                 onChange={e => handleListNot(e.target.value)}
                 style={{ flex: '0 1 20rem', padding: '0.35rem 0.5rem' }}
+                data-dui-control={DUI_CONTROL.search}
               />
               {notTerm && (
                 <button
@@ -6823,6 +7016,7 @@ function App() {
                   onClick={() => handleListNot('')}
                   title="Clear not-search"
                   style={{ padding: '0.25rem 0.5rem' }}
+                  data-dui-control={DUI_CONTROL.clear}
                 >
                   ×
                 </button>
@@ -7053,15 +7247,15 @@ function App() {
                 setSelectedIds([])
               }}
               style={{ padding: '0.25rem 0.5rem' }}
+              data-dui-control={DUI_CONTROL.clear}
             >
               Clear filters
             </button>
           )}
-          {/* Save view: the last item in the bar, and it renders
-              whenever the bar does — the bare list is a savable cut
+          {/* Save view renders whenever the bar does for signed-in
+              users — the bare list is a savable cut
               too (on a type with an authored boolean default, "Any"
-              can be exactly the cut to keep beside it). Guests get
-              no control. */}
+              can be exactly the cut to keep beside it). */}
           {viewsEnabled && (
             <SaveViewControl
               views={typeViews}
@@ -7080,6 +7274,7 @@ function App() {
               onSave={saveView}
             />
           )}
+          {!hideList && reloadList}
         </div>
       )}
 
@@ -7115,6 +7310,7 @@ function App() {
         <form
           ref={editFormRef}
           onSubmit={e => e.preventDefault()}
+          data-dui-form={openFieldForm}
           className={(() => {
             // Label gutter: render it iff at least one field on
             // the OPEN form draws a label in this mode. Skipped
@@ -7144,11 +7340,18 @@ function App() {
             const anyLabelShown = formFieldKeys(formMeta).some(f =>
               !labelHidden(formMeta[f], openFieldForm)
               && !skippedInMode.has(formMeta[f]['widget']))
-            return anyLabelShown ? '' : 'form-no-labels'
+            // .dui-form (every Add / Edit / View form) and
+            // .dui-record (the View form alone) are the contract's
+            // hooks (docs/styling.md); the gutter class is the one
+            // computed here.
+            return [DUI_CLASS.form,
+                    isViewMode ? DUI_CLASS.record : '',
+                    anyLabelShown ? '' : 'form-no-labels']
+              .filter(Boolean).join(' ')
           })()}
           style={{ marginTop: '1rem', marginLeft: '1.5rem' }}
         >
-          <h3>{isViewMode ? 'View' : isEditMode ? 'Edit' : 'Add'} {data.result['type-key']}</h3>
+          <h3 className={DUI_CLASS.formTitle}>{isViewMode ? 'View' : isEditMode ? 'Edit' : 'Add'} {data.result['type-key']}</h3>
 
           {/* Button row, shared by the Add / Edit / View forms. In
               view mode only it is a flex row: Edit and Close keep
@@ -7160,14 +7363,17 @@ function App() {
               button that wraps on a narrow screen never stretches
               Edit and Close to its height. The Add and Edit rows
               keep their inline layout. */}
-          <div
+                    <div
+            className={DUI_CLASS.formActions}
             style={isViewMode
               ? { marginBottom: '1rem', display: 'flex',
                   alignItems: 'center' }
               : { marginBottom: '1rem' }}
           >
             {!isViewMode && (
-              <button type="button" onClick={submitForm}>
+              <button type="button" onClick={submitForm}
+                data-dui-control={isEditMode ? DUI_CONTROL.update
+                  : DUI_CONTROL.submit}>
                 {isEditMode ? 'Update' : 'Submit'}
               </button>
             )}
@@ -7182,6 +7388,7 @@ function App() {
                   openEditForm(editRecord, false,
                     { url: true })
                 }}
+                data-dui-control={DUI_CONTROL.edit}
               >
                 Edit
               </button>
@@ -7189,6 +7396,8 @@ function App() {
             <button
               type="button" onClick={handleCancel}
               style={{ marginLeft: '0.5rem' }}
+              data-dui-control={isViewMode ? DUI_CONTROL.close
+                : DUI_CONTROL.cancel}
             >
               {isViewMode ? 'Close' : 'Cancel'}
             </button>
@@ -7196,6 +7405,8 @@ function App() {
               <button
                 type="button"
                 onClick={copyBestLink}
+                className={DUI_CLASS.publicLink}
+                data-dui-control={DUI_CONTROL.publicLink}
                 title={hasPublicUrl(editRecord?.['public-url'])
                   ? "Copies this record's public page URL"
                     + ' (readable without signing in).'
@@ -7247,13 +7458,14 @@ function App() {
                       isViewForm: true,
                       open: openPermalink,
                       chipMeta: chipFieldMeta,
-                      headingStyle
+                      headingStyle,
+                      privateSite
                     })}
                   </Fragment>
                 )
               }
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   {renderReadOnlyField(
                     fieldMeta, formValues[f],
                     {
@@ -7262,7 +7474,8 @@ function App() {
                       viewTypeList: viewTypeNames,
                       isViewForm: true,
                       open: openPermalink,
-                      chipMeta: chipFieldMeta
+                      chipMeta: chipFieldMeta,
+                      privateSite
                     }
                   )}
                 </FieldRow>
@@ -7283,7 +7496,7 @@ function App() {
                 : allowed
 
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <CheckboxList
                     options={options}
                     selected={selected}
@@ -7309,7 +7522,7 @@ function App() {
               const checked = formValues[f] === true
                 || formValues[f] === 'true'
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <input
                     type="checkbox"
                     checked={checked}
@@ -7321,7 +7534,7 @@ function App() {
 
             if (fieldMeta['widget'] === 'select') {
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <select
                     value={typeof formValues[f] === 'string'
                       || typeof formValues[f] === 'number'
@@ -7349,7 +7562,7 @@ function App() {
               // renderFormField's onChange is (v: string) => void,
               // so null must go through here, not the fallback.
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <SearchSelect
                     options={allowed}
                     value={formValues[f] ?? null}
@@ -7364,7 +7577,7 @@ function App() {
 
             if (fieldMeta['widget'] === 'file') {
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <input
                     type="file"
                     onChange={e => {
@@ -7418,7 +7631,7 @@ function App() {
                     )
                     : null
                 return (
-                  <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                  <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                     <div style={{
                       display: 'inline-flex', alignItems: 'center',
                       gap: '0.75rem', flexWrap: 'wrap', maxWidth: '100%'
@@ -7430,7 +7643,7 @@ function App() {
                 )
               }
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   {picker}
                 </FieldRow>
               )
@@ -7451,7 +7664,7 @@ function App() {
                 ? ' — entries do not match'
                 : ' — entries match'
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <input
                     type="password"
                     autoComplete="new-password"
@@ -7502,7 +7715,7 @@ function App() {
               // autoComplete="current-password" so browsers offer
               // saved credentials, not generation.
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <input
                     type="password"
                     autoComplete="current-password"
@@ -7526,7 +7739,7 @@ function App() {
               // branch stays shut because isViewForm is false and
               // open is null (the page body's existing spelling).
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   {renderReadOnlyField(
                     fieldMeta, formValues[f],
                     { fieldKey: f, record: formValues,
@@ -7542,7 +7755,7 @@ function App() {
               // no preview pane, no editor (View mode is the
               // reading surface).
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <textarea
                     value={formValues[f] || ''}
                     onChange={e =>
@@ -7557,7 +7770,7 @@ function App() {
 
             if (fieldMeta['widget'] === 'code') {
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <textarea
                     value={formValues[f] || ''}
                     onChange={e =>
@@ -7586,7 +7799,7 @@ function App() {
               const isGatedOff = !evalEnabledWhen(
                 fieldMeta['enabled-when'], editRecord)
               return (
-                <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+                <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                   <button
                     type="button"
                     disabled={isRunning || isPending || isGatedOff}
@@ -7630,7 +7843,7 @@ function App() {
             }
 
             return (
-              <FieldRow key={f} field={fieldMeta} form={openFieldForm}>
+              <FieldRow key={f} fieldKey={f} field={fieldMeta} form={openFieldForm}>
                 {renderFormField(fieldMeta, formValues[f], v =>
                   setFormValues({ ...formValues, [f]: v })
                 )}
@@ -7716,7 +7929,7 @@ function App() {
       )}
 
       {!hideList && (
-      <table>
+      <table className={DUI_CLASS.list} data-dui-form={DUI_FORM.list}>
         <thead>
           <tr>
             {anyDeletable && deleteColumnShown && (
@@ -7732,6 +7945,15 @@ function App() {
                 return (
                   <th
                     key={f}
+                    data-dui-field={f}
+                    data-dui-widget={field['widget'] || ''}
+                    data-dui-control={DUI_CONTROL.sort}
+                    data-dui-sort={isActive
+                      ? (sortDir === 'asc' ? DUI_SORT.asc : DUI_SORT.desc)
+                      : undefined}
+                    aria-sort={isActive
+                      ? (sortDir === 'asc' ? 'ascending' : 'descending')
+                      : undefined}
                     onClick={() => {
                       // Any sort change (field or direction) restarts
                       // the result set, so drop back to page 1 and
@@ -7766,7 +7988,8 @@ function App() {
                   </th>
                 )
               }
-              return <th key={f}>{field.label}</th>
+              return <th key={f} data-dui-field={f}
+                data-dui-widget={field['widget'] || ''}>{field.label}</th>
             })}
           </tr>
         </thead>
@@ -7774,6 +7997,7 @@ function App() {
           {records.map((rec, idx) => (
             <tr
               key={idx}
+              data-dui-form={DUI_FORM.list}
               className={hasViewForm
                 ? 'row-clickable' : undefined}
               tabIndex={hasViewForm ? 0 : undefined}
@@ -7889,6 +8113,8 @@ function App() {
                 return (
                   <td
                     key={f}
+                    data-dui-field={f}
+                    data-dui-widget={widget}
                     style={url !== null ? undefined : cellStyle}
                     title={tip || undefined}
                   >
@@ -7972,18 +8198,20 @@ function App() {
       )}
 
       {!hideList && (
-      <div className="list-footer">
+      <div className={`list-footer ${DUI_CLASS.listFooter}`}>
         {totalPages > 1 && (
           <div className="pagination">
             <button
               onClick={() => setCurrentPage(1)}
               disabled={currentPage === 1}
+              data-dui-control={DUI_CONTROL.previous}
             >
               « First
             </button>
             <button
               onClick={() => setCurrentPage(p => p - 1)}
               disabled={currentPage === 1}
+              data-dui-control={DUI_CONTROL.previous}
             >
               ‹ Prev
             </button>
@@ -7991,12 +8219,14 @@ function App() {
             <button
               onClick={() => setCurrentPage(p => p + 1)}
               disabled={currentPage === totalPages}
+              data-dui-control={DUI_CONTROL.next}
             >
               Next ›
             </button>
             <button
               onClick={() => setCurrentPage(totalPages)}
               disabled={currentPage === totalPages}
+              data-dui-control={DUI_CONTROL.next}
             >
               Last »
             </button>
@@ -8012,6 +8242,7 @@ function App() {
         </span>
       </div>
       )}
+      </main>
       <AppFooter footer={footer} privateSite={privateSite} />
     </div>
   )

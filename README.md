@@ -8,6 +8,8 @@ Describe your data once. Get a deployed, RBAC-backed application, deterministica
 
 This is no longer just a thesis. As of July 2026, the full pipeline works end to end: a one-page model compiles into a complete application, PostgreSQL, REST API, RBAC, React frontend, and **one command deploys it to Kubernetes behind TLS at its own domain**. The first deployed instance, a to-do app whose entire description fits on a napkin, went from model to production that way.
 
+**Data UI reached MVP on December 31, 2026** and is released as [v0.1.0](https://github.com/macnod/data-ui/releases/tag/v0.1.0). It is now used to build, deploy, and run real applications, including this project's own website, engineering backlog, and model catalogue. See [The MVP Milestone](#the-mvp-milestone) and the [changelog](CHANGELOG.md).
+
 Repo at [github.com/macnod/data-ui](https://github.com/macnod/data-ui).
 
 ## Start Here
@@ -36,8 +38,9 @@ The website at [data-ui.com](https://data-ui.com) is itself a Data UI applicatio
 - [API Approach](#api-approach)
 - [Development](#development)
 - [Deployment](#deployment)
-- [Current Status (September 2026)](#current-status-september-2026)
-- [Road to MVP](#road-to-mvp)
+- [Current Status (January 2027)](#current-status-january-2027)
+- [The MVP Milestone](#the-mvp-milestone)
+- [Changelog](CHANGELOG.md)
 - [Goals & Vision](#goals--vision)
 - [Competitive Landscape](docs/competitive-landscape.md)
 - [57 vs ~20k](docs/57-vs-20k.org)
@@ -50,7 +53,7 @@ The website at [data-ui.com](https://data-ui.com) is itself a Data UI applicatio
 
 ## Live Demos
 
-These are working deployments of the engine, not the finished product. MVP target is December 31, 2026. See [Road to MVP](#road-to-mvp).
+These are working deployments of the engine, not the finished product. The MVP was declared on December 31, 2026; see [The MVP Milestone](#the-mvp-milestone).
 
 Six applications are running now. All accept `guest` with no password (read-only). To watch RBAC working end to end, follow the stories in [Demo Walkthroughs](docs/demos.md).
 
@@ -348,7 +351,7 @@ For a detailed comparison of Data UI's approach against existing tools, see [Com
 - `:scope :user` on a view to filter `be-list` results to records owned by the current user
 - `:scope :user` on a field's `:source` to filter aggregated field values to the current user (e.g. "my rating")
 - `:identity t` marks a field as the natural key used for write-through lookups and unique indexes
-- `:write-to` declares related-table upserts from a field write (e.g. rating → ratings row); non-transactional in MVP
+- `:write-to` declares related-table upserts from a field write (e.g. rating → ratings row); non-transactional (see the MVP caveat under [Hooks and the Registry](#hooks-and-the-registry))
 - `:ui` hints (`:label`, `:widget`, `:read-only`, `:precision`, `:options`) for frontend rendering
 - `:widget` values: `:textbox`, `:textarea`, `:code`, `:stars`, `:select`, `:checkbox`, `:checkbox-list`, `:file`, `:hidden`, `:password`, `:button`, `:image`, `:image-list`
 - `:options` with `:widget :select` for static dropdowns (the stored value is the option string)
@@ -377,7 +380,7 @@ For a detailed comparison of Data UI's approach against existing tools, see [Com
 - Action hooks on `:button` fields (e.g. `:deploy-model`, `:generate-model`) via the same registry
 - Non-base tables get an `rt_` prefix to avoid name collisions with RBAC tables
 
-Full model vocabulary: [docs/model-reference.md](docs/model-reference.md). Hook contracts and builtins: [docs/hook-registry.md](docs/hook-registry.md).
+Full model vocabulary: [docs/model-reference.md](docs/model-reference.md). Hook contracts and builtins: [docs/hook-registry.md](docs/hook-registry.md). Styling a deployed app — the runtime stylesheet, sanitized `:html` fields and the selector contract a stylesheet may target: [docs/styling.md](docs/styling.md).
 
 
 ## Hooks and the Registry
@@ -538,7 +541,7 @@ The full story, every step, every file, where the admin password lives, how cert
 Instances run in one of three *environments*: development (`scripts/data-ui repl`), staging (`repl <profile>`, exposed via the model's `:domain-stg`), or production (`deploy`, which serves `:domain`). Tiers are product offerings; environments are where an instance runs. See [docs/deployment.md](docs/deployment.md) → Environments.
 
 
-## Current Status (September 2026)
+## Current Status (January 2027)
 
 The project is in active development, and the core claim is now demonstrated end to end:
 
@@ -553,14 +556,14 @@ The project is in active development, and the core claim is now demonstrated end
 - **List UX**: clickable column sorting (`:sortable t`), free-text search with negative terms (`:searchable t`, "Not…" box), `:default-sort`, filter chips on M2M checkbox values, user-controlled column visibility (the Columns control — per-browser, per model+type localStorage, rollups excluded, ✕ delete column off by default), model-declared default-hidden columns (`:ui :hidden-by-default t`: available in the Columns control, hidden until the user turns it on), pagination driven by `total`, named per-user saved list views on the filter bar (shared by URL).
 - **Rollup types** (`:rollup t` + `:grain`): read-only analytical types served from `GROUP BY` SQL (e.g. books-by-rating).
 - **Model features in active use** (exercised by `models/modelbank.lisp` and `models/books.lisp`): tree-structured types with filesystem backing (`:tree`, `:is-leaf`, `:parent-type`, `:fs-backed`), path fields (`:path`), auto-populated fields (`:autofill :user`), per-user settings types (`:user-setting`), write-through ratings (`:write-to`, `:identity`), action buttons (`:button`, `:action`), `:compose` server-side field composition, static selects (`:ui :options`), and UI hints for code blocks, images, image lists, and star ratings (`:widget :stars`).
-- File handling: uploading, listing, and deleting files and directories works end-to-end (uploads use a two-phase flow: `multipart/form-data` POST to `/api/upload`, then a JSON `/api/insert` carrying the returned `file-token`). File **update** is not yet implemented and may be deferred past the MVP.
-- React frontend: log in (including guest), navigate as a user, perform CRUD with RBAC enforcement, manage roles, upload and preview images (thumbnail grids with modal/lightbox), inline edit mode, action buttons on update forms. The UI works but needs polish; this is a current focus.
+- File handling: uploading, listing, and deleting files and directories works end-to-end (uploads use a two-phase flow: `multipart/form-data` POST to `/api/upload`, then a JSON `/api/insert` carrying the returned `file-token`). File **update** is not implemented; it was left out of the MVP.
+- React frontend: log in (including guest), navigate as a user, perform CRUD with RBAC enforcement, manage roles, upload and preview images (thumbnail grids with modal/lightbox), inline edit mode, action buttons on update forms. The UI works but needs polish.
 - **Ops tooling** around the engine: environments (development / staging / production) with host profiles exposed at each model's `:domain-stg`; `e-demo` / `demo` systemd-managed demo lifecycles with nightly golden resets; a shared **snapshot pool** (`scripts/data-ui snapshot save|restore|list|drop|migrate`) for capturing and moving database + file state between environments; off-site **S3 backups** with tiered lifecycle retention; and **two production sites** — evo-x2 (staging, demos, Model Bank, the Deploy button) and prod-2, a production-only EC2 instance with an ECR image cache, explicit per-app DNS (`cutover`), a recorded-release **rebirth** recovery verb, hourly EBS snapshots, and a secret-free golden AMI (see `docs/deployment.md` → Two Production Sites).
 - Tests: `tests/` holds 30+ FiveAM suites (compilation, predicates, backend, REST, scoping, actions, hooks, rollups, M2M, compose, search/sort, guest/API-roles, generator, and more; see `data-ui.asd`), plus two shell regression suites for the deploy machinery (`tests/scripts/checkout-tests.sh` and `tests/scripts/modelbank-tests.sh`). One view-level scoping behavioral test remains flaky / TODO.
 
-Model compilation, SQL generation for tables/views/triggers, RBAC integration, validation, CRUD, write-through, action hooks, and Kubernetes deployment are implemented and exercised. Work continues on Model Bank completion, write-through edge cases, UI refinement, and additional example models.
+Model compilation, SQL generation for tables/views/triggers, RBAC integration, validation, CRUD, write-through, action hooks, and Kubernetes deployment are implemented and exercised. What was left out is listed next and in [The MVP Milestone](#the-mvp-milestone).
 
-Deliberately deferred to post-MVP (do not assume these exist today):
+Deliberately left out of the MVP (do not assume these exist today):
 
 - **Transactions and rollback.** Lifecycle hooks and action hooks are not transaction-wrapped. A failing hook fails the operation without rolling back the primary write or earlier hooks. Write-through (`:write-to`) follows the same rule: primary write commits first; related-table upserts are best-effort. Idempotent database initialization is also deferred (see deployment Trap 1).
 - Single-statement `ON CONFLICT` upserts (blocked on the two-phase resource insert).
@@ -571,17 +574,15 @@ See [Hooks and the Registry](#hooks-and-the-registry) and [docs/hook-registry.md
 See `lisp/model.lisp` for the current `*base-model*` and the `models/` directory for example models (one per file, e.g. `todos.lisp`, `modelbank.lisp`, `widgets.lisp`), each loadable with `(set-model "todos")`, `lisp/backend.lisp` for the `be-*` API, `lisp/rest.lisp` for HTTP endpoints, and the `tests/` directory for usage examples. Contributions welcome; this is early stage!
 
 
-## Road to MVP
+## The MVP Milestone
 
-**Target: a complete MVP by December 31, 2026, including a 30-second video that goes from nothing, no database, no code, to a deployed, working application.**
+**Data UI reached MVP on December 31, 2026, the date it had set, and is released as [v0.1.0](https://github.com/macnod/data-ui/releases/tag/v0.1.0).**
 
-Odds of hitting the date: **strong.** The reasoning, plainly:
+The target was a complete MVP by December 31, 2026, including a 30-second video that goes from nothing, no database, no code, to a deployed, working application. The demo videos made for it are featured on the front page of [data-ui.com](https://data-ui.com). Release notes for this release and later ones are in the [changelog](CHANGELOG.md).
 
-- The riskiest milestones are already behind us. The compiler, RBAC integration, generic API, write-through, and, as of July, the entire deployment pipeline are working in production. These were the make-or-break items; everything that could have invalidated the core thesis has instead confirmed it.
-- What remains is effort-bounded, not research-bounded: finishing Model Bank (the fitness function), hardening write-through edge cases, UI polish, and the video itself. None of it requires solving an open problem; the remaining work is measured in weeks.
-- The main schedule risks are scope creep and polish perfectionism. The mitigations are written down: file update may ship after MVP, **transactions and rollback are explicitly post-MVP** (hooks and write-through are not atomic with the primary write today), and the UI bar is "clean and demo-ready," not "design award." Frontend polish is deliberately sequenced after compiler/backend capability work because frontend changes are cheaper.
+The date was met because the riskiest milestones were behind it before it was set: the compiler, RBAC integration, generic API, write-through, and, as of July 2026, the entire deployment pipeline were already working in production. These were the make-or-break items; everything that could have invalidated the core thesis confirmed it instead. What remained was effort-bounded, not research-bounded, and the main schedule risks, scope creep and polish perfectionism, were held off by writing down what would not be in the MVP: file update, **transactions and rollback** (hooks and write-through are not atomic with the primary write), and a UI bar above "clean and demo-ready."
 
-**Model Bank is the priority function.** The MVP must prove that real, non-trivial applications can be built on Data UI significantly faster than any alternative, and the way to prove that is to build one. Model Bank (a model-sharing application with relationships, ownership, image association, and ratings) is that application. Gaps surfaced by building Model Bank are, by definition, the highest-priority work.
+**Model Bank was the MVP's fitness function.** The MVP had to prove that real, non-trivial applications can be built on Data UI significantly faster than any alternative, and the way to prove it was to build one. Model Bank (a model-sharing application with relationships, ownership, image association, and ratings) is that application, and Second Take, a film continuity application generated and deployed from Model Bank, came out of it. Gaps surfaced by building Model Bank were, by definition, the highest-priority work.
 
 
 ## Goals & Vision
@@ -605,9 +606,9 @@ For custom logic and external integrations, Data UI provides typed hooks that re
 
 The result is a tool that lets technical users, small teams, and AI agents build reliable, RBAC-protected collaborative applications much faster and with greater long-term maintainability than traditional development or existing low-code platforms.
 
-**MVP target: December 31, 2026.** A minimal but production-capable system that delivers a complete RBAC-protected application (database, React frontend, and Kubernetes deployment) from a small model in under 30 minutes. The MVP ships with a 30-second video that goes from nothing to a deployed app. The deployment pipeline, historically the riskiest part of such a promise, is already working in production; see [Road to MVP](#road-to-mvp).
+**The MVP shipped on December 31, 2026.** It is a minimal but production-capable system that delivers a complete RBAC-protected application (database, React frontend, and Kubernetes deployment) from a small model in under 30 minutes. The demo videos made for it are on the front page of [data-ui.com](https://data-ui.com). The deployment pipeline, historically the riskiest part of such a promise, was already working in production; see [The MVP Milestone](#the-mvp-milestone).
 
-After the MVP, planned work includes a hosted service with JSON/YAML model input and AI prompts, a curated hook registry as the AI-and-no-code escape hatch, the marketplace described below, and professional support services.
+Planned next is a hosted service with JSON/YAML model input and AI prompts, a curated hook registry as the AI-and-no-code escape hatch, the marketplace described below, and professional support services.
 
 
 ## The Marketplace
@@ -631,9 +632,9 @@ The Data UI **engine** is and will remain fully open source under the MIT licens
 
 The **hosting** is a separate, closed-source product. Initially it has no raw-code escape hatch: models are pure data, hooks come from the curated registry. When a hosted user needs power beyond the data vocabulary, the escape valve is to self-host the open engine.
 
-After the MVP, I will focus on building custom applications for clients while dogfooding the tool on my own projects.
+My focus now is building custom applications for clients while dogfooding the tool on my own projects.
 
-After the MVP, to fund continued development and provide additional value to users, I plan to provide:
+To fund continued development and provide additional value to users, I plan to provide:
 
 - A user-friendly YAML/JSON + visual modeling frontend, plus AI prompts (for those who prefer not to write Lisp models)
 - Managed hosting (one-click deploy, updates, backups, scaling)

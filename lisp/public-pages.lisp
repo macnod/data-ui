@@ -377,14 +377,38 @@ one-line plain text titles and descriptions are built from."
         (format nil "~a" string))
       " ")))
 
-(defun first-markdown-field (type-key fields)
-  ":private: The first :widget :markdown field key in View-form order
-whose value is a string (the title fallback and description source)."
+(defun first-prose-field (type-key fields)
+  ":private: The first prose field key — :widget :markdown or :html —
+in View-form order whose value is a string (the title fallback and
+description source). first-markdown-field, widened to HTML fields."
   (loop for key in (public-view-field-keys type-key)
     for def = (u:tree-get *compiled-model* type-key :fields key)
-    when (and (eq (u:tree-get def :ui :widget) :markdown)
+    when (and (member (u:tree-get def :ui :widget) '(:markdown :html))
            (stringp (getf fields key)))
     do (return key)))
+
+(defun html-prose-field-p (type-key key)
+  ":private: T when KEY is an :html prose field of TYPE-KEY (the
+compiled widget; a page overlay's counts)."
+  (eq (u:tree-get *compiled-model* type-key :fields key :ui :widget)
+      :html))
+
+(defun prose-plain-text (type-key key value)
+  ":private: VALUE of prose field KEY as plain text: a Markdown field
+through the walker, an HTML fragment through html-field-plain-text
+(text nodes only, block boundaries collapsed, images their alt — no
+source tag survives)."
+  (if (html-prose-field-p type-key key)
+    (html-field-plain-text value)
+    (plain-markdown-text value)))
+
+(defun prose-first-line (type-key key value)
+  ":private: The first non-blank line of prose field KEY's VALUE as
+plain text — a Markdown field's through first-nonblank-line, an HTML
+fragment's first block through html-field-first-line."
+  (if (html-prose-field-p type-key key)
+    (html-field-first-line value)
+    (first-nonblank-line (plain-markdown-text value))))
 
 (defun public-title (type-key rec)
   ":private: The record's presentation title: (0) the non-blank value
@@ -404,10 +428,10 @@ uuid; the title is presentation only."
          (by-identity (loop for key in (identity-keys type-key)
                         for value = (nonblank-string-p (getf fields key))
                         when value do (return value)))
-         (md-key (first-markdown-field type-key fields))
+         (md-key (first-prose-field type-key fields))
          (by-markdown (when md-key
-                        (first-nonblank-line
-                          (plain-markdown-text (getf fields md-key))))))
+                        (prose-first-line type-key md-key
+                          (getf fields md-key)))))
     (or by-heading
       by-identity
       (and by-markdown (nonblank-string-p by-markdown))
@@ -433,26 +457,30 @@ TEXT is empty."
 
 (defun public-description (type-key rec)
   ":private: Up to 200 characters of the plain text of the first
-markdown field (View-form order), or of the title when there is none,
-collapsed to one line, cut on a word boundary when one exists in the
-last 40 characters. Empty means omit the description tags."
+prose field (markdown or HTML, View-form order), or of the title when
+there is none, collapsed to one line, cut on a word boundary when one
+exists in the last 40 characters. Empty means omit the description
+tags."
   (let* ((fields (getf rec :record))
-         (md-key (first-markdown-field type-key fields))
+         (md-key (first-prose-field type-key fields))
          (text (collapse-whitespace
-                 (or (and md-key (plain-markdown-text (getf fields md-key)))
+                 (or (and md-key
+                          (prose-plain-text type-key md-key
+                            (getf fields md-key)))
                    (public-title type-key rec)))))
     (description-excerpt text)))
 
 (defun page-description (type-key rec)
   ":private: Up to 200 characters of plain text for a page document:
-the first string-valued :widget :markdown field in View-form order as
-plain text when non-blank, else the page's heading, collapsed and cut
-through description-excerpt. Nil when empty."
+the first string-valued prose field (:widget :markdown or :html) in
+View-form order as plain text when non-blank, else the page's heading,
+collapsed and cut through description-excerpt. Nil when empty."
   (let* ((fields (getf rec :record))
-         (md-key (first-markdown-field type-key fields))
+         (md-key (first-prose-field type-key fields))
          (md-text (when md-key
                     (nonblank-string-p
-                      (plain-markdown-text (getf fields md-key)))))
+                      (prose-plain-text type-key md-key
+                        (getf fields md-key)))))
          (text (or md-text
                  (nonblank-string-p
                    (collapse-whitespace (page-heading type-key rec))))))
@@ -584,7 +612,8 @@ section.children h2{font-size:1.1rem}
 footer.site{border-top:1px solid #eee;margin:2rem auto;padding:.75rem 1rem;color:#888;font-size:.9rem;text-align:center;max-width:44rem}
 footer.site .slot{margin:0 0 .5rem 0}
 ul.index{list-style:none;padding:0}
-ul.index li{margin:.5rem 0}"
+ul.index li{margin:.5rem 0}
+.html-body{overflow-wrap:anywhere;min-width:0}"
   "The public pages' inline stylesheet: copied light-theme values of
 the SPA's custom properties in web/src/index.css (--bg, --fg, --link,
 --muted, --border-light, --header-bg, the system-ui font) so the pages
@@ -2149,10 +2178,33 @@ the rendered body and <content:encoded> follow this order."
 
 (defun render-markdown-fields (type-key fields)
   ":private: Every markdown field's value rendered through our
-walker, in View-form order."
+walker, in View-form order. The child-entry renderer's: a child
+summary is Markdown only."
   (format nil "~{~a~^~%~}"
     (loop for key in (markdown-field-keys type-key)
       collect (markdown-html (getf fields key)))))
+
+(defun render-prose-fields (type-key fields)
+  ":private: The body's prose, in View-form order: every :widget
+:markdown field through the walker and every :widget :html field as
+its sanitized document fragment (html-field-document — the value is
+the read belt's cleaned copy; an app link becomes a root-relative
+one, media paths stay). A field of any other widget renders nothing
+here whatever its value (a gallery's list of names is not prose); a
+blank prose field renders nothing; a Markdown-only type renders
+exactly what render-markdown-fields did."
+  (format nil "~{~a~^~%~}"
+    (loop for key in (public-view-field-keys type-key)
+      for widget = (u:tree-get *compiled-model* type-key :fields key
+                               :ui :widget)
+      for value = (getf fields key)
+      for rendered = (cond
+                       ((eq widget :html)
+                         (and (value-present-p value)
+                           (html-field-document value)))
+                       ((eq widget :markdown) (markdown-html value)))
+      when (and rendered (plusp (length rendered)))
+      collect rendered)))
 
 (defun image-widget-p (def)
   ":private: T when the field DEF is an image widget — the two
@@ -2372,15 +2424,24 @@ what a source is."
   ":private: (:url path :alt alt) for the record's preview image, or nil.
 First the first image — never a file card — among the record's figures,
 in figure order (using media-caption-text, nil when blank). When the
-record has none, the first inline Markdown image that the walker's image
+record has none, the first image of the prose, in prose order and
+document order: the first inline Markdown image that the walker's image
 URL rule accepts and the file route serves as an image
-(md-first-preview-image), in Markdown-field order and document order."
+(md-first-preview-image), or the first <img> of an HTML fragment
+served as an image (html-field-first-image)."
   (or (loop for entry in (media-entries type-key fields)
         when (eq (getf entry :kind) :image)
         do (return (list :url (getf entry :url)
                      :alt (media-caption-text entry))))
-    (loop for key in (markdown-field-keys type-key)
-      thereis (md-first-preview-image (markdown-doc (getf fields key))))))
+    (loop for key in (public-view-field-keys type-key)
+      for value = (getf fields key)
+      do (let ((found (if (html-prose-field-p type-key key)
+                        (and (stringp value) (html-field-first-image value))
+                        (and (eq (u:tree-get *compiled-model* type-key :fields key
+                                             :ui :widget)
+                                 :markdown)
+                          (md-first-preview-image (markdown-doc value))))))
+           (when found (return found))))))
 
 (defun preview-image-url (type-key fields)
   ":private: The record's preview image as a site-absolute /p/files/
@@ -2401,7 +2462,7 @@ no more than an empty cell."
          (value (getf fields key)))
     (and value
       (not (equal value :null))
-      (not (eq widget :markdown))
+      (not (member widget '(:markdown :html)))
       (not (member widget '(:image :image-list)))
       (not (singular-target-field-p def))
       (not (or (getf def :join-table) (eq (getf def :type) :list)))
@@ -2563,7 +2624,8 @@ not the parent's."
 
 (defun render-record-body (type-key rec &optional (author nil author-p))
   ":private: The <article> and whether it contains a :code listing.
-Intro, markdown, figures, scalar rows, relations, then the child region."
+Intro, prose (markdown and HTML in View-form order), figures,
+scalar rows, relations, then the child region."
   (let* ((fields (getf rec :record))
          (id (getf fields :id))
          (meta (if author-p
@@ -2573,7 +2635,7 @@ Intro, markdown, figures, scalar rows, relations, then the child region."
       (values
         (format nil "<article>~a~a~a~a~a~a</article>"
           (render-record-intro type-key rec meta)
-          (render-markdown-fields type-key fields)
+          (render-prose-fields type-key fields)
           (render-figures (media-entries type-key fields))
           (or rows "")
           (or (render-relations-dl type-key rec) "")
@@ -2599,15 +2661,32 @@ page body; the name stays for the page path it was written for."
     when (eq (u:tree-get def :ui :widget) :heading)
     do (return key)))
 
+(defun page-html-headline (type-key fields)
+  ":private: The plain text of the first <h1> of the page's rendered
+HTML fragments, View-form order — the headline a body-only page
+supplies itself — or nil when no fragment carries one. Consulted only
+when the View form declares no :widget :heading field (the
+page-heading-field-key rule), and never when it declares one: a
+declared heading field is the page's title even when blank."
+  (loop for key in (public-view-field-keys type-key)
+    when (html-prose-field-p type-key key)
+    do (let ((headline (html-field-first-h1 (getf fields key))))
+         (when headline (return headline)))))
+
 (defun page-heading (type-key rec)
   ":private: The page's heading text: the trimmed nonblank value of
-its :widget :heading field, else the humanized type label."
+its :widget :heading field; else, when the form declares no heading
+field, the first <h1> of its HTML fragments (page-html-headline), so
+<title> and the JSON-LD name agree with the body a designer wrote;
+else the humanized type label."
   (let* ((key (page-heading-field-key type-key))
          (fields (getf rec :record))
          (value (and key (getf fields key))))
-    (if (nonblank-string-p value)
-      (u:trim value)
-      (type-label type-key))))
+    (cond
+      ((nonblank-string-p value) (u:trim value))
+      (key (type-label type-key))
+      (t (or (page-html-headline type-key fields)
+           (type-label type-key))))))
 
 (defun page-heading-style ()
   ":private: The sanitized inline style string lifted from the
@@ -2678,11 +2757,14 @@ widgets go through scalar-value-html."
 (defun render-page-body (type-key rec)
   ":private: The page document's <article>: the page's :view-form in
 form order through public-view-field-keys. When no :heading widget is
-declared on the view form, the article opens with <h1> of the type
-label (carrying any heading styling slot); otherwise the :heading
-field renders as <h1> at its position. Consecutive non-heading,
-non-markdown fields share one <dl class=\"fields\">; empty fields
-render nothing. The second value says whether a :code field rendered."
+declared on the view form and no HTML fragment on it carries an <h1>,
+the article opens with <h1> of the type label (carrying any heading
+styling slot); a declared :heading field renders as <h1> at its
+position, and a body-only page's own <h1> — the first of its rendered
+HTML fragments — stands alone as the headline (no fallback beside it).
+Consecutive non-heading, non-prose fields share one
+<dl class=\"fields\">; empty fields render nothing. The second value
+says whether a :code field rendered."
   (let* ((fields (getf rec :record))
          (heading-key (page-heading-field-key type-key))
          (heading-style (page-heading-style))
@@ -2695,7 +2777,7 @@ render nothing. The second value says whether a :code field rendered."
                        (nreverse rows))
                  parts)
                (setf rows nil))))
-      (unless heading-key
+      (unless (or heading-key (page-html-headline type-key fields))
         (push (render-page-heading (type-label type-key) heading-style)
           parts))
       (dolist (key (public-view-field-keys type-key))
@@ -2712,6 +2794,11 @@ render nothing. The second value says whether a :code field rendered."
               (when (value-present-p value)
                 (flush-rows)
                 (push (markdown-html value) parts)))
+            ((eq widget :html)
+              ;; the read belt's cleaned copy, as a document fragment
+              (when (value-present-p value)
+                (flush-rows)
+                (push (html-field-document value) parts)))
             ((value-present-p value)
               (let ((row (render-field-row type-key key def fields)))
                 (when (eq widget :code) (setf code-p t))
@@ -3283,13 +3370,14 @@ markdown fields in a CDATA section."
   ":private: One RSS <item>: title, link and guid isPermaLink=true
 (the record URL), pubDate (RFC 822 from created-at), optional dc:creator,
 optional category elements, plain description, and content:encoded with
-the rendered markdown fields in CDATA."
+the rendered prose fields (markdown, then HTML in View-form order) in
+CDATA."
   (let* ((fields (getf rec :record))
          (id (getf fields :id))
          (url (public-record-url origin type-key id))
          (author-name (author-display-value type-key fields))
          (keywords (record-keywords type-key fields))
-         (content (render-markdown-fields type-key fields)))
+         (content (render-prose-fields type-key fields)))
     (format nil
       "<item><title>~a</title><link>~a</link><guid isPermaLink=\"true\">~a</guid>~@[<pubDate>~a</pubDate>~]~@[<dc:creator>~a</dc:creator>~]~{<category>~a</category>~}<description>~a</description><content:encoded>~a</content:encoded></item>"
       (xml-escape (public-title type-key rec))

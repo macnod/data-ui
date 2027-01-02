@@ -214,7 +214,13 @@ tests assert the default chrome."
     (is (search "property=\"og:image\" content=\"http://public-pages.test/p/files/"
                  html))
     (is (search "article:published_time\" content=" html))
-    (is (search "2026-" html))
+    ;; the article times are the row's own: the year is today's, read
+    ;; from the clock (a hardcoded one fails on New Year's Day)
+    (is (search (multiple-value-bind (sec min hour date month year)
+                    (decode-universal-time (get-universal-time) 0)
+                  (declare (ignore sec min hour date month))
+                  (format nil "~d-" year))
+          html))
     (is (search "<style>" html))
     ;; Open in app href with the record grammar
     (is (search (format nil "/#/app?type=posts&amp;id=~a"

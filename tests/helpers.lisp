@@ -1647,6 +1647,49 @@ loaded before set-model (harmless when already loaded)."
     (explain! results)
     (when collect results)))
 
+(defun run-stylesheet-tests (&optional collect)
+  "The restricted stylesheet grammar of the :styling \"stylesheet\"
+slot (lisp/stylesheet.lisp): valid-stylesheet and stylesheet-text,
+no database."
+  (load (u:join-paths *package-root* "tests" "stylesheet-tests.lisp"))
+  (let ((results (run 'stylesheet-suite)))
+    (explain! results)
+    (when collect results)))
+
+(defun run-html-widget-tests (&optional collect)
+  ":widget :html, the stylesheet slot's write path and the public
+documents (backlog \"HTML widget, stylesheet slot, and CSS
+selectors\"). The compiler matrix and the sanitizer need no database;
+the slot's write path runs on test-model (:styling is on *base-model*);
+the widget end to end runs on html-widget-test, seeded by hw-seed
+(tests/html-widget-tests.lisp — load it first). test-model's :button
+actions resolve from the registry at compile time, so
+action-tests.lisp must be loaded before set-model (harmless when
+already loaded)."
+  (load (u:join-paths *package-root* "tests" "action-tests.lisp"))
+  (load (u:join-paths *package-root* "tests" "html-widget-tests.lisp"))
+  (let ((results
+          (append
+            (run 'html-compile-suite)
+            (run 'html-sanitizer-suite)
+            (with-model "test-model" nil
+              (run 'html-styling-suite))
+            (with-model "html-widget-test" #'hw-seed
+              (run 'html-widget-suite)))))
+    (explain! results)
+    (when collect results)))
+
+(defun run-css-interface-tests (&optional collect)
+  "The SPA selector contract held together — the fixture
+(tests/fixtures/css-interface.json), the constants (web/src/dui.ts),
+the components' use of them and docs/styling.md, whose css and html
+examples must be legal in their grammars. Reads files only, no
+database."
+  (load (u:join-paths *package-root* "tests" "css-interface-tests.lisp"))
+  (let ((results (run 'css-interface-suite)))
+    (explain! results)
+    (when collect results)))
+
 (defun run-deploy-incoming-tests (&optional collect)
   "Deploy handoff machinery (models/local/deploy-incoming/):
 exclusive-create tokens, the <token>.registry contract, spawn without
@@ -2095,6 +2138,9 @@ groups."
                    ("api-type-roles-access" . run-api-type-roles-access-tests)
                    ("model-text"    . run-model-text-tests)
                    ("styling"       . run-styling-tests)
+                   ("stylesheet"    . run-stylesheet-tests)
+                   ("html-widget"   . run-html-widget-tests)
+                   ("css-interface" . run-css-interface-tests)
                    ("deploy-incoming" . run-deploy-incoming-tests)
                    ("target-sort"   . run-target-sort-tests)
                    ("fk-dedup"      . run-fk-dedup-tests)

@@ -24,6 +24,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { planSave } from './savedViews'
+import { DUI_CONTROL } from './dui'
 import type { SavedView } from './savedViews'
 
 export interface SavedViewLink {
@@ -142,6 +143,7 @@ export function SaveViewControl({ views, open, onOpenChange, onSave }: {
       <button
         type="button"
         aria-expanded={open ? 'true' : 'false'}
+        data-dui-control={DUI_CONTROL.savedViews}
         onClick={() => onOpenChange(!open)}
         style={{ padding: '0.25rem 0.5rem' }}
       >Save view</button>

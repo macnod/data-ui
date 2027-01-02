@@ -282,12 +282,15 @@ type."
            (when row-id
              (delete-by-id type-key row-id))))))
 
-(defparameter *styling-slots* '("banner" "footer" "heading")
+(defparameter *styling-slots*
+  '("banner" "footer" "heading" "stylesheet")
   ":private: The frozen :styling slot vocabulary. The compiled
 :ui (:options ...) of the :styling :name field (v-options
 rejects any :name not among these); every reader (styling-slot
-call sites) asks for one of these names. Adding a slot is one
-entry here, one reader call site, one doc line.")
+call sites) asks for one of these names. The first three hold
+restricted HTML (sanitize-styling-html); `stylesheet` holds CSS in
+the restricted grammar of lisp/stylesheet.lisp. Adding a slot is
+one entry here, one reader call site, one doc line.")
 
 (defparameter *styling-page-description*
   (format nil "~{~a~^~%~}"
@@ -342,6 +345,47 @@ entry here, one reader call site, one doc line.")
       ""
       "```"
       "<center>Donnie Cameron ･ <small><a href=\"https://data-ui.com\">Data UI</a></small> ･ <small><a href=\"https://modelbank.demo.data-ui.com\">Model Bank</a></small> ･ <small><a href=\"mailto:donnie@data-ui.com\">donnie@data-ui.com</a></small> ･ Manteca, CA</center>"
+      "```"
+      ""
+      "## The `stylesheet` slot"
+      ""
+      (format nil
+        "The fourth slot holds **CSS, not HTML**: one stylesheet for ~
+         the whole signed-in app, delivered with `/api/info` and ~
+         installed by the app itself — no redeploy. A value is saved ~
+         exactly as typed, or rejected whole with a line and a ~
+         column. The grammar, the stable selectors it can target ~
+         (`body[data-dui-guest]`, `body[data-dui-type]`, ~
+         `body[data-dui-view]`, `.dui-html .lp-*`), a worked example ~
+         and the recovery steps are in `docs/styling.md`.")
+      (format nil
+        "- **Who may write it:** saving, changing, or renaming a row ~
+         into or out of this slot needs the `styling` role's ~
+         *create* permission on Styling (`:type-roles`), beside ~
+         update on the row — a broad row grant alone cannot publish ~
+         CSS. The other slots' writers need no Styling permission.")
+      (format nil
+        "- **What it may do:** rules (`selector { property: value; ~
+         }`), `@media` blocks nested to three, `var(--lp-*)` custom ~
+         properties, `calc()`, `min()`, `max()`, `clamp()`, the ~
+         colour and gradient functions, `repeat()`, `minmax()` and ~
+         `fit-content()`. No `position`, offsets, `z-index`, ~
+         `transform`, `opacity`, `visibility`, `pointer-events`, ~
+         `cursor`, `filter`, `animation`, `transition` or ~
+         `content`; no `url()` or any other loading function, no ~
+         `@import`, `@font-face` or other at-rule, no escapes, no ~
+         `<`.")
+      (format nil
+        "- **If it hides the app:** open `/?nostyle=1` in the tab — ~
+         the stylesheet is skipped and a notice shows — repair or ~
+         clear the slot in Admin → Styling, then open `/?nostyle=0`.")
+      ""
+      "```css"
+      "body[data-dui-landing=\"true\"][data-dui-view=\"page\"] .dui-html .lp-hero {"
+      "  display: grid;"
+      "  grid-template-columns: repeat(2, minmax(0, 1fr));"
+      "  gap: 2rem;"
+      "}"
       "```"))
   ":private: The :page-description the built-in :styling type
 carries, rendered collapsed on the styling list page. Two
@@ -356,20 +400,67 @@ string together; the styling tests probe every policy tag into
 this string (the styling-tag-action docstring carries the same
 burden), and each example must come back unchanged from
 sanitize-styling-html — the block shows an example as a save
-stores it.")
+stores it. A third section, `## The stylesheet slot`, ends the
+string with a `css` fenced block — last, because the test helper
+reads bare-fence blocks as HTML examples — that valid-stylesheet
+accepts.")
+
+(defparameter *styling-stylesheet-slot* "stylesheet"
+  ":private: The one :styling slot that holds CSS rather than HTML
+(the name sanitize-styling-value routes on).")
+
+(defun styling-effective-name (data record)
+  ":private: The slot a :styling write lands in: the request's :name,
+else the stored row's (full-data fills an absent one from the
+record, but a hand-built plist may leave it out)."
+  (or (getf data :name) (getf record :name)))
+
+(defun styling-write-touches-stylesheet-p (data record)
+  ":private: T when a :styling write touches the stylesheet slot:
+creating a row in it (no RECORD), renaming a row into or out of
+it, or changing the value of a row already in it. An update whose
+effective slot and value are those already stored touches nothing —
+the UPDATE rewrites stored bytes."
+  (let* ((name (styling-effective-name data record))
+         (stored-name (getf record :name))
+         (slot *styling-stylesheet-slot*))
+    (cond
+      ((null record) (string= name slot))
+      ((not (string= (or stored-name "") (or name "")))
+        (or (string= stored-name slot) (string= name slot)))
+      ((string= name slot)
+        (not (equal (getf data :value) (getf record :value))))
+      (t nil))))
 
 (defun sanitize-styling-value (type-key data user &key id roles record)
   ":private: :pre-create / :pre-update hook on the built-in :styling
-type. Rewrites :value through sanitize-styling-html so the stored
-string is already clean; every reader emits it verbatim. A nil or
-:null value (the absent spelling full-data injects) passes through
-untouched — blanking a slot is legal. Applies to both v1 slots —
-one rule, no per-slot branch."
-  (declare (ignore type-key user id roles record))
-  (let ((value (getf data :value)))
-    (if (stringp value)
-      (list :value (sanitize-styling-html value))
-      nil)))
+type. The three HTML slots: rewrites :value through
+sanitize-styling-html so the stored string is already clean, and
+every reader emits it verbatim. The `stylesheet` slot: the value is
+CSS and is kept exactly as typed — a non-blank one must pass
+valid-stylesheet (a validation error naming line, column and
+reason fails the write) — and any write that touches the slot (a
+new row, a changed value, a rename into or out of it) also needs
+create on the :styling type resource (valid-user-permissions): row
+access alone does not publish CSS (docs/roles.md). The slot is the
+effective one — the request's :name, else the stored row's. A nil
+or :null value (the absent spelling full-data injects) passes
+through untouched, and a blank stylesheet is a legal clear."
+  (declare (ignore type-key id roles))
+  (let* ((name (styling-effective-name data record))
+         (value (getf data :value))
+         (stylesheet-p (string= name *styling-stylesheet-slot*)))
+    (when (styling-write-touches-stylesheet-p data record)
+      (valid-user-permissions user :styling "create"))
+    (cond
+      ((not (stringp value)) nil)
+      (stylesheet-p
+        (unless (zerop (length (string-trim '(#\Space #\Tab #\Newline
+                                              #\Return)
+                                          value)))
+          (valid-stylesheet value))
+        nil)
+      (t (list :value (sanitize-styling-html value))))))
 
 (defun stamp-saved-view-owner (type-key data user &key id roles record)
   ":private: :pre-create / :pre-update hook on the built-in
@@ -2086,14 +2177,16 @@ rejecting them; their value shape and placement rules are enforced where the
 compiled type-def is in hand.")
 
 (defparameter *widgets*
-  '(:textbox :link :textarea :code :markdown :stars :checkbox :checkbox-list
-     :select :search-select :file :file-path :password-new :password-read
-     :button :hidden :image :image-list :heading :date-time)
+  '(:textbox :link :textarea :code :markdown :html :stars :checkbox
+     :checkbox-list :select :search-select :file :file-path
+     :password-new :password-read :button :hidden :image :image-list
+     :heading :date-time)
   "Allowed values for the :widget key on a field :ui plist. The
 master gate is membership only — :heading's rules (a :type :text
 field with no :target and no :join-table, never on a rollup, at
-most one per ordinary type) and :date-time's (timestamp-only) live
-in compile-field and valid-heading-fields, and a page field's are
+most one per ordinary type), :date-time's (timestamp-only) and
+:html's (a stored text column reading its own column) live in
+compile-field and valid-heading-fields, and a page field's are
 valid-page-fields' (page fields never reach compile-field; see
 *page-widgets*).")
 
@@ -3241,10 +3334,23 @@ joined tables or the sort field is a :target field (the joined-column sort)."
      :pre-update :post-update
      :pre-delete :post-delete))
 
+(defun html-bearing-type-p (model type-key)
+  ":private: T when TYPE-KEY is an ordinary writable type whose own
+field declares :ui (:widget :html) — the raw model's, never a page
+overlay's (a page's writer is the content type's, and a plain text
+source projected as HTML is cleaned on read, its column untouched)."
+  (let ((type-def (getf model type-key)))
+    (and (not (getf type-def :page))
+      (not (getf type-def :rollup))
+      (loop for field-def in (cdr (getf type-def :fields)) by #'cddr
+        thereis (eq (u:tree-get field-def :ui :widget) :html)))))
+
 (defun compile-lifecycle-hooks (model type-key)
   "Resolve all lifecycle slots for TYPE-KEY into lists of functions. Returns a
 plist of :key → function-list for each lifecycle slot that has a value in the
-model."
+model, plus the engine's HTML sanitizer (sanitize-html-fields-hook)
+last on :pre-create and :pre-update of a type that declares :widget
+:html."
   ;; Compile-time validation of :compose-string placeholders
   (loop for key in *lifecycle-keys*
     for raw = (getf (getf model type-key) key)
@@ -3254,19 +3360,32 @@ model."
            (let ((fmt (getf (cdr form) :format))
                   (into (getf (cdr form) :into)))
              (valid-compose-placeholders type-key fmt into model)))))
-  (loop for key in *lifecycle-keys*
-    for raw = (getf (getf model type-key) key)
-    when raw
-    append (list key
-             (if (listp raw)
-               ;; A list of hook forms — resolve each
-               (resolve-hook-list raw
-                 :kind :lifecycle
-                 :type-key type-key)
-               ;; Single form (function, keyword, or plist)
-               (resolve-hook-list (list raw)
-                 :kind :lifecycle
-                 :type-key type-key)))))
+  (let ((hooks
+          (loop for key in *lifecycle-keys*
+            for raw = (getf (getf model type-key) key)
+            when raw
+            append (list key
+                     (if (listp raw)
+                       ;; A list of hook forms — resolve each
+                       (resolve-hook-list raw
+                         :kind :lifecycle
+                         :type-key type-key)
+                       ;; Single form (function, keyword, or plist)
+                       (resolve-hook-list (list raw)
+                         :kind :lifecycle
+                         :type-key type-key))))))
+    (if (html-bearing-type-p model type-key)
+      (append
+        (loop for (key value) on hooks by #'cddr
+          unless (member key '(:pre-create :pre-update))
+          append (list key value))
+        (list :pre-create
+              (append (getf hooks :pre-create)
+                (list #'sanitize-html-fields-hook))
+              :pre-update
+              (append (getf hooks :pre-update)
+                (list #'sanitize-html-fields-hook))))
+      hooks)))
 
 (defun write-to (model type-key field-key field-def)
   (let ((wt (getf field-def :write-to)))
@@ -4148,6 +4267,51 @@ value. A link must read the URL stored in its own column."
             (report-e "compile-field"
               ":widget :markdown is not valid on :target (FK) ~
                fields; field ~s of type ~s."
+              ~new-field-key ~type-key)))
+        ;; :widget :html is source-edited sanitized HTML on a stored
+        ;; text column (lisp/html-field.lisp): the :markdown rule's
+        ;; shape — a :type :text (implicit text included) :column t
+        ;; field, never a :target or a :join-table field — and, like
+        ;; :link, it must read its own column from a :view with :agg
+        ;; :first: the stored source is what the sanitizer cleans and
+        ;; the editor reopens, never a joined or aggregated value. A
+        ;; rollup has no stored column (the :column t rule fails it);
+        ;; a :path field stores a file path, not markup. Page fields
+        ;; never reach compile-field (valid-page-field-ui's :html arm
+        ;; is the page's).
+        (when (eq widget :html)
+          ;; what the field is first — a path, an FK, a joiner's M2M
+          ;; list — then its declared type, so the message names
+          ;; the rule that matters
+          (when (getf field-def :path)
+            (report-e "compile-field"
+              ":widget :html is not valid on a :path field (it ~
+               stores a file path, not markup); field ~s of type ~s."
+              ~new-field-key ~type-key))
+          (when has-target
+            (report-e "compile-field"
+              ":widget :html is not valid on a :target (FK) field; ~
+               field ~s of type ~s."
+              ~new-field-key ~type-key))
+          (when has-join-table
+            (report-e "compile-field"
+              ":widget :html is not valid on a :join-table field; ~
+               field ~s of type ~s."
+              ~new-field-key ~type-key))
+          (unless (eq (or field-type :text) :text)
+            (report-e "compile-field"
+              ":widget :html is only valid on :type :text fields; ~
+               field ~s of type ~s has :type ~s."
+              ~new-field-key ~type-key ~field-type))
+          (unless column
+            (report-e "compile-field"
+              ":widget :html requires :column t; field ~s of type ~s ~
+               has no :column t."
+              ~new-field-key ~type-key))
+          (unless (own-column-source-p type-key new-field-key source)
+            (report-e "compile-field"
+              ":widget :html on field ~s of type ~s must read its own ~
+               column from a :view with :agg :first."
               ~new-field-key ~type-key)))
         (when (eq widget :link)
           (unless (link-column-p field-def)
@@ -5634,8 +5798,8 @@ Signals report-e."
               ":author-field ~s on type ~s cannot have type ~s."
               ~field-key ~type-key ~field-type))
           (when (member widget
-                  '(:hidden :image :image-list :markdown :file :button
-                    :password-new :password-read))
+                  '(:hidden :image :image-list :markdown :html :file
+                    :button :password-new :password-read))
             (report-e "valid-author-field"
               ":author-field ~s on type ~s cannot use widget ~s."
               ~field-key ~type-key ~widget))
@@ -5683,8 +5847,8 @@ included in :view-form. Signals report-e."
               ":keywords-field ~s on type ~s cannot have type ~s."
               ~field-key ~type-key ~field-type))
           (when (member widget
-                  '(:hidden :image :image-list :markdown :file :button
-                    :password-new :password-read))
+                  '(:hidden :image :image-list :markdown :html :file
+                    :button :password-new :password-read))
             (report-e "valid-keywords-field"
               ":keywords-field ~s on type ~s cannot use widget ~s."
               ~field-key ~type-key ~widget))
@@ -6732,7 +6896,8 @@ project. Declared type is not storage: a :target field declares
 :file storage lives elsewhere. None of them is a page column.")
 
 (defparameter *page-widgets*
-  '(:textbox :link :textarea :code :markdown :stars :checkbox :select :heading)
+  '(:textbox :link :textarea :code :markdown :html :stars :checkbox
+    :select :heading)
   ":private: Positive allowlist of widgets a page field may declare.
 Every entry has a read-only render in the frontend's
 renderReadOnlyField; everything else in *widgets* requires machinery
@@ -6991,7 +7156,7 @@ plist: the field def is :ui only (any other key is silently ignored
 junk on a hand-built compiled field), the key names a projectable
 column (valid-page-column), :ui runs finalize-ui, and the finalized
 widget must be in the positive page allowlist with its content-type
-rules (:link / :markdown / :textarea / :code / :heading need :type :text,
+rules (:link / :markdown / :html / :textarea / :code / :heading need :type :text,
 :checkbox needs :boolean, :stars needs a number, :select needs static
 :options — finalize-ui checks shape only, and compile-field, which
 owns the options requirement everywhere else, never runs on a page
@@ -7027,12 +7192,12 @@ field). Signals report-e."
             ":widget :link on page field ~s of ~s requires a stored ~
              :type :text content column without :path."
             ~field-key ~type-key)))
-      (:markdown
+      ((:markdown :html)
         (unless (eq col-type :text)
           (report-e "valid-page-fields"
-            ":widget :markdown on page field ~s of ~s requires a ~
-             :type :text content column; it is ~s."
-            ~field-key ~type-key ~col-type)))
+            ":widget ~s on page field ~s of ~s requires a :type :text ~
+             content column; it is ~s."
+            ~widget ~field-key ~type-key ~col-type)))
       ((:textarea :code :heading)
         (unless (eq col-type :text)
           (report-e "valid-page-fields"

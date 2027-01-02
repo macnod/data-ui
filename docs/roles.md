@@ -77,6 +77,8 @@ The recurring ask, in the exact shape it arrives: let a trusted non-admin manage
 4. Pre-existing rows are reached only by manual attach (REPL, once per row) or by recreating them through the now-unsuppressed form.
 5. Aftermath: admin always retains every row (`update-roles` force-adds `admin`), and a holder can grant `styler` onward only to users they can edit — in practice nobody but admin.
 
+The `stylesheet` slot of the same type is the one place row access and type creation are asked for together (`sanitize-styling-value` in `lisp/model.lisp`, and `docs/styling.md` → The stylesheet slot): saving, changing, or renaming a row into or out of that slot needs *create* on the `:styling` type resource beside the update the row itself requires. Row access is not the right to publish CSS — a role attached to a row's resource (the empty-list trap's manual fix, an overbroad grant) lets its holder edit the three HTML slots on that row and nothing in `stylesheet` — so a broad row grant alone can never restyle the whole signed-in app. The three HTML slots stay as they were: the row's own update permission is enough. Never authorize by visibility: what a stylesheet can hide or restyle is not what a role may do ([docs/styling.md](styling.md)).
+
 ## Recipes
 
 - **Gate who may create rows of a type** → `:type-roles` alone. That is the question the key exists to answer.

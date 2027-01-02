@@ -76,4 +76,4 @@ The backlog behind everything else on this page. Guests see only the items chose
 
 ---
 
-More demos are on the way; this page will grow with them. These demo apps work well, but Data UI is a system in motion: the MVP lands December 31, 2026.
+More demos are on the way; this page will grow with them. These demo apps work well, but Data UI is a system in motion: the MVP was declared on December 31, 2026, and development continues.
